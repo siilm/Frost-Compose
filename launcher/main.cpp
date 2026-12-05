@@ -1,0 +1,541 @@
+#include <windows.h>
+#include <tlhelp32.h>
+#include <bcrypt.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr uint32_t kMaxIpcBytes = 4u * 1024u * 1024u;
+constexpr const wchar_t* kDefaultPipe = LR"(\\.\pipe\FrostCompose)";
+
+std::string wide_to_utf8(const std::wstring& ws) {
+    if (ws.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()),
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()),
+                        out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+bool iequals_w(const std::wstring& a, const std::wstring& b) {
+    return _wcsicmp(a.c_str(), b.c_str()) == 0;
+}
+
+std::wstring default_runtime_dll_path() {
+    wchar_t exe_path[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exe_path, static_cast<DWORD>(std::size(exe_path)));
+    if (len == 0 || len >= std::size(exe_path)) {
+        return L"fc_runtime.dll";
+    }
+    std::filesystem::path p(std::wstring(exe_path, len));
+    return (p.parent_path() / L"fc_runtime.dll").wstring();
+}
+
+DWORD find_process_by_name(const std::wstring& name_or_path) {
+    const std::wstring target_name = std::filesystem::path(name_or_path).filename().wstring();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    DWORD pid = 0;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (iequals_w(pe.szExeFile, target_name)) {
+                pid = pe.th32ProcessID;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pid;
+}
+
+HMODULE find_remote_module(DWORD pid, const std::wstring& dll_filename) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return nullptr;
+
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    HMODULE found = nullptr;
+    if (Module32FirstW(snap, &me)) {
+        do {
+            if (iequals_w(me.szModule, dll_filename)) {
+                found = me.hModule;
+                break;
+            }
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+bool read_exact(HANDLE h, void* buf, uint32_t len) {
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    uint32_t rem = len;
+    while (rem > 0) {
+        DWORD got = 0;
+        if (!ReadFile(h, p, rem, &got, nullptr) || got == 0) return false;
+        p += got;
+        rem -= got;
+    }
+    return true;
+}
+
+bool write_exact(HANDLE h, const void* buf, uint32_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(buf);
+    uint32_t rem = len;
+    while (rem > 0) {
+        DWORD sent = 0;
+        if (!WriteFile(h, p, rem, &sent, nullptr) || sent == 0) return false;
+        p += sent;
+        rem -= sent;
+    }
+    return true;
+}
+
+bool send_ipc(const std::wstring& pipe_name, const std::string& req_json, std::string& out_resp, uint32_t timeout_ms = 5000) {
+    out_resp.clear();
+    if (req_json.empty() || req_json.size() > kMaxIpcBytes) return false;
+
+    HANDLE hPipe = INVALID_HANDLE_VALUE;
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    while (true) {
+        hPipe = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hPipe != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_PIPE_BUSY || GetTickCount64() >= deadline) {
+            return false;
+        }
+        WaitNamedPipeW(pipe_name.c_str(), 100);
+    }
+
+    const uint32_t req_len = static_cast<uint32_t>(req_json.size());
+    bool ok = write_exact(hPipe, &req_len, sizeof(req_len)) &&
+              write_exact(hPipe, req_json.data(), req_len);
+    if (ok) {
+        uint32_t resp_len = 0;
+        if (read_exact(hPipe, &resp_len, sizeof(resp_len)) && resp_len > 0 && resp_len <= kMaxIpcBytes) {
+            out_resp.resize(resp_len);
+            ok = read_exact(hPipe, out_resp.data(), resp_len);
+        } else {
+            ok = false;
+        }
+    }
+    CloseHandle(hPipe);
+    return ok;
+}
+
+int cmd_attach(DWORD pid, const std::wstring& dll_path_in) {
+    std::error_code ec;
+    std::filesystem::path abs_dll = std::filesystem::weakly_canonical(std::filesystem::path(dll_path_in), ec);
+    if (ec || !std::filesystem::exists(abs_dll)) {
+        std::cerr << "[ERROR] DLL not found: " << wide_to_utf8(dll_path_in) << "\n";
+        return 1;
+    }
+
+    const std::wstring dll_path = abs_dll.wstring();
+    const std::wstring dll_name = abs_dll.filename().wstring();
+
+    if (find_remote_module(pid, dll_name) != nullptr) {
+        std::cout << "[INFO] Module already loaded in PID " << pid << ": " << wide_to_utf8(dll_name) << "\n";
+        return 0;
+    }
+
+    HANDLE hProc = OpenProcess(
+        PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
+        FALSE, pid);
+    if (!hProc) {
+        std::cerr << "[ERROR] OpenProcess failed for PID " << pid << " (GetLastError=" << GetLastError() << ")\n";
+        return 1;
+    }
+
+    const size_t bytes = (dll_path.size() + 1) * sizeof(wchar_t);
+    LPVOID remote_mem = VirtualAllocEx(hProc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote_mem) {
+        std::cerr << "[ERROR] VirtualAllocEx failed (GetLastError=" << GetLastError() << ")\n";
+        CloseHandle(hProc);
+        return 1;
+    }
+
+    SIZE_T written = 0;
+    if (!WriteProcessMemory(hProc, remote_mem, dll_path.c_str(), bytes, &written) || written != bytes) {
+        std::cerr << "[ERROR] WriteProcessMemory failed (GetLastError=" << GetLastError() << ")\n";
+        VirtualFreeEx(hProc, remote_mem, 0, MEM_RELEASE);
+        CloseHandle(hProc);
+        return 1;
+    }
+
+    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    FARPROC load_lib_w = hKernel32 ? GetProcAddress(hKernel32, "LoadLibraryW") : nullptr;
+    if (!load_lib_w) {
+        std::cerr << "[ERROR] Failed to resolve kernel32!LoadLibraryW\n";
+        VirtualFreeEx(hProc, remote_mem, 0, MEM_RELEASE);
+        CloseHandle(hProc);
+        return 1;
+    }
+
+    HANDLE hThread = CreateRemoteThread(
+        hProc, nullptr, 0,
+        reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<uintptr_t>(load_lib_w)),
+        remote_mem, 0, nullptr);
+    if (!hThread) {
+        std::cerr << "[ERROR] CreateRemoteThread failed (GetLastError=" << GetLastError() << ")\n";
+        VirtualFreeEx(hProc, remote_mem, 0, MEM_RELEASE);
+        CloseHandle(hProc);
+        return 1;
+    }
+
+    const DWORD wait_rc = WaitForSingleObject(hThread, 10000);
+    CloseHandle(hThread);
+    VirtualFreeEx(hProc, remote_mem, 0, MEM_RELEASE);
+    CloseHandle(hProc);
+
+    if (wait_rc != WAIT_OBJECT_0) {
+        std::cerr << "[ERROR] Timed out waiting for remote LoadLibraryW\n";
+        return 1;
+    }
+
+    HMODULE loaded = find_remote_module(pid, dll_name);
+    if (!loaded) {
+        std::cerr << "[ERROR] Remote LoadLibraryW returned but module is not present in PID " << pid << "\n";
+        return 1;
+    }
+
+    std::cout << "[OK] Injected " << wide_to_utf8(dll_name)
+              << " into PID " << pid
+              << " (base=0x" << std::hex << reinterpret_cast<uintptr_t>(loaded) << std::dec << ")\n";
+    return 0;
+}
+
+int cmd_eject(DWORD pid, const std::wstring& dll_name, const std::wstring& pipe_name) {
+    HMODULE mod = find_remote_module(pid, dll_name);
+    if (!mod) {
+        std::cout << "[INFO] Module not loaded in PID " << pid << ": " << wide_to_utf8(dll_name) << "\n";
+        return 0;
+    }
+
+    // Prefer graceful IPC unload first so runtime shuts down IPC/hooks cleanly.
+    std::string resp;
+    if (send_ipc(pipe_name, R"({"jsonrpc":"2.0","id":1,"method":"unload","params":{}})", resp, 1500)) {
+        for (int i = 0; i < 60; ++i) {
+            Sleep(50);
+            if (!find_remote_module(pid, dll_name)) {
+                std::cout << "[OK] Cleanly unloaded " << wide_to_utf8(dll_name) << " via IPC from PID " << pid << "\n";
+                return 0;
+            }
+        }
+    }
+
+    // Fallback: remote FreeLibrary
+    mod = find_remote_module(pid, dll_name);
+    if (!mod) return 0;
+
+    HANDLE hProc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION, FALSE, pid);
+    if (!hProc) {
+        std::cerr << "[ERROR] OpenProcess failed for eject (GetLastError=" << GetLastError() << ")\n";
+        return 1;
+    }
+
+    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    FARPROC free_lib = hKernel32 ? GetProcAddress(hKernel32, "FreeLibrary") : nullptr;
+    HANDLE hThread = free_lib
+        ? CreateRemoteThread(hProc, nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<uintptr_t>(free_lib)), mod, 0, nullptr)
+        : nullptr;
+    if (hThread) {
+        WaitForSingleObject(hThread, 5000);
+        CloseHandle(hThread);
+    }
+    CloseHandle(hProc);
+
+    for (int i = 0; i < 20; ++i) {
+        if (!find_remote_module(pid, dll_name)) {
+            std::cout << "[OK] Ejected " << wide_to_utf8(dll_name) << " from PID " << pid << "\n";
+            return 0;
+        }
+        Sleep(50);
+    }
+
+    std::cerr << "[ERROR] Module still present after eject attempt\n";
+    return 1;
+}
+
+int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, const std::wstring& dll_path, DWORD delay_ms) {
+    std::filesystem::path p(exe_path);
+    if (!std::filesystem::exists(p)) {
+        std::cerr << "[ERROR] Target executable not found: " << wide_to_utf8(exe_path) << "\n";
+        return 1;
+    }
+
+    std::wstring cmdline = L"\"" + exe_path + L"\"";
+    if (!extra_args.empty()) {
+        cmdline += L" " + extra_args;
+    }
+    std::vector<wchar_t> cmd_buf(cmdline.begin(), cmdline.end());
+    cmd_buf.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const std::wstring work_dir = p.parent_path().wstring();
+
+    if (!CreateProcessW(exe_path.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
+                        0, nullptr, work_dir.empty() ? nullptr : work_dir.c_str(), &si, &pi)) {
+        std::cerr << "[ERROR] CreateProcessW failed (GetLastError=" << GetLastError() << ")\n";
+        return 1;
+    }
+
+    const DWORD pid = pi.dwProcessId;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    std::cout << "[INFO] Launched PID " << pid << ", waiting " << delay_ms << "ms before attach...\n";
+    if (delay_ms > 0) {
+        Sleep(delay_ms);
+    }
+    return cmd_attach(pid, dll_path);
+}
+
+int cmd_fingerprint(const std::wstring& file_path) {
+    HANDLE hFile = CreateFileW(file_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        std::cerr << "[ERROR] Cannot open file: " << wide_to_utf8(file_path) << "\n";
+        return 1;
+    }
+
+    LARGE_INTEGER fsize{};
+    GetFileSizeEx(hFile, &fsize);
+
+    // Read headers
+    std::vector<uint8_t> hdr(64 * 1024);
+    DWORD hdr_read = 0;
+    ReadFile(hFile, hdr.data(), static_cast<DWORD>(hdr.size()), &hdr_read, nullptr);
+
+    uint32_t timestamp = 0;
+    uint32_t size_of_image = 0;
+    uint32_t ep_rva = 0;
+    uint64_t image_base = 0;
+    uint16_t num_sections = 0;
+
+    if (hdr_read >= sizeof(IMAGE_DOS_HEADER)) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hdr.data());
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE &&
+            static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) <= hdr_read) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(hdr.data() + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                timestamp = nt->FileHeader.TimeDateStamp;
+                num_sections = nt->FileHeader.NumberOfSections;
+                size_of_image = nt->OptionalHeader.SizeOfImage;
+                ep_rva = nt->OptionalHeader.AddressOfEntryPoint;
+                image_base = nt->OptionalHeader.ImageBase;
+            }
+        }
+    }
+
+    // Rewind and compute SHA-256
+    LARGE_INTEGER zero{};
+    SetFilePointerEx(hFile, zero, nullptr, FILE_BEGIN);
+
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    std::string sha_hex;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+        DWORD obj_size = 0, cb = 0;
+        if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&obj_size), sizeof(obj_size), &cb, 0) == 0) {
+            std::vector<UCHAR> obj(obj_size);
+            if (BCryptCreateHash(hAlg, &hHash, obj.data(), obj_size, nullptr, 0, 0) == 0) {
+                std::vector<UCHAR> buf(1024 * 1024);
+                DWORD got = 0;
+                while (ReadFile(hFile, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr) && got > 0) {
+                    BCryptHashData(hHash, buf.data(), got, 0);
+                }
+                UCHAR digest[32]{};
+                if (BCryptFinishHash(hHash, digest, sizeof(digest), 0) == 0) {
+                    char hex[65]{};
+                    for (size_t i = 0; i < 32; ++i) std::snprintf(hex + i * 2, 3, "%02X", digest[i]);
+                    sha_hex.assign(hex, 64);
+                }
+            }
+        }
+    }
+    if (hHash) BCryptDestroyHash(hHash);
+    if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+    CloseHandle(hFile);
+
+    std::cout << "File:           " << wide_to_utf8(file_path) << "\n"
+              << "Size:           " << fsize.QuadPart << " bytes\n"
+              << "SHA-256:        " << sha_hex << "\n"
+              << "TimeDateStamp:  0x" << std::hex << std::uppercase << timestamp << "\n"
+              << "ImageBase:      0x" << image_base << "\n"
+              << "SizeOfImage:    0x" << size_of_image << "\n"
+              << "EntryPointRVA:  0x" << ep_rva << std::dec << "\n"
+              << "Sections:       " << num_sections << "\n";
+    return 0;
+}
+
+void print_usage() {
+    std::cout << "Frost Compose Launcher (M0)\n"
+              << "Usage:\n"
+              << "  fc_launcher attach (--pid <pid> | --process <name.exe>) [--dll <path>]\n"
+              << "  fc_launcher launch --exe <path> [--args <args>] [--dll <path>] [--delay-ms <ms>]\n"
+              << "  fc_launcher eject  (--pid <pid> | --process <name.exe>) [--dll-name <fc_runtime.dll>] [--pipe <name>]\n"
+              << "  fc_launcher ipc <method> [--params <json>] [--pipe <name>]\n"
+              << "  fc_launcher fingerprint <file_path>\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        print_usage();
+        return 1;
+    }
+
+    const std::string cmd = argv[1];
+    if (cmd == "attach") {
+        DWORD pid = 0;
+        std::wstring proc_name;
+        std::wstring dll_path = default_runtime_dll_path();
+
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--pid" && i + 1 < argc) {
+                pid = static_cast<DWORD>(std::stoul(argv[++i]));
+            } else if (a == "--process" && i + 1 < argc) {
+                proc_name = utf8_to_wide(argv[++i]);
+            } else if (a == "--dll" && i + 1 < argc) {
+                dll_path = utf8_to_wide(argv[++i]);
+            }
+        }
+        if (pid == 0 && !proc_name.empty()) {
+            pid = find_process_by_name(proc_name);
+            if (pid == 0) {
+                std::cerr << "[ERROR] Running process not found: " << wide_to_utf8(proc_name)
+                          << " (start the game first, or use 'fc_launcher launch --exe <path>')\n";
+                return 1;
+            }
+        }
+        if (pid == 0) {
+            std::cerr << "[ERROR] Specify --pid or --process\n";
+            return 1;
+        }
+        return cmd_attach(pid, dll_path);
+    }
+
+    if (cmd == "launch") {
+        std::wstring exe_path;
+        std::wstring extra_args;
+        std::wstring dll_path = default_runtime_dll_path();
+        DWORD delay_ms = 2000;
+
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--exe" && i + 1 < argc) {
+                exe_path = utf8_to_wide(argv[++i]);
+            } else if (a == "--args" && i + 1 < argc) {
+                extra_args = utf8_to_wide(argv[++i]);
+            } else if (a == "--dll" && i + 1 < argc) {
+                dll_path = utf8_to_wide(argv[++i]);
+            } else if (a == "--delay-ms" && i + 1 < argc) {
+                delay_ms = static_cast<DWORD>(std::stoul(argv[++i]));
+            }
+        }
+        if (exe_path.empty()) {
+            std::cerr << "[ERROR] Specify --exe\n";
+            return 1;
+        }
+        return cmd_launch(exe_path, extra_args, dll_path, delay_ms);
+    }
+
+    if (cmd == "eject") {
+        DWORD pid = 0;
+        std::wstring proc_name;
+        std::wstring dll_name = L"fc_runtime.dll";
+        std::wstring pipe_name = kDefaultPipe;
+
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--pid" && i + 1 < argc) {
+                pid = static_cast<DWORD>(std::stoul(argv[++i]));
+            } else if (a == "--process" && i + 1 < argc) {
+                proc_name = utf8_to_wide(argv[++i]);
+            } else if (a == "--dll-name" && i + 1 < argc) {
+                dll_name = utf8_to_wide(argv[++i]);
+            } else if (a == "--pipe" && i + 1 < argc) {
+                pipe_name = utf8_to_wide(argv[++i]);
+            }
+        }
+        if (pid == 0 && !proc_name.empty()) {
+            pid = find_process_by_name(proc_name);
+            if (pid == 0) {
+                std::cerr << "[ERROR] Running process not found: " << wide_to_utf8(proc_name)
+                          << " (start the game first, or use 'fc_launcher launch --exe <path>')\n";
+                return 1;
+            }
+        }
+        if (pid == 0) {
+            std::cerr << "[ERROR] Specify --pid or --process\n";
+            return 1;
+        }
+        return cmd_eject(pid, dll_name, pipe_name);
+    }
+
+    if (cmd == "ipc") {
+        if (argc < 3) {
+            std::cerr << "[ERROR] Specify IPC method name (e.g. ping, status, probe_rtti, dump_typeinfo, unload)\n";
+            return 1;
+        }
+        const std::string method = argv[2];
+        std::string params = "{}";
+        std::wstring pipe_name = kDefaultPipe;
+
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--params" && i + 1 < argc) {
+                params = argv[++i];
+            } else if (a == "--pipe" && i + 1 < argc) {
+                pipe_name = utf8_to_wide(argv[++i]);
+            }
+        }
+
+        const std::string req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method +
+                                "\",\"params\":" + params + "}";
+        std::string resp;
+        if (!send_ipc(pipe_name, req, resp, 5000)) {
+            std::cerr << "[ERROR] IPC call failed (is fc_runtime.dll attached?)\n";
+            return 1;
+        }
+        std::cout << resp << "\n";
+        return (resp.find("\"error\"") != std::string::npos) ? 2 : 0;
+    }
+
+    if (cmd == "fingerprint") {
+        if (argc < 3) {
+            std::cerr << "[ERROR] Specify file path\n";
+            return 1;
+        }
+        return cmd_fingerprint(utf8_to_wide(argv[2]));
+    }
+
+    print_usage();
+    return 1;
+}

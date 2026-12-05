@@ -10,9 +10,10 @@
 
 | 字段 | 记录值 | 备注 |
 |---|---|---|
-| 目标进程 | `bf1.exe`（Windows x64） | 离线/测试环境下验证，不依赖第三方闭源模组 DLL |
-| 文件大小 / SHA-256 | `[TBD — M0 探针采集]` | 首次注入时自动输出至日志并回填 |
-| PE `TimeDateStamp` | `[TBD — M0 探针采集]` | 用于快速区分构建版本 |
+| 目标进程（实验/离线） | `BF1OFFLINE.exe`（Windows x64，无反作弊） | M0 实机验证目标；不依赖 `bf1bot.dll` / `dinput8.dll` |
+| `BF1OFFLINE.exe` 大小 / SHA-256 | `208,568,744 bytes` / `60D78C35B790751205597F717C1A42D6358EE564A859E28EE920F253E63B4383` | `TimeDateStamp=0x5B92A7FA`，`ImageBase=0x140000000`，`SizeOfImage=0xCD77000`，`EntryPointRVA=0xCD76000`，`17` 节 |
+| Steam 联机 `bf1.exe`（参考） | `344,590,632 bytes` / `9856E3274A9C2E9159AFBE22005B32151E1BEDEE9F4E0D0B4D1B3F13A6FBA35E` | `TimeDateStamp=0x67924D43`；含 EA Javelin Anti-Cheat，**禁止在联机环境注入** |
+| 加壳 / 节区特征 | 磁盘代码节加密并重命名（`.link` / `.srdata` / `.xcode` / `.ooa`），运行期解包至内存 | **重要**：禁止按节名 `".text"` 扫描，必须按 PE 可执行标志位（`IMAGE_SCN_MEM_EXECUTE` / `IMAGE_SCN_CNT_CODE`）在运行期解包后扫描 |
 | 引擎世代 | Frostbite 3（BF1, 2016） | MSVC x64 ABI，DX11（推荐）/ DX12 |
 | 偏移策略 | **AOB 特征码扫描优先** | 仅允许在日志中记录当次解析出的 RVA，代码逻辑不写死单版本 RVA |
 
@@ -22,7 +23,7 @@
 
 | 符号 / 概念 | 用途 | AOB 特征码（Mask） | 解析方式 | 当前 RVA（参考） | 状态 |
 |---|---|---|---|---|---|
-| `FirstTypeInfo` | 寒霜 RTTI 反射链表头 | `[TBD]` | RIP-relative `mov/lea` | `[TBD]` | `[待实测验证]` |
+| `FirstTypeInfo` | 寒霜 RTTI 反射链表头 | 主：`48 8B 35 ? ? ? ? 48 8B C6 48 85 F6 0F 84 ? ? ? ? 45 33 E4`（`FirstTypeInfo_Walk`, RVA `0x366229`）<br>备：`48 8B 0D ? ? ? ? 31 C0 48 85 C9 74 0D 66 90 48 8B 49 08 FF C0`（`FirstTypeInfo_Count`, RVA `0x48324E0`） | RIP-relative `disp_offset=3, instr_size=7`，解引用得头节点 | `0x3767488`（链头 `PartyEvent` @ `0x143F3F390`） | **已实测验证（唯一命中，14,473 类型）** |
 | `ClientGameContext` | 客户端全局上下文根单例 | `[TBD]` | RIP-relative 指针 | `[TBD]` | `[待实测验证]` |
 | `GameRenderer` | 渲染器单例（含 `RenderView`） | `[TBD]` | RIP-relative 指针 | `[TBD]` | `[待实测验证]` |
 | `DxRenderer` | DX11 SwapChain / 渲染后端（可选调试覆盖） | `[TBD]` | RIP-relative 指针 | `[TBD]` | `[待实测验证]` |
@@ -40,11 +41,34 @@
   - `ClassInfo`（继承自 `TypeInfo`）：包含父类指针 `m_Super`、默认实例指针 `m_DefaultInstance`、类 ID（`m_ClassId` / `m_LastSubClassId`）以及与 `GameWorld` 实体链表对应的元数据。
   - `FieldInfo`：描述类的成员字段名、偏移量（`m_FieldOffset`）与字段类型 `m_FieldTypePtr`。
 
-### 3.2 待 M0 实测确认的结构体偏移
-- `TypeInfo::m_InfoData` -> `[TBD]`
-- `TypeInfo::m_Next` -> `[TBD]`
-- `TypeInfoData::m_Name` / `m_Flags` / `m_TotalSize` -> `[TBD]`
-- `ClassInfo::m_Super` / `m_DefaultInstance` / `m_ClassId` -> `[TBD]`
+### 3.2 已在 M0 实测确认的 BF1 结构体偏移（`BF1OFFLINE.exe`）
+- `TypeInfo`（`0x18` 字节头）：
+  - `+0x00`: `TypeInfoData* m_InfoData`
+  - `+0x08`: `TypeInfo* m_Next`
+  - `+0x10`: `uint16_t m_RuntimeId`
+- `TypeInfoData`（`0x20` 字节基础头）：
+  - `+0x00`: `const char* m_Name`（匿名数组类型合法指向空串 `""`）
+  - `+0x08`: `uint16_t m_Flags` — `BasicType = (m_Flags >> 4) & 0x1F`（实测：`ValueType/Message = 2`、`Class = 3`、`Array = 4`）
+  - `+0x0A`: `uint16_t m_TotalSize`
+  - `+0x10`: `ModuleInfo* m_Module`
+  - `+0x18`: `uint16_t m_Alignment`
+  - `+0x1A`: `uint16_t m_FieldCount`
+- `ArrayTypeInfoData`（`flags = 0x0041`, `total_size = 8`）：
+  - `+0x20`: `TypeInfo* m_ElementType`
+- `ClassInfoData`（`0x38` 字节）：
+  - `+0x20`: `ClassInfo* m_SuperClass`
+  - `+0x28`: `void* m_CreateFunc`
+  - `+0x30`: `FieldInfoData* m_Fields`（步长 `0x18`：`+0x00 m_Name`、`+0x08 m_Flags`、`+0x0A m_FieldOffset`、`+0x10 m_FieldTypePtr`）
+- `ClassInfo`（继承 `TypeInfo`）：
+  - `+0x18`: `ClassInfo* m_Super`
+  - `+0x20`: `void* m_DefaultInstance`
+  - `+0x28`: `uint16_t m_ClassId`
+  - `+0x2A`: `uint16_t m_LastSubClassId`
+- **M0 实测导出统计**：总类型 `14,473`（链头 `PartyEvent` → 链尾 `DataContainer`），其中类 `6,012`、带字段类 `3,128`、解析字段 `18,459`；关键类实测核验：
+  - `ClientSoldierEntity`（`ClassId=930`, `size=2528`, `super=ClientCharacterEntity`）
+  - `ClientVehicleEntity`（`ClassId=931`, `size=1392`, `super=ClientControllableEntity`）
+  - `StaticModelGroupEntityData`（`ClassId=3941`, `size=176`, 字段 `MemberDatas` @ `+0x90` 类型 `StaticModelGroupMemberData[]`）
+  - `SoldierWeaponUnlockAsset`（`ClassId=2662`, `size=272`, 11 字段含 `WeaponBlueprintBundleReference` / `Weapon1pBlueprintBundleReference` / `Customization`）
 
 ---
 

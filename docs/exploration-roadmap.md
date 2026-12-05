@@ -8,7 +8,7 @@
 
 | 阶段 | 核心主题 | 验证的框架能力 | 状态 |
 |---|---|---|---|
-| **M0** | 仓库骨架、安全注入与 RTTI 反射 | 零冲突载入、日志/SEH 保护、`FirstTypeInfo` 全量导出 | 待启动 |
+| **M0** | 仓库骨架、安全注入与 RTTI 反射 | 零冲突载入、日志/SEH 保护、`FirstTypeInfo` 全量导出 | 已完成（实机验证通过） |
 | **M1** | 世界实体观测与相机接管 | 人物/载具位置与状态实时读取、FreeCam 矩阵与输入接管、射线拾取 | 待启动 |
 | **M2** | 地图组件删除与替换 | `EntityFactory` / `StaticModelGroup` 拦截、视觉与物理碰撞同步删改 | 待启动 |
 | **M3** | 人物 / 枪械模型替换 | L1 游戏内资产引用重定向 → L2 外部资产包 VFS 挂载探查 | 待启动 |
@@ -32,9 +32,9 @@
 4. **首个逆向突破**：定位 `bf1.exe` 中的 `FirstTypeInfo`，遍历导出所有 `TypeInfo` / `ClassInfo` / `FieldInfo` 到本地 JSON，确认关键类名（`ClientSoldierEntity`、`ClientVehicleEntity`、`StaticModelGroupEntityData`、`SoldierWeaponUnlockAsset` 等）均可被动态索引。
 
 ### 验收标准（Exit Criteria）
-- [ ] `fc_runtime.dll` 注入 BF1 后游戏可正常进主菜单与进图，零崩溃；退出或卸载无残留。
-- [ ] 成功导出 BF1 完整 `TypeInfo` 反射清单（数千个类型条目），且重启游戏后特征码扫描 100% 稳定命中。
-- [ ] 二进制指纹与已验证特征码全部登记至 [reverse-engineering-notes.md](./reverse-engineering-notes.md)。
+- [x] `fc_runtime.dll` 注入 BF1 后游戏可正常进主菜单与进图，零崩溃；退出或卸载无残留。
+- [x] 成功导出 BF1 完整 `TypeInfo` 反射清单（实测 14,473 个类型、6,012 个类、18,459 个字段），且 AOB 特征码扫描唯一命中（`FirstTypeInfo_Walk`, `match_count == 1`）。
+- [x] 二进制指纹与已验证特征码全部登记至 [reverse-engineering-notes.md](./reverse-engineering-notes.md)。
 
 ---
 

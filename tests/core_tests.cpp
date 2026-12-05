@@ -1,0 +1,375 @@
+#include "bf1/typeinfo/typeinfo_scanner.hpp"
+#include "core/hook_hub.hpp"
+#include "core/ipc_server.hpp"
+#include "core/json_mini.hpp"
+#include "core/log.hpp"
+#include "core/memory.hpp"
+#include "core/pattern_scanner.hpp"
+#include "core/pe_info.hpp"
+
+#include <windows.h>
+
+#include <atomic>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int g_failed = 0;
+
+#define EXPECT_TRUE(cond)                                                              \
+    do {                                                                               \
+        if (!(cond)) {                                                                 \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " " #cond "\n";   \
+            ++g_failed;                                                                \
+            return;                                                                    \
+        }                                                                              \
+    } while (0)
+
+void test_logger() {
+    auto tmp = std::filesystem::temp_directory_path() / L"fc_test_logger.log";
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+
+    EXPECT_TRUE(fc::log::Logger::instance().init(tmp.wstring(), false, fc::log::Level::Debug));
+    fc::log::info("test_sub", "hello world", {{"k1", "v1"}, {"k2", "42"}});
+    fc::log::Logger::instance().shutdown();
+
+    std::ifstream ifs(tmp);
+    std::stringstream ss;
+    ss << ifs.rdbuf();
+    const std::string content = ss.str();
+
+    EXPECT_TRUE(content.find("[INFO] [test_sub] hello world | k1=v1 k2=42") != std::string::npos);
+    EXPECT_TRUE(content.find("Z] ") != std::string::npos);
+    std::filesystem::remove(tmp, ec);
+}
+
+void test_safe_memory() {
+    EXPECT_TRUE(!fc::mem::is_canonical_user_ptr(0));
+    EXPECT_TRUE(!fc::mem::is_canonical_user_ptr(0x1000));
+    EXPECT_TRUE(!fc::mem::is_canonical_user_ptr(0xFFFF800000000000ULL));
+
+    uint64_t val = 0x1122334455667788ULL;
+    uint64_t out = 0;
+    EXPECT_TRUE(fc::mem::safe_read(reinterpret_cast<uintptr_t>(&val), out));
+    EXPECT_TRUE(out == val);
+
+    // Invalid addresses must fail cleanly without crashing
+    EXPECT_TRUE(!fc::mem::safe_read(0, out));
+    EXPECT_TRUE(!fc::mem::safe_read(0x1234, out));
+    EXPECT_TRUE(!fc::mem::safe_read(0xFFFFF80000001000ULL, out));
+
+    // Reserve two adjacent pages, commit only the first, put string right near page boundary
+    void* mem = VirtualAlloc(nullptr, 8192, MEM_RESERVE, PAGE_NOACCESS);
+    EXPECT_TRUE(mem != nullptr);
+    void* p0 = VirtualAlloc(mem, 4096, MEM_COMMIT, PAGE_READWRITE);
+    EXPECT_TRUE(p0 == mem);
+
+    char* tail = static_cast<char*>(p0) + 4096 - 6;
+    std::memcpy(tail, "HELLO", 6); // Ends right at page boundary; next page is unmapped!
+
+    std::string s;
+    EXPECT_TRUE(fc::mem::safe_read_cstr(reinterpret_cast<uintptr_t>(tail), s, 256));
+    EXPECT_TRUE(s == "HELLO");
+
+    // Reading from the uncommitted second page must fail gracefully
+    EXPECT_TRUE(!fc::mem::safe_read(reinterpret_cast<uintptr_t>(p0) + 4096, out));
+
+    VirtualFree(mem, 0, MEM_RELEASE);
+}
+
+void test_pe_fingerprint() {
+    fc::pe::ModuleFingerprint fp{};
+    EXPECT_TRUE(fc::pe::inspect_module(GetModuleHandleW(nullptr), fp, true));
+    EXPECT_TRUE(fp.image_base != 0);
+    EXPECT_TRUE(fp.size_of_image > 0);
+    EXPECT_TRUE(fp.sha256_hex.size() == 64);
+    EXPECT_TRUE(!fp.sections.empty());
+}
+
+void test_pattern_scanner() {
+    fc::scan::CompiledPattern pat;
+    EXPECT_TRUE(fc::scan::parse_ida_pattern("48 8B 05 ? ? ? ? 48 85 C0", pat));
+    EXPECT_TRUE(pat.bytes.size() == 10);
+    EXPECT_TRUE(pat.mask[3] == 0 && pat.mask[7] == 1);
+
+    fc::scan::CompiledPattern bad;
+    EXPECT_TRUE(!fc::scan::parse_ida_pattern("48 ZZ 05", bad));
+    EXPECT_TRUE(!fc::scan::parse_ida_pattern("", bad));
+
+    // Build buffer with a unique match and a duplicated pattern
+    std::vector<uint8_t> buf = {
+        0x90, 0x90,
+        0x48, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0, // hit at +2
+        0x90, 0xCC, 0xCC,
+        0xAA, 0xBB, 0xCC, 0xDD, // dup 1
+        0xAA, 0xBB, 0xCC, 0xDD  // dup 2
+    };
+
+    auto hits = fc::scan::scan_buffer(buf.data(), buf.size(), 0x1000, pat);
+    EXPECT_TRUE(hits.size() == 1);
+    EXPECT_TRUE(hits[0] == 0x1002);
+
+    fc::scan::CompiledPattern dup_pat;
+    EXPECT_TRUE(fc::scan::parse_ida_pattern("AA BB ?? DD", dup_pat));
+    auto dup_hits = fc::scan::scan_buffer(buf.data(), buf.size(), 0x1000, dup_pat);
+    EXPECT_TRUE(dup_hits.size() == 2);
+
+    // RIP-relative resolution test (live buffer)
+    const uintptr_t instr_va = reinterpret_cast<uintptr_t>(buf.data() + 2);
+    uintptr_t target = 0;
+    EXPECT_TRUE(fc::scan::resolve_rip_rel(instr_va, 3, 7, target));
+    EXPECT_TRUE(target == instr_va + 7 + 0x10);
+}
+
+void test_hook_hub() {
+    uint8_t dummy_code_a[8] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83};
+    uint8_t dummy_code_b[8] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B};
+    const uintptr_t addr_a = reinterpret_cast<uintptr_t>(dummy_code_a);
+    const uintptr_t addr_b = reinterpret_cast<uintptr_t>(dummy_code_b);
+
+    fc::hook::HookHub hub;
+
+    // EXPECT mismatch must fail closed
+    EXPECT_TRUE(!hub.register_target(fc::hook::HookSpec{
+        "bad_expect", addr_a, 1, {0xFF, 0xEE}
+    }));
+    EXPECT_TRUE(hub.active_target_count() == 0);
+
+    std::vector<std::string> detach_order;
+    EXPECT_TRUE(hub.register_target(fc::hook::HookSpec{
+        "hook_a", addr_a, 1, {0x48, 0x89, 0x5C, 0x24}
+    }, [&]() { detach_order.push_back("A"); }));
+
+    EXPECT_TRUE(hub.register_target(fc::hook::HookSpec{
+        "hook_b", addr_b, 1, {0x40, 0x53}
+    }, [&]() { detach_order.push_back("B"); }));
+
+    // Priority ordering: lower priority number executes first
+    std::vector<int> call_order;
+    EXPECT_TRUE(hub.add_callback(addr_a, 20, [&](void*) { call_order.push_back(20); }) != 0);
+    EXPECT_TRUE(hub.add_callback(addr_a, -5, [&](void*) { call_order.push_back(-5); }) != 0);
+    EXPECT_TRUE(hub.add_callback(addr_a, 10, [&](void*) { call_order.push_back(10); }) != 0);
+
+    EXPECT_TRUE(hub.dispatch(addr_a, nullptr));
+    EXPECT_TRUE(call_order.size() == 3 && call_order[0] == -5 && call_order[1] == 10 && call_order[2] == 20);
+
+    // Concurrent drain test
+    std::atomic<bool> in_cb{false};
+    std::atomic<bool> cb_done{false};
+    EXPECT_TRUE(hub.add_callback(addr_b, 0, [&](void*) {
+        in_cb.store(true, std::memory_order_release);
+        Sleep(40);
+        cb_done.store(true, std::memory_order_release);
+    }) != 0);
+
+    std::thread caller([&]() { hub.dispatch(addr_b, nullptr); });
+    while (!in_cb.load(std::memory_order_acquire)) {
+        Sleep(1);
+    }
+
+    hub.shutdown(); // Must wait for addr_b in-flight call AND detach B before A!
+    caller.join();
+
+    EXPECT_TRUE(cb_done.load(std::memory_order_acquire));
+    EXPECT_TRUE(hub.active_target_count() == 0);
+    EXPECT_TRUE(detach_order.size() == 2 && detach_order[0] == "B" && detach_order[1] == "A");
+}
+
+void test_ipc_server() {
+    const std::wstring pipe_name = LR"(\\.\pipe\FrostCompose_UnitTest_)" + std::to_wstring(GetCurrentProcessId());
+    fc::ipc::PipeServer srv;
+    srv.register_method("ping", [](const std::string&, std::string& res, std::string&) {
+        res = R"({"pong":true})";
+        return true;
+    });
+    srv.register_method("echo_queue", [&srv](const std::string&, std::string& res, std::string&) {
+        auto fut = srv.engine_queue().enqueue([]() { return 12345; });
+        const int v = fut.get();
+        res = "{\"val\":" + std::to_string(v) + "}";
+        return true;
+    });
+
+    EXPECT_TRUE(srv.start(pipe_name));
+    Sleep(50);
+
+    // Client 1: valid ping
+    std::string resp;
+    EXPECT_TRUE(fc::ipc::send_pipe_rpc(pipe_name, R"({"jsonrpc":"2.0","id":7,"method":"ping","params":{}})", resp));
+    EXPECT_TRUE(resp.find("\"id\":7") != std::string::npos);
+    EXPECT_TRUE(resp.find("\"pong\":true") != std::string::npos);
+
+    // Client 2: unknown method (verifies reconnect after client 1 disconnect)
+    EXPECT_TRUE(fc::ipc::send_pipe_rpc(pipe_name, R"({"jsonrpc":"2.0","id":8,"method":"nope","params":{}})", resp));
+    EXPECT_TRUE(resp.find("\"error\"") != std::string::npos);
+    EXPECT_TRUE(resp.find("-32601") != std::string::npos);
+
+    // Client 3: engine queue drain round-trip
+    std::thread drainer([&srv]() {
+        for (int i = 0; i < 100; ++i) {
+            if (srv.engine_queue().drain() > 0) break;
+            Sleep(5);
+        }
+    });
+    EXPECT_TRUE(fc::ipc::send_pipe_rpc(pipe_name, R"({"jsonrpc":"2.0","id":9,"method":"echo_queue","params":{}})", resp));
+    drainer.join();
+    EXPECT_TRUE(resp.find("12345") != std::string::npos);
+
+    // Client 4: oversized framing (>4 MiB) rejected cleanly
+    {
+        HANDLE hPipe = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        EXPECT_TRUE(hPipe != INVALID_HANDLE_VALUE);
+        const uint32_t bad_len = fc::ipc::kMaxMessageBytes + 128;
+        DWORD written = 0;
+        EXPECT_TRUE(WriteFile(hPipe, &bad_len, sizeof(bad_len), &written, nullptr) != FALSE);
+        uint32_t err_len = 0;
+        DWORD got = 0;
+        EXPECT_TRUE(ReadFile(hPipe, &err_len, sizeof(err_len), &got, nullptr) != FALSE && err_len > 0 && err_len < 1024);
+        std::string err_body(err_len, '\0');
+        EXPECT_TRUE(ReadFile(hPipe, err_body.data(), err_len, &got, nullptr) != FALSE);
+        EXPECT_TRUE(err_body.find("-32600") != std::string::npos);
+        CloseHandle(hPipe);
+    }
+
+    srv.stop();
+    EXPECT_TRUE(!srv.is_running());
+}
+
+void test_synthetic_bf1_rtti_probe() {
+    // Allocate a single contiguous virtual arena simulating bf1.exe .rdata/.data
+    constexpr size_t kArenaSize = 64 * 1024;
+    uint8_t* arena = static_cast<uint8_t*>(VirtualAlloc(nullptr, kArenaSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    EXPECT_TRUE(arena != nullptr);
+
+    // Layout helper inside arena
+    size_t cursor = 0;
+    auto alloc_aligned = [&](size_t sz, size_t align = 8) -> uint8_t* {
+        cursor = (cursor + align - 1) & ~(align - 1);
+        uint8_t* p = arena + cursor;
+        cursor += sz;
+        return p;
+    };
+    auto put_str = [&](const char* s) -> uint64_t {
+        const size_t n = std::strlen(s) + 1;
+        uint8_t* p = alloc_aligned(n, 1);
+        std::memcpy(p, s, n);
+        return reinterpret_cast<uint64_t>(p);
+    };
+
+    const char* names[5] = {
+        "DataContainer",
+        "EntityData",
+        "ClientSoldierEntity",
+        "ClientVehicleEntity",
+        "StaticModelGroupEntityData"
+    };
+
+    // Build 5 linked ClassInfo nodes + 1 field on ClientSoldierEntity
+    auto* field_data = reinterpret_cast<fc::bf1::rtti::RawFieldInfoData*>(
+        alloc_aligned(sizeof(fc::bf1::rtti::RawFieldInfoData)));
+    field_data->name_ptr = put_str("Health");
+    field_data->flags = 0;
+    field_data->field_offset = 0x20;
+    field_data->field_type_ptr = 0;
+
+    fc::bf1::rtti::RawClassInfo* nodes[5]{};
+    fc::bf1::rtti::RawClassInfoData* datas[5]{};
+
+    for (int i = 0; i < 5; ++i) {
+        datas[i] = reinterpret_cast<fc::bf1::rtti::RawClassInfoData*>(
+            alloc_aligned(sizeof(fc::bf1::rtti::RawClassInfoData)));
+        nodes[i] = reinterpret_cast<fc::bf1::rtti::RawClassInfo*>(
+            alloc_aligned(sizeof(fc::bf1::rtti::RawClassInfo)));
+
+        datas[i]->base.name_ptr = put_str(names[i]);
+        datas[i]->base.flags = static_cast<uint16_t>(fc::bf1::rtti::kBasicTypeClass << 4);
+        datas[i]->base.total_size = static_cast<uint16_t>(0x100 + i * 0x20);
+        datas[i]->base.alignment = 16;
+        datas[i]->base.field_count = (i == 2) ? 1 : 0;
+        datas[i]->fields_ptr = (i == 2) ? reinterpret_cast<uint64_t>(field_data) : 0;
+
+        nodes[i]->base.info_data_ptr = reinterpret_cast<uint64_t>(datas[i]);
+        nodes[i]->class_id = static_cast<uint16_t>(100 + i);
+        nodes[i]->last_sub_class_id = static_cast<uint16_t>(105 + i);
+    }
+
+    // Link head=nodes[0] -> nodes[1] -> nodes[2] -> nodes[3] -> nodes[4] -> null
+    for (int i = 0; i < 4; ++i) {
+        nodes[i]->base.next_ptr = reinterpret_cast<uint64_t>(nodes[i + 1]);
+    }
+    nodes[2]->super_ptr = reinterpret_cast<uint64_t>(nodes[1]);
+
+    // Global pointer g_FirstTypeInfo pointing to nodes[0]
+    auto* g_first_ptr = reinterpret_cast<uint64_t*>(alloc_aligned(sizeof(uint64_t)));
+    *g_first_ptr = reinterpret_cast<uint64_t>(nodes[0]);
+
+    fc::bf1::rtti::TypeInfoCatalog cat;
+    EXPECT_TRUE(fc::bf1::rtti::discover_in_memory_range(
+        reinterpret_cast<uintptr_t>(arena), kArenaSize, cat,
+        {"ClientSoldierEntity"}, 3));
+
+    EXPECT_TRUE(cat.discovery.found);
+    EXPECT_TRUE(cat.discovery.first_type_info_va == reinterpret_cast<uintptr_t>(nodes[0]));
+    EXPECT_TRUE(cat.discovery.first_type_info_ptr_va == reinterpret_cast<uintptr_t>(g_first_ptr));
+    EXPECT_TRUE(cat.types.size() == 5);
+
+    const auto* soldier = cat.find_by_name("ClientSoldierEntity");
+    EXPECT_TRUE(soldier != nullptr);
+    EXPECT_TRUE(soldier->is_class);
+    EXPECT_TRUE(soldier->class_id == 102);
+    EXPECT_TRUE(soldier->super_name == "EntityData");
+    EXPECT_TRUE(soldier->fields.size() == 1 && soldier->fields[0].name == "Health" && soldier->fields[0].offset == 0x20);
+    EXPECT_TRUE(cat.find_by_class_id(103) != nullptr && cat.find_by_class_id(103)->name == "ClientVehicleEntity");
+
+    // Verify JSON export
+    auto tmp_json = std::filesystem::temp_directory_path() / L"fc_test_typeinfo.json";
+    EXPECT_TRUE(fc::bf1::rtti::dump_catalog_to_json(cat, nullptr, tmp_json.wstring()));
+    std::ifstream ifs(tmp_json);
+    std::stringstream ss;
+    ss << ifs.rdbuf();
+    const std::string dumped = ss.str();
+    EXPECT_TRUE(dumped.find("\"type_count\": 5") != std::string::npos);
+    EXPECT_TRUE(dumped.find("\"ClientSoldierEntity\"") != std::string::npos);
+    EXPECT_TRUE(dumped.find("\"Health\"") != std::string::npos);
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_json, ec);
+    VirtualFree(arena, 0, MEM_RELEASE);
+}
+
+} // namespace
+
+int main() {
+    struct Case { const char* name; void (*fn)(); };
+    const Case cases[] = {
+        {"logger", test_logger},
+        {"safe_memory", test_safe_memory},
+        {"pe_fingerprint", test_pe_fingerprint},
+        {"pattern_scanner", test_pattern_scanner},
+        {"hook_hub", test_hook_hub},
+        {"ipc_server", test_ipc_server},
+        {"synthetic_bf1_rtti_probe", test_synthetic_bf1_rtti_probe}
+    };
+
+    for (const auto& c : cases) {
+        const int before = g_failed;
+        c.fn();
+        if (g_failed == before) {
+            std::cout << "[PASS] " << c.name << "\n";
+        }
+    }
+
+    if (g_failed != 0) {
+        std::cerr << "Tests failed: " << g_failed << "\n";
+        return 1;
+    }
+    std::cout << "All " << std::size(cases) << " test suites passed.\n";
+    return 0;
+}

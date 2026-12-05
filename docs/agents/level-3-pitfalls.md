@@ -1,0 +1,18 @@
+# Level 3 — Deep Pitfalls & Hard-Won Fixes
+
+> Only record deep, hard-to-diagnose pitfalls in terse `Symptom -> Root Cause -> Fix / Rule` form.
+
+## 1. MinGW-w64 `g++ -shared` silently keeps dynamic `libstdc++-6.dll` dependency
+- **Symptom**: `fc_runtime.dll` builds cleanly with `-static -static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic`, yet `objdump -p` still lists `libstdc++-6.dll`, causing `LoadLibraryW` inside BF1 to fail when MSYS2 is not on the game process's `PATH`.
+- **Root Cause**: Switching back to `-Wl,-Bdynamic` before GCC appends its implicit trailing `-lstdc++` overrides static binding for shared libraries.
+- **Fix / Rule**: Pass `-static-libgcc -static-libstdc++ -Wl,-Bstatic -lstdc++ -lwinpthread -Wl,-Bdynamic` explicitly and keep the `objdump -p` import-table assertion in `scripts/build.ps1`.
+
+## 2. BF1 anonymous `ArrayTypeInfo` nodes have empty `m_Name` (`""`)
+- **Symptom**: Walking `FirstTypeInfo` stops prematurely at ~108 nodes when rejecting empty `m_Name`; conversely, blindly accepting any empty `m_Name` during reverse backtracking steps one slot past the true list head onto `g_FirstTypeInfo - 8`.
+- **Root Cause**: Frostbite 3 BF1 represents anonymous array types with `m_Name` pointing to a NUL byte (`""`), `m_Flags == 0x0041` (`basic_type == 4`), `m_TotalSize == 8`, and element `TypeInfo*` at `TypeInfoData + 0x20`.
+- **Fix / Rule**: Allow empty `m_Name` during list walks (resolving `<ElementType>[]` via `+0x20`), and during reverse backtracking accept empty-name nodes only when `flags == 0x0041 && total_size == 8`.
+
+## 3. BF1 `Class` BasicType code & `ClassInfoData::m_Fields` layout differ from BF4
+- **Symptom**: All classes report `is_class == false` and zero parsed fields despite valid `TypeInfo` pointers.
+- **Root Cause**: In BF1 Frostbite 3, `(m_Flags >> 4) & 0x1F` encodes `Class = 3` (not BF4's `2`, which is `ValueType/Message`), `m_Alignment` (`+0x18`) and `m_FieldCount` (`+0x1A`) are `uint16_t`, `m_CreateFunc` sits at `+0x28`, and `FieldInfoData* m_Fields` sits at `+0x30`.
+- **Fix / Rule**: Use `kBasicTypeClass = 3`, `RawTypeInfoData::field_count` (`uint16_t` at `+0x1A`), and `RawClassInfoData::fields_ptr` at `+0x30` (`sizeof == 0x38`).

@@ -1,1 +1,16 @@
 tools/local
+build/
+dist/
+dumps/
+logs/
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.exe
+*.pdb
+*.log
+*.tmp
+.vs/
+.vscode/
