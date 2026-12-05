@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bf1/camera/camera_controller.hpp"
+#include "bf1/factory/world_composer.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
 #include "bf1/world/world_service.hpp"
 #include "core/hook_hub.hpp"
@@ -47,6 +48,7 @@ private:
     void shutdown_internal();
     void register_ipc_methods();
     void init_host_api();
+    bool ensure_rtti_catalog();
 
     bool load_mod(const std::wstring& path, std::string& out_name, std::string& out_err);
     bool unload_mod(const std::string& name, std::string& out_err);
@@ -69,10 +71,12 @@ private:
     std::vector<LoadedMod>           loaded_mods_;
     FcHostApi                        host_api_{};
 
-    fc::hook::HookHub                hook_hub_;
-    fc::ipc::PipeServer              ipc_server_;
-    fc::bf1::world::WorldService     world_service_;
+    fc::hook::HookHub                 hook_hub_;
+    fc::ipc::PipeServer               ipc_server_;
+    fc::bf1::world::WorldService      world_service_;
+    fc::bf1::factory::WorldComposer   world_composer_;
     fc::bf1::camera::CameraController camera_controller_;
+    uint64_t                          composer_frame_cb_id_ = 0;
 };
 
 } // namespace fc

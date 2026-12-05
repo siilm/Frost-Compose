@@ -142,6 +142,26 @@ ClientGameContext::GetInstance()
      - 视觉实例与 Havok 物理静态碰撞体通常共享索引映射；只隐藏渲染不处理物理碰撞会导致**看不见的空气墙**；数组长度不匹配会直接触发加载期崩溃。
      - 替换某组件为另一地图的资产时，若目标资产不在当前关卡已加载的 **Bundle** 中，直接引用空/未加载资产指针会导致崩溃——实验期应先验证**同关卡已加载资产间的替换**，再探索跨 Bundle 预加载。
 
+### 6.2 已在 M2 局内（`MP_Amiens`）实测核验的地图组件、网格与物理链路
+- **`SpatialEntity` / `ClientGameComponentEntity` 统一控制接口**（`ClientStaticModelEntity`、`ClientBreakableModelEntity`、`ClientStaticModelGroupEntity` 共享）：
+  - `+0x18 uint32_t flags`：`bit 23` = 激活/可见，`bit 21 (0x200000)` = 物理激活
+  - `+0x30 EntityData*`、`+0x80 ClientPhysicsComponent*`
+  - `vtable[6] (+0x30)` = `onEvent(const EntityEvent*)`（`0x14612FD40`）：
+    - `event_id = 0xF90216B1`（`EventId_Disable`）：调用 `vtable[47] (+0x178)` 原生同步移除 `WorldRenderScene` 渲染句柄与 Havok 物理刚体（局内 `PhysicsRayQuery` 实测零空气墙）。
+    - `event_id = 0x8BA423E4`（`EventId_Enable`）：调用 `vtable[37] (+0x128)` → `vtable[46] (+0x170)` 原生按当前变换与 `MeshModel*` 重建渲染与 Havok 物理刚体（实测恢复坐标精度至小数点后 4 位）。
+  - `vtable[26] (+0xD0)` = `GetTransform(Mat4*)`（`0x146133890`）
+  - `vtable[27] (+0xD8)` = `SetTransform(const Mat4*)`（`0x146142860`）；配合 `Disable → SetTransform → Enable` 可对静态物体实现视觉与 Havok 物理同步位移（实测路灯 `dz=-2.0m` 后旧位置射线穿透、新位置精确命中）。
+- **独立静态与可破坏模型**：
+  - `ClientStaticModelEntity`：`StaticModelEntityData + 0x98 = MeshAsset*`（`Asset + 0x10 = const char* Name`）；运行时 **`+0x168 = MeshModel*`**（`+0x00 MeshAsset*`、`+0x08 MeshSet*`、`+0x10 Params`），`+0x1C4 = uint32_t render_handle`（注册至 `g_WorldRenderScene [0x1439E69C0]` 的 `vt[1]` / `vt[2]`）。在 `Disable` 状态下替换 `+0x168 MeshModel*` 为同关卡常驻资产再 `Enable`，可实现局内热替换 3D 模型（实测 `wallplanks_01_b_Mesh` 热替换为 `wf_streetlampbase_01_Mesh`，零崩溃）。
+  - `ClientBreakableModelEntity`：`BreakableModelEntityData + 0xA0 = MeshAsset*`；运行时 **`+0xD0 = MeshModel*`**（`+0x00 CompositeMeshAsset*`、`+0x08 MeshSet*`）。实测对 `ruinhousecornersmall_01_a_Mesh` 执行 `Disable` / `Enable` 可无损删除与恢复废墟墙体及碰撞。
+- **批量静态模型组（`ClientStaticModelGroupEntity`）**：
+  - `StaticModelGroupEntityData + 0x90 = MemberDatas[]`（步长 `0x70`，`+0x30 StaticModelEntityData*`、`+0x38 MeshAsset*`）。
+  - `ClientStaticModelGroupPhysicsComponent (+0x80)`：`+0x30 uint32_t* body_handles`、`+0x58 PhysicsManager*`、`+0x60 uint16_t body_count`、`+0x68..+0x70` 为组内全部 `RigidMeshEntity*` / `CompositeMeshEntity*` 实例指针数组（`MP_Amiens` 共 277 组、22,367 个实例；单个 `RigidMeshEntity` 步长 `0xA0`，`+0x10..0x4F` 为世界变换、`+0x60` 为 `MeshModel*`，其中 `+0x00 MeshSet*`、`+0x10 MeshAsset*`）。
+  - `ClientPhysicsComponent::vtable[30]` = `isInPhysicsWorld()`。
+- **M3 前置发现（人物与枪械共享 `MeshSet` / `MeshAsset` 模型架构）**：
+  - `ClientSoldierEntity`：`+0x698 ClientSoldierWeaponsComponent*`、`+0x6A0 ClientSoldierBodyComponent*`、`+0x6C0` 当前激活 `ClientSoldierWeapon*`、`+0x748 ClientSoldierCustomizationComponent*`。
+  - `ClientSoldierCustomizationComponent + 0x58` 指向步长 **`0x38`** 的角色部件 `MeshModel` 数组（`+0x00 SkinnedMeshAsset*`、`+0x08 MeshSet*`，实测读出 `ger_base_helmet_Mesh`、`ger_base_torso_Mesh`、`ger_base_legs_Mesh`、`gloves1p_Mesh` 等全部第一/第三人称部件）。
+
 ---
 
 ## 7. 人物 / 枪械模型替换链路（M3 目标）

@@ -1,3 +1,4 @@
+#include "bf1/factory/world_composer.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
 #include "core/hook_hub.hpp"
 #include "core/ipc_server.hpp"
@@ -442,6 +443,49 @@ void test_stub_hook() {
     VirtualFree(page, 0, MEM_RELEASE);
 }
 
+void test_world_composer_rules() {
+    fc::bf1::factory::RuleAction act{};
+    EXPECT_TRUE(fc::bf1::factory::WorldComposer::parse_action("delete", act) && act == fc::bf1::factory::RuleAction::Delete);
+    EXPECT_TRUE(fc::bf1::factory::WorldComposer::parse_action("replace_mesh", act) && act == fc::bf1::factory::RuleAction::ReplaceMesh);
+    EXPECT_TRUE(fc::bf1::factory::WorldComposer::parse_action("move", act) && act == fc::bf1::factory::RuleAction::Move);
+    EXPECT_TRUE(!fc::bf1::factory::WorldComposer::parse_action("invalid_op", act));
+
+    fc::bf1::factory::WorldRule r{};
+    r.action = fc::bf1::factory::RuleAction::Delete;
+    r.entity_class = "ClientStaticModelEntity";
+    r.match_asset = "wallplanks_01";
+    r.has_bounds = true;
+    r.center[0] = 214.0f; r.center[1] = 64.0f; r.center[2] = 127.0f;
+    r.radius = 5.0f;
+
+    const float near_pos[3] = {215.0f, 64.2f, 127.5f};
+    const float far_pos[3]  = {250.0f, 64.0f, 127.0f};
+    EXPECT_TRUE(fc::bf1::factory::WorldComposer::matches_rule(
+        r, "ClientStaticModelEntity", "artassets/architecture/wallplanks_01/wallplanks_01_b_Mesh", 0x1234, near_pos));
+    EXPECT_TRUE(!fc::bf1::factory::WorldComposer::matches_rule(
+        r, "ClientStaticModelEntity", "artassets/architecture/wallplanks_01/wallplanks_01_b_Mesh", 0x1234, far_pos));
+    EXPECT_TRUE(!fc::bf1::factory::WorldComposer::matches_rule(
+        r, "ClientBreakableModelEntity", "artassets/architecture/wallplanks_01/wallplanks_01_b_Mesh", 0x1234, near_pos));
+
+    fc::bf1::factory::WorldRule va_rule{};
+    va_rule.entity_class = "*";
+    va_rule.match_asset = "0xA9F7C0660";
+    EXPECT_TRUE(fc::bf1::factory::WorldComposer::matches_rule(
+        va_rule, "ClientStaticModelEntity", "anything", 0xA9F7C0660ULL, far_pos));
+    EXPECT_TRUE(!fc::bf1::factory::WorldComposer::matches_rule(
+        va_rule, "ClientStaticModelEntity", "anything", 0xA9F7C0661ULL, far_pos));
+
+    fc::bf1::factory::WorldComposer wc;
+    const uint64_t id1 = wc.add_rule(r);
+    const uint64_t id2 = wc.add_rule(va_rule);
+    EXPECT_TRUE(id1 == 1 && id2 == 2);
+    EXPECT_TRUE(wc.list_rules().size() == 2);
+    EXPECT_TRUE(wc.remove_rule(id1));
+    EXPECT_TRUE(wc.list_rules().size() == 1);
+    wc.clear_rules();
+    EXPECT_TRUE(wc.list_rules().empty());
+}
+
 } // namespace
 
 int main() {
@@ -455,7 +499,8 @@ int main() {
         {"vtable_hook", test_vtable_hook},
         {"stub_hook", test_stub_hook},
         {"ipc_server", test_ipc_server},
-        {"synthetic_bf1_rtti_probe", test_synthetic_bf1_rtti_probe}
+        {"synthetic_bf1_rtti_probe", test_synthetic_bf1_rtti_probe},
+        {"world_composer_rules", test_world_composer_rules}
     };
 
     for (const auto& c : cases) {

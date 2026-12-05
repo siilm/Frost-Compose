@@ -31,3 +31,8 @@
 - **Symptom**: Enabling FreeCam moves 3D-to-2D HUD interaction icons (e.g., vehicle prompts), while the actual rendered 3D world remains locked to the first-person soldier view.
 - **Root Cause**: `GameRenderer` double-buffers `RenderView` (`GR + 0x60` -> `GR + 0x90` feeds UI/HUD, while `GR + 0x7720` -> `GR + 0x7750` feeds the 3D world GPU render thread via `RenderView::CopyToWorldView` at `.link` stub `0x140F72590`).
 - **Fix / Rule**: Hook `RenderView::CopyToWorldView` (`0x140F72590`) via `StubHook` and override both `GR + 0x60` and `GR + 0x7720` (`+0x00`, `+0x40`, zero `+0x80` origin, `+0x2A0`, `+0x2E0`, `+0x320`, `+0x460`).
+
+## 7. Moving static entities out of Havok world AABB (`Y - 5000`) breaks `EventId_Enable` physics restoration
+- **Symptom**: After deleting a `ClientStaticModelEntity` by burying its transform at `Y - 5000` and firing `EventId_Disable` (`0xF90216B1`), calling `EventId_Enable` (`0x8BA423E4`) before restoring its original transform leaves Havok collision permanently missing at the restored coordinates.
+- **Root Cause**: `EventId_Disable` already removes both the `WorldRenderScene` visual handle and Havok physics bodies natively; calling `EventId_Enable` while the entity transform is outside Havok's broadphase bounds causes Havok to skip re-adding the body, and subsequent `SetTransform` (`vtable[27]`) does not teleport static bodies when `TeleportPhysicsOnTransformChanges == false`.
+- **Fix / Rule**: Delete via native `EventId_Disable` (`0xF90216B1`) alone (zero underground teleport hack). For move or restore operations, always bracket mutations in `EventId_Disable -> mutate MeshModel / SetTransform -> EventId_Enable`.

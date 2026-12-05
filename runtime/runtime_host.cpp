@@ -15,7 +15,7 @@
 namespace fc {
 
 namespace {
-constexpr const char* kRuntimeVersion = "0.1.0-m1";
+constexpr const char* kRuntimeVersion = "0.2.0-m2";
 
 std::string fmt_vec3(const float v[3]) {
     char buf[96]{};
@@ -208,20 +208,48 @@ void RuntimeHost::initialize_worker() {
 
     init_host_api();
 
-    // M1: Resolve BF1 world/renderer singletons and install GameRenderer frame hook (fail-closed on non-BF1 hosts).
+    // M1/M2: Resolve BF1 world/renderer singletons, initialize WorldComposer & GameRenderer frame hook.
     fc::pe::ModuleFingerprint fp_copy;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         fp_copy = host_fingerprint_;
     }
     if (world_service_.init(fp_copy)) {
+        world_composer_.init(fp_copy, &world_service_);
         if (camera_controller_.init(fp_copy, &world_service_, &ipc_server_.engine_queue())) {
+            composer_frame_cb_id_ = camera_controller_.register_frame_callback(
+                [](float /*dt*/, void* ud) {
+                    auto* self = static_cast<RuntimeHost*>(ud);
+                    if (!self) return;
+                    std::unique_lock<std::mutex> lk(self->state_mu_, std::try_to_lock);
+                    const fc::bf1::rtti::TypeInfoCatalog* cat =
+                        (lk.owns_lock() && !self->rtti_catalog_.types.empty()) ? &self->rtti_catalog_ : nullptr;
+                    self->world_composer_.on_level_check_engine_thread(cat);
+                },
+                this);
             load_local_mods_if_present();
         }
     }
 
     register_ipc_methods();
     ipc_server_.start(fc::ipc::kDefaultPipeName);
+}
+
+bool RuntimeHost::ensure_rtti_catalog() {
+    fc::pe::ModuleFingerprint fp_copy;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (!rtti_catalog_.types.empty()) return true;
+        fp_copy = host_fingerprint_;
+    }
+    fc::bf1::rtti::TypeInfoCatalog cat;
+    if (!fc::bf1::rtti::discover_and_build_catalog(fp_copy, cat)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(state_mu_);
+    rtti_probed_ = true;
+    rtti_catalog_ = std::move(cat);
+    return true;
 }
 
 void RuntimeHost::init_host_api() {
@@ -616,7 +644,21 @@ void RuntimeHost::register_ipc_methods() {
         fc::json::extract_double_param(params, "max_distance", max_dist);
         fc::json::extract_double_param(params, "flags", flags_d);
 
-        auto fut = ipc_server_.engine_queue().enqueue([this, max_dist, flags_d]() {
+        double fx = 0.0, fy = 0.0, fz = 0.0, tx = 0.0, ty = 0.0, tz = 0.0;
+        const bool has_explicit =
+            fc::json::extract_double_param(params, "from_x", fx) &&
+            fc::json::extract_double_param(params, "from_y", fy) &&
+            fc::json::extract_double_param(params, "from_z", fz) &&
+            fc::json::extract_double_param(params, "to_x", tx) &&
+            fc::json::extract_double_param(params, "to_y", ty) &&
+            fc::json::extract_double_param(params, "to_z", tz);
+
+        auto fut = ipc_server_.engine_queue().enqueue([this, has_explicit, fx, fy, fz, tx, ty, tz, max_dist, flags_d]() {
+            if (has_explicit) {
+                float f[3] = {static_cast<float>(fx), static_cast<float>(fy), static_cast<float>(fz)};
+                float t[3] = {static_cast<float>(tx), static_cast<float>(ty), static_cast<float>(tz)};
+                return world_service_.raycast_on_engine_thread(f, t, static_cast<int32_t>(flags_d));
+            }
             return world_service_.raycast_from_camera_on_engine_thread(
                 static_cast<float>(max_dist), static_cast<int32_t>(flags_d));
         });
@@ -642,6 +684,268 @@ void RuntimeHost::register_ipc_methods() {
             "\"entity_type\":" + fc::json::quote(rc.entity_type_name) + ","
             "\"entity_data\":" + fc::json::quote(rc.entity_data_name) +
             "}";
+        return true;
+    });
+
+    ipc_server_.register_method("inspect_nearby", [this](const std::string& params, std::string& out_res, std::string& err) {
+        if (!world_service_.is_ready() || !camera_controller_.is_hooked()) {
+            err = "WorldService or engine frame hook is not active";
+            return false;
+        }
+        if (!ensure_rtti_catalog()) {
+            err = "Failed to initialize RTTI catalog";
+            return false;
+        }
+
+        double radius = 25.0;
+        double max_d = 48.0;
+        bool include_smg = true;
+        fc::json::extract_double_param(params, "radius", radius);
+        fc::json::extract_double_param(params, "max", max_d);
+        fc::json::extract_bool_param(params, "include_smg", include_smg);
+
+        double ox = 0.0, oy = 0.0, oz = 0.0;
+        bool has_origin =
+            fc::json::extract_double_param(params, "x", ox) &&
+            fc::json::extract_double_param(params, "y", oy) &&
+            fc::json::extract_double_param(params, "z", oz);
+        if (!has_origin) {
+            const auto cam = world_service_.read_camera_snapshot();
+            ox = cam.pos[0]; oy = cam.pos[1]; oz = cam.pos[2];
+        }
+
+        const size_t max_n = static_cast<size_t>(std::clamp(max_d, 1.0, 256.0));
+        auto fut = ipc_server_.engine_queue().enqueue([this, ox, oy, oz, radius, include_smg, max_n]() {
+            float origin[3] = {static_cast<float>(ox), static_cast<float>(oy), static_cast<float>(oz)};
+            std::lock_guard<std::mutex> lk(state_mu_);
+            return world_composer_.inspect_nearby_on_engine_thread(
+                rtti_catalog_, origin, static_cast<float>(radius), include_smg, max_n);
+        });
+
+        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            err = "Timed out waiting for engine frame tick to inspect nearby objects";
+            return false;
+        }
+
+        const auto items = fut.get();
+        std::ostringstream oss;
+        oss << "{\"count\":" << items.size() << ",\"objects\":[";
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& o = items[i];
+            char dbuf[32]{};
+            std::snprintf(dbuf, sizeof(dbuf), "%.2f", o.distance);
+            oss << (i == 0 ? "" : ",")
+                << "{\"va\":" << fc::json::hex_u64(o.entity_va)
+                << ",\"class\":" << fc::json::quote(o.entity_class)
+                << ",\"asset\":" << fc::json::quote(o.asset_name)
+                << ",\"pos\":" << fmt_vec3(o.pos)
+                << ",\"distance\":" << dbuf
+                << ",\"active\":" << (o.active ? "true" : "false")
+                << ",\"has_physics\":" << (o.has_physics ? "true" : "false")
+                << ",\"physics_in_world\":" << (o.physics_in_world ? "true" : "false")
+                << ",\"mesh_model\":" << fc::json::hex_u64(o.mesh_model_va)
+                << ",\"group_index\":" << o.group_index
+                << "}";
+        }
+        oss << "]}";
+        out_res = oss.str();
+        return true;
+    });
+
+    ipc_server_.register_method("list_loaded_meshes", [this](const std::string& params, std::string& out_res, std::string& err) {
+        if (!world_service_.is_ready() || !camera_controller_.is_hooked()) {
+            err = "WorldService or engine frame hook is not active";
+            return false;
+        }
+        if (!ensure_rtti_catalog()) {
+            err = "Failed to initialize RTTI catalog";
+            return false;
+        }
+
+        std::string filter;
+        double max_d = 128.0;
+        fc::json::extract_string_param(params, "filter", filter);
+        fc::json::extract_double_param(params, "max", max_d);
+        const size_t max_n = static_cast<size_t>(std::clamp(max_d, 1.0, 512.0));
+
+        auto fut = ipc_server_.engine_queue().enqueue([this, filter, max_n]() {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            return world_composer_.list_loaded_meshes_on_engine_thread(rtti_catalog_, filter, max_n);
+        });
+
+        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            err = "Timed out listing loaded meshes";
+            return false;
+        }
+
+        const auto list = fut.get();
+        std::ostringstream oss;
+        oss << "{\"count\":" << list.size() << ",\"meshes\":[";
+        for (size_t i = 0; i < list.size(); ++i) {
+            const auto& m = list[i];
+            oss << (i == 0 ? "" : ",")
+                << "{\"asset\":" << fc::json::quote(m.asset_name)
+                << ",\"class\":" << fc::json::quote(m.entity_class)
+                << ",\"mesh_model\":" << fc::json::hex_u64(m.mesh_model_va)
+                << ",\"mesh_asset\":" << fc::json::hex_u64(m.mesh_asset_va)
+                << ",\"instances\":" << m.instance_count
+                << "}";
+        }
+        oss << "]}";
+        out_res = oss.str();
+        return true;
+    });
+
+    ipc_server_.register_method("world_rule_add", [this](const std::string& params, std::string& out_res, std::string& err) {
+        std::string action_str = "delete";
+        fc::json::extract_string_param(params, "action", action_str);
+        fc::bf1::factory::RuleAction act{};
+        if (!fc::bf1::factory::WorldComposer::parse_action(action_str, act)) {
+            err = "Invalid action (expected: delete | replace_mesh | move)";
+            return false;
+        }
+
+        fc::bf1::factory::WorldRule rule{};
+        rule.action = act;
+        fc::json::extract_string_param(params, "class", rule.entity_class);
+        if (rule.entity_class.empty()) rule.entity_class = "*";
+        fc::json::extract_string_param(params, "match_asset", rule.match_asset);
+        fc::json::extract_string_param(params, "replace_asset", rule.replace_asset);
+
+        if (rule.action == fc::bf1::factory::RuleAction::ReplaceMesh && rule.replace_asset.empty()) {
+            err = "replace_mesh rule requires non-empty replace_asset";
+            return false;
+        }
+
+        double cx = 0.0, cy = 0.0, cz = 0.0, rad = 0.0;
+        if (fc::json::extract_double_param(params, "x", cx) &&
+            fc::json::extract_double_param(params, "y", cy) &&
+            fc::json::extract_double_param(params, "z", cz) &&
+            fc::json::extract_double_param(params, "radius", rad) && rad > 0.0) {
+            rule.has_bounds = true;
+            rule.center[0] = static_cast<float>(cx);
+            rule.center[1] = static_cast<float>(cy);
+            rule.center[2] = static_cast<float>(cz);
+            rule.radius = static_cast<float>(rad);
+        }
+
+        double dx = 0.0, dy = 0.0, dz = 0.0;
+        if (fc::json::extract_double_param(params, "dx", dx) |
+            fc::json::extract_double_param(params, "dy", dy) |
+            fc::json::extract_double_param(params, "dz", dz)) {
+            rule.has_offset = true;
+            rule.offset[0] = static_cast<float>(dx);
+            rule.offset[1] = static_cast<float>(dy);
+            rule.offset[2] = static_cast<float>(dz);
+        }
+
+        double tx = 0.0, ty = 0.0, tz = 0.0;
+        if (fc::json::extract_double_param(params, "to_x", tx) &&
+            fc::json::extract_double_param(params, "to_y", ty) &&
+            fc::json::extract_double_param(params, "to_z", tz)) {
+            rule.has_target_pos = true;
+            rule.target_pos[0] = static_cast<float>(tx);
+            rule.target_pos[1] = static_cast<float>(ty);
+            rule.target_pos[2] = static_cast<float>(tz);
+        }
+
+        const uint64_t rule_id = world_composer_.add_rule(std::move(rule));
+
+        bool apply_now = true;
+        fc::json::extract_bool_param(params, "apply_now", apply_now);
+
+        fc::bf1::factory::ApplyRulesSummary sum{};
+        if (apply_now && world_service_.is_ready() && camera_controller_.is_hooked() && ensure_rtti_catalog()) {
+            auto fut = ipc_server_.engine_queue().enqueue([this]() {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                return world_composer_.apply_rules_on_engine_thread(rtti_catalog_);
+            });
+            if (fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
+                sum = fut.get();
+            }
+        }
+
+        out_res = "{"
+            "\"rule_id\":" + std::to_string(rule_id) + ","
+            "\"matched\":" + std::to_string(sum.entities_matched) + ","
+            "\"deleted\":" + std::to_string(sum.entities_deleted) + ","
+            "\"replaced\":" + std::to_string(sum.entities_replaced) + ","
+            "\"moved\":" + std::to_string(sum.entities_moved) + ","
+            "\"bundle_misses\":" + std::to_string(sum.bundle_misses) +
+            "}";
+        return true;
+    });
+
+    ipc_server_.register_method("world_rule_list", [this](const std::string&, std::string& out_res, std::string&) {
+        const auto rules = world_composer_.list_rules();
+        std::ostringstream oss;
+        oss << "{\"count\":" << rules.size()
+            << ",\"mutated_entities\":" << world_composer_.mutated_count()
+            << ",\"rules\":[";
+        for (size_t i = 0; i < rules.size(); ++i) {
+            const auto& r = rules[i];
+            oss << (i == 0 ? "" : ",")
+                << "{\"id\":" << r.id
+                << ",\"action\":" << fc::json::quote(fc::bf1::factory::WorldComposer::action_to_string(r.action))
+                << ",\"class\":" << fc::json::quote(r.entity_class)
+                << ",\"match_asset\":" << fc::json::quote(r.match_asset)
+                << ",\"replace_asset\":" << fc::json::quote(r.replace_asset)
+                << ",\"has_bounds\":" << (r.has_bounds ? "true" : "false")
+                << "}";
+        }
+        oss << "]}";
+        out_res = oss.str();
+        return true;
+    });
+
+    ipc_server_.register_method("world_apply_rules", [this](const std::string&, std::string& out_res, std::string& err) {
+        if (!world_service_.is_ready() || !camera_controller_.is_hooked()) {
+            err = "WorldService or engine frame hook is not active";
+            return false;
+        }
+        if (!ensure_rtti_catalog()) {
+            err = "Failed to initialize RTTI catalog";
+            return false;
+        }
+        auto fut = ipc_server_.engine_queue().enqueue([this]() {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            return world_composer_.apply_rules_on_engine_thread(rtti_catalog_);
+        });
+        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            err = "Timed out applying WorldComposer rules";
+            return false;
+        }
+        const auto sum = fut.get();
+        out_res = "{"
+            "\"rules\":" + std::to_string(sum.rules_evaluated) + ","
+            "\"matched\":" + std::to_string(sum.entities_matched) + ","
+            "\"deleted\":" + std::to_string(sum.entities_deleted) + ","
+            "\"replaced\":" + std::to_string(sum.entities_replaced) + ","
+            "\"moved\":" + std::to_string(sum.entities_moved) + ","
+            "\"bundle_misses\":" + std::to_string(sum.bundle_misses) +
+            "}";
+        return true;
+    });
+
+    ipc_server_.register_method("world_restore", [this](const std::string& params, std::string& out_res, std::string& err) {
+        bool clear_rules = false;
+        fc::json::extract_bool_param(params, "clear_rules", clear_rules);
+        if (clear_rules) {
+            world_composer_.clear_rules();
+        }
+        uint32_t restored = 0;
+        if (world_service_.is_ready() && camera_controller_.is_hooked()) {
+            auto fut = ipc_server_.engine_queue().enqueue([this]() {
+                return world_composer_.restore_all_on_engine_thread();
+            });
+            if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+                err = "Timed out restoring mutated entities";
+                return false;
+            }
+            restored = fut.get();
+        }
+        out_res = "{\"restored\":" + std::to_string(restored) +
+                  ",\"rules_cleared\":" + std::string(clear_rules ? "true" : "false") + "}";
         return true;
     });
 
@@ -762,6 +1066,18 @@ void RuntimeHost::shutdown_internal() {
     fc::log::info("runtime", "shutting down fc_runtime");
     ipc_server_.stop();
 
+    // 0. Restore any live WorldComposer scene mutations on the engine thread while hooks are still ticking.
+    if (composer_frame_cb_id_ != 0) {
+        camera_controller_.unregister_frame_callback(composer_frame_cb_id_);
+        composer_frame_cb_id_ = 0;
+    }
+    if (world_composer_.mutated_count() > 0 && camera_controller_.is_hooked()) {
+        auto fut = ipc_server_.engine_queue().enqueue([this]() {
+            return world_composer_.restore_all_on_engine_thread();
+        });
+        fut.wait_for(std::chrono::seconds(2));
+    }
+
     // 1. Notify all loaded C-ABI mods to clean up callbacks/overrides in reverse load order.
     std::vector<LoadedMod> mods_to_free;
     {
@@ -785,6 +1101,7 @@ void RuntimeHost::shutdown_internal() {
         }
     }
 
+    world_composer_.shutdown();
     world_service_.shutdown();
     hook_hub_.shutdown();
     fc::log::info("runtime", "fc_runtime shutdown complete");
