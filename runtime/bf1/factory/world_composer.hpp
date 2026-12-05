@@ -49,12 +49,18 @@ struct VerifiedFactoryOffsets {
     static constexpr size_t kMeshModelAsset          = 0x00;  // MeshAsset*
     static constexpr size_t kMeshModelMeshSet        = 0x08;  // MeshSet*
 
-    /* ClientPhysicsComponent (StaticModel / BreakableModel / StaticModelGroup) */
+    /* Server world (world_id = 1) unencrypted entity list offset on Server* ClassInfo */
+    static constexpr size_t kServerClassInfoListHead = 0x80; // ClassInfo + ((1 + 3) << 5)
+    static constexpr size_t kEntityListNodeOffset    = 0x50; // Node sits at entity + 0x50
+
+    /* ClientPhysicsComponent (StaticModel / BreakableModel / StaticModelGroup / Server equivalents) */
     static constexpr size_t kPhysBodyHandles         = 0x30;  // uint32_t* body_handles
     static constexpr size_t kPhysManager             = 0x58;  // PhysicsManager*
     static constexpr size_t kPhysBodyCount           = 0x60;  // uint16_t body_count
     static constexpr size_t kPhysSmgMeshVecBegin     = 0x68;  // RigidMeshEntity** begin (on SMG PhysicsComponent)
     static constexpr size_t kPhysSmgMeshVecEnd       = 0x70;  // RigidMeshEntity** end
+    static constexpr size_t kPhysVtAddToWorld        = 27;    // void __fastcall(void* phys_comp) -> enables/adds Havok collision only
+    static constexpr size_t kPhysVtRemoveFromWorld   = 28;    // void __fastcall(void* phys_comp) -> disables/removes Havok collision only
     static constexpr size_t kPhysVtIsInWorld         = 30;    // bool __fastcall(void* phys_comp)
     static constexpr size_t kPhysVtDisableBodies     = 32;    // void __fastcall(void* phys_comp)
     static constexpr size_t kPhysVtEnableBodies      = 33;    // void __fastcall(void* phys_comp)
@@ -74,7 +80,8 @@ struct alignas(8) EntityEvent {
 enum class RuleAction {
     Delete = 0,
     ReplaceMesh = 1,
-    Move = 2
+    Move = 2,
+    DisableCollision = 3
 };
 
 struct WorldRule {
@@ -119,6 +126,7 @@ struct LoadedMeshEntry {
 
 struct MutatedEntityRecord {
     uintptr_t             entity_va = 0;
+    uintptr_t             paired_server_va = 0;
     std::string           entity_class;
     std::string           orig_asset_name;
     uintptr_t             orig_mesh_model_va = 0;
@@ -128,6 +136,7 @@ struct MutatedEntityRecord {
     bool                  physics_moved = false;
     bool                  hidden = false;
     bool                  mesh_swapped = false;
+    bool                  collision_disabled = false;
 };
 
 struct ApplyRulesSummary {
@@ -136,6 +145,7 @@ struct ApplyRulesSummary {
     uint32_t entities_deleted = 0;
     uint32_t entities_replaced = 0;
     uint32_t entities_moved = 0;
+    uint32_t entities_collision_disabled = 0;
     uint32_t bundle_misses = 0;
 };
 
@@ -206,22 +216,36 @@ private:
     bool send_entity_event(uintptr_t entity_va, uint32_t event_id) const;
     bool is_entity_active(uintptr_t entity_va) const;
     bool is_physics_in_world(uintptr_t entity_va, bool& out_has_physics) const;
+    bool set_physics_collision_enabled(uintptr_t entity_va, bool enabled) const;
+    uintptr_t find_paired_server_entity(const fc::bf1::rtti::TypeInfoCatalog& catalog,
+                                        std::string_view client_class,
+                                        uintptr_t client_entity_va,
+                                        const float client_pos[3]) const;
 
     MutatedEntityRecord& get_or_record_original(uintptr_t entity_va,
+                                                uintptr_t paired_server_va,
                                                 std::string_view entity_class,
                                                 std::string_view asset_name,
                                                 uintptr_t mesh_model_va);
 
     bool delete_entity_engine_thread(uintptr_t entity_va,
+                                     uintptr_t paired_server_va,
                                      std::string_view entity_class,
                                      std::string_view asset_name,
                                      uintptr_t mesh_model_va);
+    bool disable_collision_engine_thread(uintptr_t entity_va,
+                                         uintptr_t paired_server_va,
+                                         std::string_view entity_class,
+                                         std::string_view asset_name,
+                                         uintptr_t mesh_model_va);
     bool replace_mesh_engine_thread(uintptr_t entity_va,
+                                    uintptr_t paired_server_va,
                                     std::string_view entity_class,
                                     std::string_view asset_name,
                                     uintptr_t cur_mesh_model_va,
                                     uintptr_t target_mesh_model_va);
     bool move_entity_engine_thread(uintptr_t entity_va,
+                                   uintptr_t paired_server_va,
                                    std::string_view entity_class,
                                    std::string_view asset_name,
                                    uintptr_t mesh_model_va,

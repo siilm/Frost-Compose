@@ -94,9 +94,10 @@ void WorldComposer::shutdown() {
 
 std::string WorldComposer::action_to_string(RuleAction a) {
     switch (a) {
-        case RuleAction::Delete:      return "delete";
-        case RuleAction::ReplaceMesh: return "replace_mesh";
-        case RuleAction::Move:        return "move";
+        case RuleAction::Delete:           return "delete";
+        case RuleAction::ReplaceMesh:      return "replace_mesh";
+        case RuleAction::Move:             return "move";
+        case RuleAction::DisableCollision: return "disable_collision";
     }
     return "delete";
 }
@@ -113,6 +114,10 @@ bool WorldComposer::parse_action(std::string_view s, RuleAction& out) {
     }
     if (low == "move" || low == "transform") {
         out = RuleAction::Move;
+        return true;
+    }
+    if (low == "disable_collision" || low == "no_collision" || low == "remove_collision") {
+        out = RuleAction::DisableCollision;
         return true;
     }
     return false;
@@ -262,6 +267,91 @@ bool WorldComposer::is_physics_in_world(uintptr_t entity_va, bool& out_has_physi
     }
     using IsInWorldFn = bool(__fastcall*)(void*);
     return reinterpret_cast<IsInWorldFn>(fn_va)(reinterpret_cast<void*>(pcomp));
+}
+
+bool WorldComposer::set_physics_collision_enabled(uintptr_t entity_va, bool enabled) const {
+    uintptr_t pcomp = 0;
+    if (!fc::mem::safe_read(entity_va + VerifiedFactoryOffsets::kEntityPhysicsComp, pcomp) ||
+        !fc::mem::is_canonical_user_ptr(pcomp)) {
+        return false;
+    }
+    uintptr_t vt = 0;
+    if (!fc::mem::safe_read(pcomp, vt) || !is_module_vtable(vt)) return false;
+
+    // Verified from ClientPhysicsEntity::deactivatePhysics (0x145DB1550):
+    // Disable collision = vt[32] (+0x100, hkpWorld remove) -> vt[28] (+0xE0, deactivate bodies/breakables).
+    // Enable  collision = vt[27] (+0xD8, activate bodies/breakables) -> vt[33] (+0x108, hkpWorld add).
+    const size_t first_slot  = enabled ? VerifiedFactoryOffsets::kPhysVtAddToWorld : VerifiedFactoryOffsets::kPhysVtDisableBodies;
+    const size_t second_slot = enabled ? VerifiedFactoryOffsets::kPhysVtEnableBodies : VerifiedFactoryOffsets::kPhysVtRemoveFromWorld;
+
+    uintptr_t fn1 = 0, fn2 = 0;
+    if (!fc::mem::safe_read(vt + first_slot * sizeof(uintptr_t), fn1) || !is_module_vtable(fn1) ||
+        !fc::mem::safe_read(vt + second_slot * sizeof(uintptr_t), fn2) || !is_module_vtable(fn2)) {
+        return false;
+    }
+    using PhysToggleFn = void(__fastcall*)(void*);
+    reinterpret_cast<PhysToggleFn>(fn1)(reinterpret_cast<void*>(pcomp));
+    reinterpret_cast<PhysToggleFn>(fn2)(reinterpret_cast<void*>(pcomp));
+    return true;
+}
+
+uintptr_t WorldComposer::find_paired_server_entity(const fc::bf1::rtti::TypeInfoCatalog& catalog,
+                                                   std::string_view client_class,
+                                                   uintptr_t client_entity_va,
+                                                   const float client_pos[3]) const {
+    std::string_view server_class;
+    if (client_class == "ClientBreakableModelEntity") {
+        server_class = "ServerBreakableModelEntity";
+    } else if (client_class == "ClientStaticModelEntity") {
+        server_class = "ServerStaticModelEntity";
+    } else {
+        return 0;
+    }
+
+    const auto* ti = catalog.find_by_name(server_class);
+    if (!ti || !ti->is_class || ti->type_info_va == 0) return 0;
+
+    uintptr_t client_data = 0;
+    if (!fc::mem::safe_read(client_entity_va + VerifiedFactoryOffsets::kEntityData, client_data) ||
+        !fc::mem::is_canonical_user_ptr(client_data)) {
+        return 0;
+    }
+
+    uintptr_t node = 0;
+    if (!fc::mem::safe_read(ti->type_info_va + VerifiedFactoryOffsets::kServerClassInfoListHead, node) ||
+        !fc::mem::is_canonical_user_ptr(node) || (node & (1ULL << 63))) {
+        return 0;
+    }
+
+    uintptr_t best_va = 0;
+    float best_d2 = 0.25f; // within 0.5m exact match
+    size_t steps = 0;
+    while (fc::mem::is_canonical_user_ptr(node) && steps < 8192) {
+        const uintptr_t ent = node - VerifiedFactoryOffsets::kEntityListNodeOffset;
+        uintptr_t sdata = 0;
+        if (fc::mem::safe_read(ent + VerifiedFactoryOffsets::kEntityData, sdata) && sdata == client_data) {
+            fc::bf1::world::Mat4 smat{};
+            if (read_entity_transform(ent, smat)) {
+                const float dx = smat.m[12] - client_pos[0];
+                const float dy = smat.m[13] - client_pos[1];
+                const float dz = smat.m[14] - client_pos[2];
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best_va = ent;
+                    if (d2 < 1e-4f) break;
+                }
+            }
+        }
+        uintptr_t next = 0;
+        if (!fc::mem::safe_read(node, next) || next == node || !fc::mem::is_canonical_user_ptr(next)) {
+            break;
+        }
+        node = next;
+        ++steps;
+    }
+
+    return best_va;
 }
 
 bool WorldComposer::read_entity_transform(uintptr_t entity_va, fc::bf1::world::Mat4& out_mat) const {
@@ -467,17 +557,22 @@ std::vector<LoadedMeshEntry> WorldComposer::list_loaded_meshes_on_engine_thread(
 }
 
 MutatedEntityRecord& WorldComposer::get_or_record_original(uintptr_t entity_va,
+                                                           uintptr_t paired_server_va,
                                                            std::string_view entity_class,
                                                            std::string_view asset_name,
                                                            uintptr_t mesh_model_va) {
     for (auto& rec : mutated_) {
         if (rec.entity_va == entity_va) {
+            if (rec.paired_server_va == 0 && paired_server_va != 0) {
+                rec.paired_server_va = paired_server_va;
+            }
             return rec;
         }
     }
 
     MutatedEntityRecord rec{};
     rec.entity_va = entity_va;
+    rec.paired_server_va = paired_server_va;
     rec.entity_class = std::string(entity_class);
     rec.orig_asset_name = std::string(asset_name);
     rec.orig_mesh_model_va = mesh_model_va;
@@ -488,16 +583,18 @@ MutatedEntityRecord& WorldComposer::get_or_record_original(uintptr_t entity_va,
 }
 
 bool WorldComposer::delete_entity_engine_thread(uintptr_t entity_va,
+                                                uintptr_t paired_server_va,
                                                 std::string_view entity_class,
                                                 std::string_view asset_name,
                                                 uintptr_t mesh_model_va) {
-    MutatedEntityRecord& rec = get_or_record_original(entity_va, entity_class, asset_name, mesh_model_va);
+    MutatedEntityRecord& rec = get_or_record_original(entity_va, paired_server_va, entity_class, asset_name, mesh_model_va);
     if (rec.hidden) {
         return true;
     }
 
     // Native EventId_Disable (0xF90216B1) cleanly unregisters BOTH the visual MeshModel
-    // from WorldRenderScene AND the Havok physics bodies from PhysicsManager (verified live via PhysicsRayQuery).
+    // from WorldRenderScene AND the Client Havok physics bodies. If a local Server* twin
+    // exists (offline/listen server), also disable its Server Havok collision to prevent rubber-banding.
     bool has_phys = false;
     is_physics_in_world(entity_va, has_phys);
 
@@ -505,9 +602,16 @@ bool WorldComposer::delete_entity_engine_thread(uintptr_t entity_va,
         return false;
     }
 
+    bool server_synced = false;
+    if (rec.paired_server_va != 0) {
+        server_synced = set_physics_collision_enabled(rec.paired_server_va, false);
+    }
+
     rec.hidden = true;
-    fc::log::info("factory", "deleted entity (native visual + Havok physics parity)", {
+    fc::log::info("factory", "deleted entity (Client visual+physics + Server physics parity)", {
         {"va", hex_va(entity_va)},
+        {"server_va", hex_va(rec.paired_server_va)},
+        {"server_synced", server_synced ? "true" : "false"},
         {"class", std::string(entity_class)},
         {"asset", std::string(asset_name)},
         {"has_physics", has_phys ? "true" : "false"}
@@ -515,7 +619,35 @@ bool WorldComposer::delete_entity_engine_thread(uintptr_t entity_va,
     return true;
 }
 
+bool WorldComposer::disable_collision_engine_thread(uintptr_t entity_va,
+                                                    uintptr_t paired_server_va,
+                                                    std::string_view entity_class,
+                                                    std::string_view asset_name,
+                                                    uintptr_t mesh_model_va) {
+    MutatedEntityRecord& rec = get_or_record_original(entity_va, paired_server_va, entity_class, asset_name, mesh_model_va);
+    if (rec.collision_disabled) {
+        return true;
+    }
+    if (!set_physics_collision_enabled(entity_va, false)) {
+        return false;
+    }
+    bool server_synced = false;
+    if (rec.paired_server_va != 0) {
+        server_synced = set_physics_collision_enabled(rec.paired_server_va, false);
+    }
+    rec.collision_disabled = true;
+    fc::log::info("factory", "disabled Havok collision only (Client + Server, visual mesh preserved)", {
+        {"va", hex_va(entity_va)},
+        {"server_va", hex_va(rec.paired_server_va)},
+        {"server_synced", server_synced ? "true" : "false"},
+        {"class", std::string(entity_class)},
+        {"asset", std::string(asset_name)}
+    });
+    return true;
+}
+
 bool WorldComposer::replace_mesh_engine_thread(uintptr_t entity_va,
+                                               uintptr_t paired_server_va,
                                                std::string_view entity_class,
                                                std::string_view asset_name,
                                                uintptr_t cur_mesh_model_va,
@@ -525,7 +657,7 @@ bool WorldComposer::replace_mesh_engine_thread(uintptr_t entity_va,
         return false;
     }
 
-    MutatedEntityRecord& rec = get_or_record_original(entity_va, entity_class, asset_name, cur_mesh_model_va);
+    MutatedEntityRecord& rec = get_or_record_original(entity_va, paired_server_va, entity_class, asset_name, cur_mesh_model_va);
 
     // 1. Disable cleanly removes the current MeshSet render handle from WorldRenderScene.
     if (is_entity_active(entity_va)) {
@@ -550,11 +682,12 @@ bool WorldComposer::replace_mesh_engine_thread(uintptr_t entity_va,
 }
 
 bool WorldComposer::move_entity_engine_thread(uintptr_t entity_va,
+                                              uintptr_t paired_server_va,
                                               std::string_view entity_class,
                                               std::string_view asset_name,
                                               uintptr_t mesh_model_va,
                                               const WorldRule& rule) {
-    MutatedEntityRecord& rec = get_or_record_original(entity_va, entity_class, asset_name, mesh_model_va);
+    MutatedEntityRecord& rec = get_or_record_original(entity_va, paired_server_va, entity_class, asset_name, mesh_model_va);
     if (!rec.has_orig_transform) return false;
 
     fc::bf1::world::Mat4 next = rec.orig_transform;
@@ -583,9 +716,16 @@ bool WorldComposer::move_entity_engine_thread(uintptr_t entity_va,
         return false;
     }
 
+    if (rec.paired_server_va != 0) {
+        set_physics_collision_enabled(rec.paired_server_va, false);
+        write_entity_transform(rec.paired_server_va, next);
+        set_physics_collision_enabled(rec.paired_server_va, true);
+    }
+
     rec.physics_moved = true;
-    fc::log::info("factory", "moved entity transform (visual + Havok physics parity)", {
+    fc::log::info("factory", "moved entity transform (Client + Server physics parity)", {
         {"va", hex_va(entity_va)},
+        {"server_va", hex_va(rec.paired_server_va)},
         {"class", std::string(entity_class)},
         {"asset", std::string(asset_name)}
     });
@@ -670,21 +810,27 @@ ApplyRulesSummary WorldComposer::apply_rules_on_engine_thread(const fc::bf1::rtt
                 }
 
                 sum.entities_matched++;
+                const uintptr_t paired_server = find_paired_server_entity(catalog, cls, e.entity_va, match_pos);
+
                 std::lock_guard<std::mutex> lk(mu_);
                 if (rule.action == RuleAction::Delete) {
-                    if (delete_entity_engine_thread(e.entity_va, cls, match_name, mm_va)) {
+                    if (delete_entity_engine_thread(e.entity_va, paired_server, cls, match_name, mm_va)) {
                         sum.entities_deleted++;
                     }
                 } else if (rule.action == RuleAction::ReplaceMesh) {
-                    if (replace_mesh_engine_thread(e.entity_va, cls, match_name, mm_va, target_mm_va)) {
+                    if (replace_mesh_engine_thread(e.entity_va, paired_server, cls, match_name, mm_va, target_mm_va)) {
                         sum.entities_replaced++;
                         if (rule.has_offset || rule.has_target_pos) {
-                            move_entity_engine_thread(e.entity_va, cls, match_name, mm_va, rule);
+                            move_entity_engine_thread(e.entity_va, paired_server, cls, match_name, mm_va, rule);
                         }
                     }
                 } else if (rule.action == RuleAction::Move) {
-                    if (move_entity_engine_thread(e.entity_va, cls, match_name, mm_va, rule)) {
+                    if (move_entity_engine_thread(e.entity_va, paired_server, cls, match_name, mm_va, rule)) {
                         sum.entities_moved++;
+                    }
+                } else if (rule.action == RuleAction::DisableCollision) {
+                    if (disable_collision_engine_thread(e.entity_va, paired_server, cls, match_name, mm_va)) {
+                        sum.entities_collision_disabled++;
                     }
                 }
             }
@@ -710,8 +856,8 @@ uint32_t WorldComposer::restore_all_on_engine_thread() {
         uintptr_t vt = 0;
         if (!fc::mem::safe_read(rec.entity_va, vt) || !is_module_vtable(vt)) continue;
 
-        // Disable first so transform + MeshModel restoration applies atomically before Enable re-adds visual & Havok physics.
-        const bool need_reinit = rec.mesh_swapped || rec.physics_moved || rec.hidden;
+        // Disable first so transform + MeshModel + collision restoration applies atomically before Enable re-adds visual & Havok physics.
+        const bool need_reinit = rec.mesh_swapped || rec.physics_moved || rec.hidden || rec.collision_disabled;
         if (need_reinit && is_entity_active(rec.entity_va)) {
             send_entity_event(rec.entity_va, VerifiedFactoryOffsets::kEventIdDisable);
         }
@@ -727,6 +873,13 @@ uint32_t WorldComposer::restore_all_on_engine_thread() {
 
         if (need_reinit && rec.was_active) {
             send_entity_event(rec.entity_va, VerifiedFactoryOffsets::kEventIdEnable);
+        }
+
+        if (rec.paired_server_va != 0 && (rec.hidden || rec.collision_disabled || rec.physics_moved)) {
+            if (rec.physics_moved && rec.has_orig_transform) {
+                write_entity_transform(rec.paired_server_va, rec.orig_transform);
+            }
+            set_physics_collision_enabled(rec.paired_server_va, true);
         }
 
         restored++;

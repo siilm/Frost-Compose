@@ -448,6 +448,7 @@ void test_world_composer_rules() {
     EXPECT_TRUE(fc::bf1::factory::WorldComposer::parse_action("delete", act) && act == fc::bf1::factory::RuleAction::Delete);
     EXPECT_TRUE(fc::bf1::factory::WorldComposer::parse_action("replace_mesh", act) && act == fc::bf1::factory::RuleAction::ReplaceMesh);
     EXPECT_TRUE(fc::bf1::factory::WorldComposer::parse_action("move", act) && act == fc::bf1::factory::RuleAction::Move);
+    EXPECT_TRUE(fc::bf1::factory::WorldComposer::parse_action("disable_collision", act) && act == fc::bf1::factory::RuleAction::DisableCollision);
     EXPECT_TRUE(!fc::bf1::factory::WorldComposer::parse_action("invalid_op", act));
 
     fc::bf1::factory::WorldRule r{};

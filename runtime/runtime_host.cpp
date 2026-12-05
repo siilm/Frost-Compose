@@ -842,7 +842,7 @@ void RuntimeHost::register_ipc_methods() {
         fc::json::extract_string_param(params, "action", action_str);
         fc::bf1::factory::RuleAction act{};
         if (!fc::bf1::factory::WorldComposer::parse_action(action_str, act)) {
-            err = "Invalid action (expected: delete | replace_mesh | move)";
+            err = "Invalid action (expected: delete | replace_mesh | move | disable_collision)";
             return false;
         }
 
@@ -912,6 +912,7 @@ void RuntimeHost::register_ipc_methods() {
             "\"deleted\":" + std::to_string(sum.entities_deleted) + ","
             "\"replaced\":" + std::to_string(sum.entities_replaced) + ","
             "\"moved\":" + std::to_string(sum.entities_moved) + ","
+            "\"collision_disabled\":" + std::to_string(sum.entities_collision_disabled) + ","
             "\"bundle_misses\":" + std::to_string(sum.bundle_misses) +
             "}";
         return true;
@@ -963,6 +964,7 @@ void RuntimeHost::register_ipc_methods() {
             "\"deleted\":" + std::to_string(sum.entities_deleted) + ","
             "\"replaced\":" + std::to_string(sum.entities_replaced) + ","
             "\"moved\":" + std::to_string(sum.entities_moved) + ","
+            "\"collision_disabled\":" + std::to_string(sum.entities_collision_disabled) + ","
             "\"bundle_misses\":" + std::to_string(sum.bundle_misses) +
             "}";
         return true;
