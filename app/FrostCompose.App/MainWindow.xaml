@@ -238,12 +238,34 @@
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
 
-                    <TextBlock Grid.Row="0" Text="模组管理（C-ABI Plugins &amp; Local Mods）" FontSize="20" FontWeight="Bold" Margin="0,0,0,14"/>
+                    <TextBlock Grid.Row="0" Text="模组管理（C-ABI Plugins &amp; Local Mods）" FontSize="20" FontWeight="Bold" Margin="0,0,0,12"/>
 
-                    <Border Grid.Row="1" Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                    <!-- Legacy dinput8.dll conflict warning banner -->
+                    <Border Grid.Row="1" Background="#2A1F0D" BorderBrush="{StaticResource AccentWarn}" BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,10">
+                        <Border.Style>
+                            <Style TargetType="Border">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding HasLegacyDinput8}" Value="True">
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
+                        <DockPanel>
+                            <Button DockPanel.Dock="Right" Content="一键停用旧版 dinput8.dll" Style="{StaticResource PrimaryButton}" Command="{Binding DisableLegacyDinput8Command}" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="检测到游戏目录仍残留旧版 dinput8.dll 代理，会绕过 Frost Compose 强制加载离线人机（禁用模组也无法阻止）" FontSize="12.5" FontWeight="SemiBold" Foreground="#FDE68A" TextWrapping="Wrap"/>
+                                <TextBlock Text="{Binding LegacyDinput8Path}" FontSize="11" FontFamily="Consolas" Foreground="#FCD34D" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <Border Grid.Row="2" Style="{StaticResource CardBorder}" Margin="0,0,0,12">
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
@@ -258,7 +280,7 @@
                         </Grid>
                     </Border>
 
-                    <Border Grid.Row="2" Style="{StaticResource CardBorder}">
+                    <Border Grid.Row="3" Style="{StaticResource CardBorder}">
                         <DockPanel>
                             <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
                                 <TextBlock Text="已安装模组包（mods/*/mod.json）与运行中 DLL" Style="{StaticResource SectionTitle}" Margin="0"/>

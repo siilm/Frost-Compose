@@ -2,6 +2,7 @@
 
 #include "core/json_mini.hpp"
 #include "core/log.hpp"
+#include "core/pattern_scanner.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -239,19 +240,39 @@ void RuntimeHost::initialize_worker() {
 
     init_host_api();
 
-    // Load enabled "early" mods (e.g. bf1-robot) BEFORE waiting for GameRenderer/engine boot.
-    load_manifest_mods_for_stage("early");
-
     // Start IPC immediately so desktop console / CLI can query status even during early boot.
     register_ipc_methods();
     ipc_server_.start(fc::ipc::kDefaultPipeName);
 
-    // M1/M2/M3: Resolve BF1 world/renderer singletons, initialize WorldComposer, AssetComposer & frame hook.
+    // M1/M2/M3: Wait silently until host executable code is unpacked in memory (when injected via --early).
     fc::pe::ModuleFingerprint fp_copy;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         fp_copy = host_fingerprint_;
     }
+
+    fc::scan::CompiledPattern unpack_probe{};
+    if (fc::scan::parse_ida_pattern("48 8B 05 ? ? ? ? 48 85 C0 48 8D 48 08 75 03 49 8B CF E8", unpack_probe)) {
+        for (int attempt = 0; attempt < 300 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
+            if (!fc::scan::scan_module_exec(fp_copy, unpack_probe).empty()) {
+                if (attempt > 0) {
+                    fc::log::info("runtime", "host executable unpacked in memory", {
+                        {"waited_ms", std::to_string(attempt * 100)}
+                    });
+                }
+                break;
+            }
+            Sleep(100);
+        }
+    }
+
+    if (shutting_down_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    // Load enabled "early" mods (e.g. bf1-robot) RIGHT AFTER host unpack, BEFORE Frostbite boot completes.
+    load_manifest_mods_for_stage("early");
+
     if (world_service_.init(fp_copy)) {
         ensure_rtti_catalog();
         world_composer_.init(fp_copy, &world_service_);

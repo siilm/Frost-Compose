@@ -97,6 +97,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 await UnloadModByNameAsync(SelectedMod.RuntimeDllName);
         });
         ToggleSelectedModEnabledCommand = new RelayCommand(ToggleSelectedModEnabled);
+        DisableLegacyDinput8Command = new RelayCommand(DisableLegacyDinput8);
 
         // World Composer
         InspectNearbyCommand = new AsyncRelayCommand(InspectNearbyAsync);
@@ -230,6 +231,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private string _modPathInput = "";
     public string ModPathInput { get => _modPathInput; set => SetProperty(ref _modPathInput, value); }
+
+    private bool _hasLegacyDinput8;
+    public bool HasLegacyDinput8 { get => _hasLegacyDinput8; set => SetProperty(ref _hasLegacyDinput8, value); }
+
+    private string _legacyDinput8Path = "";
+    public string LegacyDinput8Path { get => _legacyDinput8Path; set => SetProperty(ref _legacyDinput8Path, value); }
 
     // ---- World Composer ----
     public ObservableCollection<NearbyObjectDto> NearbyObjects { get; } = [];
@@ -446,6 +453,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public AsyncRelayCommand LoadSelectedModCommand { get; }
     public AsyncRelayCommand UnloadSelectedModCommand { get; }
     public RelayCommand ToggleSelectedModEnabledCommand { get; }
+    public RelayCommand DisableLegacyDinput8Command { get; }
 
     public AsyncRelayCommand InspectNearbyCommand { get; }
     public AsyncRelayCommand RefreshWorldRulesCommand { get; }
@@ -654,8 +662,48 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     }
 
     // ---- Mods Actions ----
+    private void CheckLegacyDinput8()
+    {
+        string gameDir = LauncherService.DetectGameDirectory(GameExePath);
+        if (!string.IsNullOrWhiteSpace(gameDir))
+        {
+            string diPath = Path.Combine(gameDir, "dinput8.dll");
+            if (File.Exists(diPath))
+            {
+                LegacyDinput8Path = diPath;
+                HasLegacyDinput8 = true;
+                return;
+            }
+        }
+        LegacyDinput8Path = "";
+        HasLegacyDinput8 = false;
+    }
+
+    private void DisableLegacyDinput8()
+    {
+        CheckLegacyDinput8();
+        if (!HasLegacyDinput8 || string.IsNullOrWhiteSpace(LegacyDinput8Path)) return;
+        if (IsGameRunning)
+        {
+            AddLog("ERR", "游戏正在运行，请先关闭 BF1OFFLINE.exe 再移除旧版 dinput8.dll");
+            return;
+        }
+        try
+        {
+            string bakPath = LegacyDinput8Path + ".legacy_disabled";
+            File.Move(LegacyDinput8Path, bakPath, overwrite: true);
+            CheckLegacyDinput8();
+            AddLog("OK", $"已停用游戏目录旧版代理（已重命名为 {Path.GetFileName(bakPath)}），此后人机仅受 Frost Compose 模组开关控制");
+        }
+        catch (Exception ex)
+        {
+            AddLog("ERR", $"移除旧版 dinput8.dll 失败: {ex.Message}");
+        }
+    }
+
     private void RefreshLocalModListOnly()
     {
+        CheckLegacyDinput8();
         var items = _modRegistry.DiscoverAllMods([]);
         Mods.Clear();
         foreach (var item in items) Mods.Add(item);
@@ -663,6 +711,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private async Task RefreshModsAsync()
     {
+        CheckLegacyDinput8();
         var runtimeLoaded = new List<LoadedModDto>();
         if (IsIpcConnected)
         {
