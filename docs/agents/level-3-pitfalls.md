@@ -41,3 +41,8 @@
 - **Symptom**: Disabling Havok collision on a `ClientBreakableModelEntity` makes client `PhysicsRayQuery` pass straight through the wall and lets the player's camera push into the wall, yet the soldier is repeatedly snapped/blocked back outside.
 - **Root Cause**: Even offline, `BF1OFFLINE.exe` hosts both `ClientGameWorld` (`world_id=0`, encrypted list at `ClassInfo + 0x60`) and a local authoritative `ServerGameWorld` (`world_id=1`, unencrypted list at `Server* ClassInfo + 0x80`). Client prediction enters the wall while the paired `Server*` Havok rigid body rejects movement.
 - **Fix / Rule**: Pair every `Client*` collision/delete/move mutation with its matching `Server*` entity (same `EntityData*` at `+0x30` and matching transform) and call `PhysicsComponent::vt[32] (+0x100)` -> `vt[28] (+0xE0)` on both Client and Server physics components.
+
+## 9. Passing a non-`Entity` class (e.g. `ClientMeshComponent`) to `EntityIterator` crashes BF1
+- **Symptom**: Querying `list_entities` with a `Component` class crashes `BF1OFFLINE.exe` inside `EntityIterator::Next`.
+- **Root Cause**: Non-`Entity` `ClassInfo` descriptors are only `0x50` bytes (`sizeof(RawClassInfo)`); only `Entity` subclasses allocate the extended `EntityClassInfo` linked-list heads at `+0x60` (`+ ((world_id + 3) << 5)`). Reading `+0x60` on a component reads neighboring static data as an encrypted list head.
+- **Fix / Rule**: Always verify RTTI inheritance (`is_subclass_of(class, "Entity")`) before invoking `EntityIterator::Next`, and verify `is_subclass_of(class, "SpatialEntity")` before invoking `vtable[25]` (`ComputeBoundingBox`).

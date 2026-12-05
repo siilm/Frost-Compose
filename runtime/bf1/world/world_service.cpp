@@ -258,6 +258,22 @@ std::string WorldService::resolve_object_type_name(uintptr_t obj_va) const {
     return {};
 }
 
+namespace {
+
+bool is_subclass_of(const fc::bf1::rtti::TypeInfoCatalog& catalog,
+                    const fc::bf1::rtti::TypeEntry* entry,
+                    std::string_view ancestor_name) {
+    const fc::bf1::rtti::TypeEntry* cur = entry;
+    for (int depth = 0; cur && depth < 32; ++depth) {
+        if (cur->name == ancestor_name) return true;
+        if (cur->super_name.empty()) break;
+        cur = catalog.find_by_name(cur->super_name);
+    }
+    return false;
+}
+
+} // namespace
+
 std::vector<EntitySnapshot> WorldService::enumerate_entities_on_engine_thread(
     const fc::bf1::rtti::TypeInfoCatalog& catalog,
     std::string_view class_name,
@@ -270,6 +286,17 @@ std::vector<EntitySnapshot> WorldService::enumerate_entities_on_engine_thread(
 
     const auto* type_entry = catalog.find_by_name(class_name);
     if (!type_entry || !type_entry->is_class) return out;
+
+    // Only Entity subclasses have EntityClassInfo list heads at ClassInfo + ((world_id + 3) << 5).
+    // Components / DataContainers are only 0x50 bytes and reading +0x60 reads adjacent memory!
+    if (!is_subclass_of(catalog, type_entry, "Entity")) {
+        fc::log::warn("world", "refusing EntityIterator on non-Entity class", {
+            {"class", std::string(class_name)},
+            {"super", type_entry->super_name}
+        });
+        return out;
+    }
+    const bool is_spatial = is_subclass_of(catalog, type_entry, "SpatialEntity");
 
     int32_t world_id = 0;
     if (!fc::mem::safe_read(gw + VerifiedWorldOffsets::kWorldId, world_id)) {
@@ -328,10 +355,11 @@ std::vector<EntitySnapshot> WorldService::enumerate_entities_on_engine_thread(
         }
 
         // SpatialEntity::ComputeBoundingBox(TransformAABB* out) at vtable[25] (+0xC8).
-        // Writes 0x60 bytes (Mat4 + AABB min/max) via movaps; out MUST be 16-byte aligned and >= 0x60 bytes.
+        // Only invoke on verified SpatialEntity subclasses; writes 0x60 bytes via movaps.
         uintptr_t vt = 0;
         uintptr_t fn_bbox = 0;
-        if (fc::mem::safe_read(ent_va, vt) && vt >= mod_base_ && vt < mod_base_ + mod_size_ &&
+        if (is_spatial &&
+            fc::mem::safe_read(ent_va, vt) && vt >= mod_base_ && vt < mod_base_ + mod_size_ &&
             fc::mem::safe_read(vt + VerifiedWorldOffsets::kSpatialVtableComputeBBox * sizeof(uintptr_t), fn_bbox) &&
             fn_bbox >= mod_base_ && fn_bbox < mod_base_ + mod_size_) {
             using ComputeBBoxFn = void(__fastcall*)(void*, TransformAABB*);
