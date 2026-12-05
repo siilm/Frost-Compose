@@ -57,6 +57,8 @@ public:
     uint64_t register_frame_callback(FcFrameCallback fn, void* user_data);
     bool unregister_frame_callback(uint64_t callback_id);
 
+    HWND get_game_window() const { return find_game_window(); }
+
 private:
     struct FrameCallbackEntry {
         uint64_t        id = 0;

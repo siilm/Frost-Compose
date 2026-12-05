@@ -119,6 +119,35 @@ FcResult host_unregister_frame_callback(uint64_t callback_id) {
         ? FC_OK : FC_ERR_NOT_FOUND;
 }
 
+FcResult host_get_local_player_pos(float out_pos[3]) {
+    if (!out_pos) return FC_ERR_INVALID_ARG;
+    return RuntimeHost::instance().get_local_player_pos_on_engine_thread(out_pos)
+        ? FC_OK : FC_ERR_NOT_FOUND;
+}
+
+FcResult host_raycast(const float from[3], const float to[3], int32_t flags, FcRayCastHit* out_hit) {
+    if (!from || !to || !out_hit) return FC_ERR_INVALID_ARG;
+    if (out_hit->struct_size < sizeof(FcRayCastHit)) return FC_ERR_BUFFER_TOO_SMALL;
+    if (out_hit->abi_version != 0 && out_hit->abi_version != FC_SDK_ABI_VERSION) {
+        return FC_ERR_ABI_MISMATCH;
+    }
+    const auto rc = RuntimeHost::instance().world_service().raycast_on_engine_thread(from, to, flags);
+    out_hit->struct_size = static_cast<uint32_t>(sizeof(FcRayCastHit));
+    out_hit->abi_version = FC_SDK_ABI_VERSION;
+    out_hit->ok = rc.ok ? 1u : 0u;
+    out_hit->hit = rc.hit ? 1u : 0u;
+    for (int i = 0; i < 3; ++i) {
+        out_hit->hit_pos[i] = rc.hit_pos[i];
+        out_hit->hit_normal[i] = rc.hit_normal[i];
+    }
+    out_hit->distance = rc.distance;
+    return rc.ok ? FC_OK : FC_ERR_NOT_INITIALIZED;
+}
+
+void* host_get_game_window(void) {
+    return static_cast<void*>(RuntimeHost::instance().camera_controller().get_game_window());
+}
+
 } // namespace
 
 RuntimeHost& RuntimeHost::instance() {
@@ -215,6 +244,7 @@ void RuntimeHost::initialize_worker() {
         fp_copy = host_fingerprint_;
     }
     if (world_service_.init(fp_copy)) {
+        ensure_rtti_catalog();
         world_composer_.init(fp_copy, &world_service_);
         if (camera_controller_.init(fp_copy, &world_service_, &ipc_server_.engine_queue())) {
             composer_frame_cb_id_ = camera_controller_.register_frame_callback(
@@ -252,6 +282,14 @@ bool RuntimeHost::ensure_rtti_catalog() {
     return true;
 }
 
+bool RuntimeHost::get_local_player_pos_on_engine_thread(float out_pos[3]) {
+    std::unique_lock<std::mutex> lk(state_mu_, std::try_to_lock);
+    if (!lk.owns_lock() || rtti_catalog_.types.empty()) {
+        return false;
+    }
+    return world_service_.get_local_soldier_pos_on_engine_thread(rtti_catalog_, out_pos);
+}
+
 void RuntimeHost::init_host_api() {
     host_api_.struct_size = static_cast<uint32_t>(sizeof(FcHostApi));
     host_api_.abi_version = FC_SDK_ABI_VERSION;
@@ -263,6 +301,9 @@ void RuntimeHost::init_host_api() {
     host_api_.is_camera_override_active = &host_is_camera_override_active;
     host_api_.register_frame_callback = &host_register_frame_callback;
     host_api_.unregister_frame_callback = &host_unregister_frame_callback;
+    host_api_.get_local_player_pos = &host_get_local_player_pos;
+    host_api_.raycast = &host_raycast;
+    host_api_.get_game_window = &host_get_game_window;
 }
 
 bool RuntimeHost::load_mod(const std::wstring& path, std::string& out_name, std::string& out_err) {

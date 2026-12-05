@@ -36,6 +36,8 @@ public:
     FcResult request_async_unload();
 
     fc::bf1::camera::CameraController& camera_controller() noexcept { return camera_controller_; }
+    fc::bf1::world::WorldService&      world_service() noexcept { return world_service_; }
+    bool                               get_local_player_pos_on_engine_thread(float out_pos[3]);
 
 private:
     RuntimeHost() = default;

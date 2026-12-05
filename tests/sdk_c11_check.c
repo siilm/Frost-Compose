@@ -7,6 +7,8 @@ _Static_assert(offsetof(FcRuntimeInfo, struct_size) == 0, "FcRuntimeInfo::struct
 _Static_assert(offsetof(FcRuntimeInfo, abi_version) == 4, "FcRuntimeInfo::abi_version must be second");
 _Static_assert(offsetof(FcCameraPose, struct_size) == 0, "FcCameraPose::struct_size must be first");
 _Static_assert(offsetof(FcCameraPose, abi_version) == 4, "FcCameraPose::abi_version must be second");
+_Static_assert(offsetof(FcRayCastHit, struct_size) == 0, "FcRayCastHit::struct_size must be first");
+_Static_assert(offsetof(FcRayCastHit, abi_version) == 4, "FcRayCastHit::abi_version must be second");
 _Static_assert(offsetof(FcHostApi, struct_size) == 0, "FcHostApi::struct_size must be first");
 _Static_assert(offsetof(FcHostApi, abi_version) == 4, "FcHostApi::abi_version must be second");
 _Static_assert(FC_OK == 0, "FC_OK must be 0");

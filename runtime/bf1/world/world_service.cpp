@@ -428,28 +428,16 @@ RayCastSnapshot WorldService::raycast_on_engine_thread(const float from[3],
         const float dz = res.hit_pos[2] - from[2];
         res.distance = std::sqrt(dx * dx + dy * dy + dz * dz);
 
-        // Log non-zero qwords in raw_hit (+0x20..+0x78) and locate PhysicsEntityBase* (skip low float constants like 0x3F800000!)
+        // Inspect candidate pointer slots in raw_hit (+0x20..+0x78) for PhysicsEntityBase* without per-frame log spam.
         const uint8_t* raw_bytes = reinterpret_cast<const uint8_t*>(&raw_hit);
         for (size_t off = 0x20; off + 8 <= sizeof(raw_hit); off += 8) {
             uintptr_t q = 0;
             std::memcpy(&q, raw_bytes + off, 8);
-            if (q != 0) {
-                fc::log::debug("world", "raycast raw_hit qword", {
-                    {"off", hex_va(off)},
-                    {"val", hex_va(q)}
-                });
-            }
-            // Real 64-bit Frostbite heap objects sit above 0x40000000 or have high bits; avoid 32-bit float bit patterns like 0x3F800000 (1.0f)!
             if (q <= 0x40000000ULL || !fc::mem::is_canonical_user_ptr(q) || (q & 7) != 0) continue;
             if (q >= mod_base_ && q < mod_base_ + mod_size_) continue;
             uintptr_t qvt = 0;
             if (res.rigid_body_va == 0 && fc::mem::safe_read(q, qvt) && qvt >= mod_base_ && qvt < mod_base_ + mod_size_) {
                 res.rigid_body_va = q;
-                fc::log::info("world", "raycast hit object pointer", {
-                    {"hit_off", hex_va(off)},
-                    {"obj_va", hex_va(q)},
-                    {"vt", hex_va(qvt)}
-                });
                 res.entity_type_name = resolve_object_type_name(q);
                 for (size_t eoff : {0x28u, 0x30u, 0x40u, 0x58u, 0x60u, 0x68u, 0x70u, 0x78u, 0x80u, 0x88u, 0x90u}) {
                     uintptr_t cand = 0;
@@ -459,11 +447,6 @@ RayCastSnapshot WorldService::raycast_on_engine_thread(const float from[3],
                         if (!cname.empty()) {
                             res.entity_va = cand;
                             res.entity_data_name = std::move(cname);
-                            fc::log::info("world", "raycast resolved owner entity/data", {
-                                {"owner_off", hex_va(eoff)},
-                                {"owner_va", hex_va(cand)},
-                                {"owner_type", res.entity_data_name}
-                            });
                             break;
                         }
                     }
@@ -485,6 +468,40 @@ RayCastSnapshot WorldService::raycast_from_camera_on_engine_thread(float max_dis
         cam.pos[2] + cam.forward[2] * max_distance
     };
     return raycast_on_engine_thread(cam.pos, to, flags);
+}
+
+bool WorldService::get_local_soldier_pos_on_engine_thread(
+    const fc::bf1::rtti::TypeInfoCatalog& catalog,
+    float out_pos[3]) const {
+    if (!ready_ || !out_pos || catalog.types.empty()) return false;
+    const auto soldiers = enumerate_entities_on_engine_thread(catalog, "ClientSoldierEntity", 64);
+    if (soldiers.empty()) return false;
+
+    // Prefer an alive soldier; if multiple exist, pick the first alive soldier with a valid transform.
+    // (In single-player/offline Amiens or solo sandbox there is 1 local soldier; in bot matches the
+    // non-override RenderView camera sits right on the local soldier when not in FreeCam.)
+    const auto cam = read_camera_snapshot();
+    const EntitySnapshot* best = nullptr;
+    float best_d2 = 1e30f;
+    for (const auto& s : soldiers) {
+        if (!s.has_transform) continue;
+        if (!best) best = &s;
+        if (s.alive && cam.valid) {
+            const float dx = s.position[0] - cam.pos[0];
+            const float dy = s.position[1] - cam.pos[1];
+            const float dz = s.position[2] - cam.pos[2];
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best = &s;
+            }
+        }
+    }
+    if (!best) return false;
+    out_pos[0] = best->position[0];
+    out_pos[1] = best->position[1];
+    out_pos[2] = best->position[2];
+    return true;
 }
 
 } // namespace fc::bf1::world

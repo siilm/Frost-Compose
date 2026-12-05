@@ -69,6 +69,10 @@ public:
     RayCastSnapshot raycast_from_camera_on_engine_thread(float max_distance = 500.0f,
                                                          int32_t flags = 0x10) const;
 
+    /* Engine-thread ONLY: returns local alive ClientSoldierEntity world coordinates. */
+    bool get_local_soldier_pos_on_engine_thread(const fc::bf1::rtti::TypeInfoCatalog& catalog,
+                                                float out_pos[3]) const;
+
     /* Safely resolves Frostbite ITypedObject::GetType() -> TypeInfoData::m_Name (validates vtable inside module). */
     std::string resolve_object_type_name(uintptr_t obj_va) const;
 

@@ -57,6 +57,17 @@ typedef struct FcCameraPose {
     uint32_t valid;
 } FcCameraPose;
 
+/* Value-type 3D raycast result crossing the C ABI boundary */
+typedef struct FcRayCastHit {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t ok;
+    uint32_t hit;
+    float    hit_pos[3];
+    float    hit_normal[3];
+    float    distance;
+} FcRayCastHit;
+
 /* Engine-thread per-frame callback (invoked on GameRenderer frame hook). */
 typedef void (*FcFrameCallback)(float dt_seconds, void* user_data);
 
@@ -77,6 +88,11 @@ typedef struct FcHostApi {
     /* Engine-thread frame callback registration (returns non-zero callback id, 0 on error) */
     uint64_t (*register_frame_callback)(FcFrameCallback fn, void* user_data);
     FcResult (*unregister_frame_callback)(uint64_t callback_id);
+
+    /* World observation primitives (MUST be called from an engine-thread frame callback) */
+    FcResult (*get_local_player_pos)(float out_pos[3]);
+    FcResult (*raycast)(const float from[3], const float to[3], int32_t flags, FcRayCastHit* out_hit);
+    void*    (*get_game_window)(void);
 } FcHostApi;
 
 #if defined(_WIN32)

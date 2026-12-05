@@ -141,6 +141,16 @@ CameraServiceStatus CameraController::get_status() const {
 }
 
 bool CameraController::get_current_camera_pose(FcCameraPose& out_pose) const {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (override_active_ && override_pose_.valid) {
+            out_pose = override_pose_;
+            out_pose.struct_size = static_cast<uint32_t>(sizeof(FcCameraPose));
+            out_pose.abi_version = FC_SDK_ABI_VERSION;
+            return true;
+        }
+    }
+
     if (!world_) return false;
     const auto snap = world_->read_camera_snapshot();
     out_pose.struct_size = static_cast<uint32_t>(sizeof(FcCameraPose));
