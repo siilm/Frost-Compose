@@ -15,7 +15,7 @@
 namespace fc {
 
 namespace {
-constexpr const char* kRuntimeVersion = "0.2.0-m2";
+constexpr const char* kRuntimeVersion = "0.3.0-m3";
 
 std::string fmt_vec3(const float v[3]) {
     char buf[96]{};
@@ -246,6 +246,7 @@ void RuntimeHost::initialize_worker() {
     if (world_service_.init(fp_copy)) {
         ensure_rtti_catalog();
         world_composer_.init(fp_copy, &world_service_);
+        asset_composer_.init(fp_copy, &world_service_);
         if (camera_controller_.init(fp_copy, &world_service_, &ipc_server_.engine_queue())) {
             composer_frame_cb_id_ = camera_controller_.register_frame_callback(
                 [](float /*dt*/, void* ud) {
@@ -255,6 +256,11 @@ void RuntimeHost::initialize_worker() {
                     const fc::bf1::rtti::TypeInfoCatalog* cat =
                         (lk.owns_lock() && !self->rtti_catalog_.types.empty()) ? &self->rtti_catalog_ : nullptr;
                     self->world_composer_.on_level_check_engine_thread(cat);
+                    static uint32_t s_asset_lvl_div = 0;
+                    if ((++s_asset_lvl_div % 60u) == 0u) {
+                        const auto ws = self->world_service_.read_world_status();
+                        self->asset_composer_.on_level_changed_engine_thread(ws.level_name);
+                    }
                 },
                 this);
             load_local_mods_if_present();
@@ -1094,6 +1100,443 @@ void RuntimeHost::register_ipc_methods() {
         return true;
     });
 
+    // ---- M3 AssetComposer IPC commands ----
+    ipc_server_.register_method("asset_list_meshes", [this](const std::string& params, std::string& out_res, std::string& err) {
+        if (!asset_composer_.is_ready() || !camera_controller_.is_hooked()) {
+            err = "AssetComposer or GameRenderer hook not ready";
+            return false;
+        }
+        std::string filter;
+        fc::json::extract_string_param(params, "filter", filter);
+        double max_d = 100.0;
+        fc::json::extract_double_param(params, "max", max_d);
+        int64_t max_n = static_cast<int64_t>(max_d);
+        if (max_n <= 0 || max_n > 2000) max_n = 100;
+
+        auto fut = ipc_server_.engine_queue().enqueue([this, filter, max_n]() {
+            return asset_composer_.list_loaded_meshes_on_engine_thread(filter, static_cast<size_t>(max_n));
+        });
+        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            err = "Engine thread timeout";
+            return false;
+        }
+        const auto meshes = fut.get();
+        std::ostringstream oss;
+        oss << "{\"count\":" << meshes.size() << ",\"meshes\":[";
+        for (size_t i = 0; i < meshes.size(); ++i) {
+            const auto& m = meshes[i];
+            char ms_hex[32]{}, var_hex[32]{}, hash_hex[16]{};
+            std::snprintf(ms_hex, sizeof(ms_hex), "0x%llX", static_cast<unsigned long long>(m.mesh_set_va));
+            std::snprintf(var_hex, sizeof(var_hex), "0x%llX", static_cast<unsigned long long>(m.variation_va));
+            std::snprintf(hash_hex, sizeof(hash_hex), "0x%08X", m.name_hash);
+            oss << (i == 0 ? "" : ",")
+                << "{\"name\":" << fc::json::quote(m.name)
+                << ",\"mesh_set\":" << fc::json::quote(ms_hex)
+                << ",\"variation\":" << fc::json::quote(var_hex)
+                << ",\"hash\":" << fc::json::quote(hash_hex)
+                << ",\"mesh_type\":" << fc::json::quote(fc::bf1::assets::AssetComposer::mesh_type_to_string(m.mesh_type))
+                << ",\"bones\":" << m.bone_count
+                << ",\"lods\":" << m.lod_count
+                << "}";
+        }
+        oss << "]}";
+        out_res = oss.str();
+        return true;
+    });
+
+    ipc_server_.register_method("asset_inspect_soldier", [this](const std::string&, std::string& out_res, std::string& err) {
+        if (!asset_composer_.is_ready() || !camera_controller_.is_hooked() || !ensure_rtti_catalog()) {
+            err = "AssetComposer/RTTI/hook not ready";
+            return false;
+        }
+        auto fut = ipc_server_.engine_queue().enqueue([this]() {
+            fc::bf1::assets::SoldierAssetsSnapshot snap{};
+            std::lock_guard<std::mutex> lk(state_mu_);
+            const bool ok = asset_composer_.inspect_soldier_on_engine_thread(rtti_catalog_, snap);
+            return std::make_pair(ok, std::move(snap));
+        });
+        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            err = "Engine thread timeout";
+            return false;
+        }
+        auto [ok, snap] = fut.get();
+        if (!ok) {
+            err = "No deployed ClientSoldierEntity found";
+            return false;
+        }
+        auto hex = [](uintptr_t v) {
+            char b[32]{};
+            std::snprintf(b, sizeof(b), "0x%llX", static_cast<unsigned long long>(v));
+            return std::string(b);
+        };
+        std::ostringstream oss;
+        oss << "{\"soldier\":" << fc::json::quote(hex(snap.soldier_va))
+            << ",\"active_weapon\":" << fc::json::quote(hex(snap.active_weapon_va))
+            << ",\"customization\":" << fc::json::quote(hex(snap.customization_va))
+            << ",\"part_count\":" << snap.part_count
+            << ",\"part_capacity\":" << snap.part_capacity
+            << ",\"parts\":[";
+        for (size_t i = 0; i < snap.parts.size(); ++i) {
+            const auto& p = snap.parts[i];
+            oss << (i == 0 ? "" : ",")
+                << "{\"index\":" << p.index
+                << ",\"asset\":" << fc::json::quote(p.asset_name)
+                << ",\"mesh\":" << fc::json::quote(p.mesh_name)
+                << ",\"mesh_set\":" << fc::json::quote(hex(p.mesh_set_va))
+                << ",\"variation\":" << fc::json::quote(hex(p.variation_va))
+                << ",\"mesh_type\":" << fc::json::quote(fc::bf1::assets::AssetComposer::mesh_type_to_string(p.mesh_type))
+                << ",\"bones\":" << p.bone_count
+                << ",\"handle\":" << p.mesh_handle
+                << "}";
+        }
+        oss << "],\"weapons\":[";
+        for (size_t i = 0; i < snap.weapons.size(); ++i) {
+            const auto& w = snap.weapons[i];
+            oss << (i == 0 ? "" : ",")
+                << "{\"va\":" << fc::json::quote(hex(w.weapon_va))
+                << ",\"active\":" << (w.is_active ? "true" : "false")
+                << ",\"name\":" << fc::json::quote(w.name)
+                << ",\"blueprint\":" << fc::json::quote(w.blueprint)
+                << ",\"slots_1p\":[";
+            for (size_t j = 0; j < w.entries_1p.size(); ++j) {
+                const auto& s = w.entries_1p[j];
+                oss << (j == 0 ? "" : ",")
+                    << "{\"mesh\":" << fc::json::quote(s.mesh_name)
+                    << ",\"mesh_set\":" << fc::json::quote(hex(s.mesh_set_0))
+                    << ",\"variation\":" << fc::json::quote(hex(s.variation_0))
+                    << ",\"bones\":" << s.bone_count
+                    << "}";
+            }
+            oss << "],\"slots_3p\":[";
+            for (size_t j = 0; j < w.entries_3p.size(); ++j) {
+                const auto& s = w.entries_3p[j];
+                oss << (j == 0 ? "" : ",")
+                    << "{\"mesh\":" << fc::json::quote(s.mesh_name)
+                    << ",\"mesh_set\":" << fc::json::quote(hex(s.mesh_set_0))
+                    << ",\"variation\":" << fc::json::quote(hex(s.variation_0))
+                    << ",\"bones\":" << s.bone_count
+                    << "}";
+            }
+            oss << "]}";
+        }
+        oss << "]}";
+        out_res = oss.str();
+        return true;
+    });
+
+    ipc_server_.register_method("asset_replace_weapon", [this](const std::string& params, std::string& out_res, std::string& err) {
+        if (!asset_composer_.is_ready() || !camera_controller_.is_hooked() || !ensure_rtti_catalog()) {
+            err = "AssetComposer/RTTI/hook not ready";
+            return false;
+        }
+        std::string weapon = "active";
+        std::string view = "both";
+        std::string target;
+        bool allow_cross_type = false;
+        fc::json::extract_string_param(params, "weapon", weapon);
+        fc::json::extract_string_param(params, "view", view);
+        if (!fc::json::extract_string_param(params, "target", target) || target.empty()) {
+            err = "Missing required string param: target";
+            return false;
+        }
+        fc::json::extract_bool_param(params, "allow_cross_type", allow_cross_type);
+
+        auto fut = ipc_server_.engine_queue().enqueue([this, weapon, view, target, allow_cross_type]() {
+            struct Res { bool ok = false; uint32_t mutated = 0; std::string resolved; std::string err; } r;
+            std::lock_guard<std::mutex> lk(state_mu_);
+            r.ok = asset_composer_.replace_weapon_on_engine_thread(
+                rtti_catalog_, weapon, view, target, allow_cross_type, r.mutated, r.resolved, r.err);
+            return r;
+        });
+        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            err = "Engine thread timeout";
+            return false;
+        }
+        auto r = fut.get();
+        if (!r.ok) {
+            err = r.err;
+            return false;
+        }
+        out_res = "{\"replaced\":true,\"slots_mutated\":" + std::to_string(r.mutated) +
+                  ",\"resolved_mesh\":" + fc::json::quote(r.resolved) + "}";
+        return true;
+    });
+
+    ipc_server_.register_method("asset_replace_soldier_part", [this](const std::string& params, std::string& out_res, std::string& err) {
+        if (!asset_composer_.is_ready() || !camera_controller_.is_hooked() || !ensure_rtti_catalog()) {
+            err = "AssetComposer/RTTI/hook not ready";
+            return false;
+        }
+        std::string match;
+        std::string target;
+        int64_t idx64 = -1;
+        bool allow_cross_type = false;
+        fc::json::extract_string_param(params, "match", match);
+        double idx_d = -1.0;
+        if (fc::json::extract_double_param(params, "index", idx_d)) {
+            idx64 = static_cast<int64_t>(idx_d);
+        }
+        if (!fc::json::extract_string_param(params, "target", target) || target.empty()) {
+            err = "Missing required string param: target";
+            return false;
+        }
+        if (match.empty() && idx64 < 0) {
+            err = "Requires match substring or non-negative index";
+            return false;
+        }
+        fc::json::extract_bool_param(params, "allow_cross_type", allow_cross_type);
+
+        auto fut = ipc_server_.engine_queue().enqueue([this, match, idx64, target, allow_cross_type]() {
+            struct Res { bool ok = false; uint32_t mutated = 0; std::string resolved; std::string err; } r;
+            std::lock_guard<std::mutex> lk(state_mu_);
+            r.ok = asset_composer_.replace_soldier_part_on_engine_thread(
+                rtti_catalog_, match, static_cast<int32_t>(idx64), target, allow_cross_type, r.mutated, r.resolved, r.err);
+            return r;
+        });
+        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            err = "Engine thread timeout";
+            return false;
+        }
+        auto r = fut.get();
+        if (!r.ok) {
+            err = r.err;
+            return false;
+        }
+        out_res = "{\"replaced\":true,\"parts_mutated\":" + std::to_string(r.mutated) +
+                  ",\"resolved_mesh\":" + fc::json::quote(r.resolved) + "}";
+        return true;
+    });
+
+    ipc_server_.register_method("asset_add_soldier_part", [this](const std::string& params, std::string& out_res, std::string& err) {
+        if (!asset_composer_.is_ready() || !camera_controller_.is_hooked() || !ensure_rtti_catalog()) {
+            err = "AssetComposer/RTTI/hook not ready";
+            return false;
+        }
+        std::string target;
+        bool allow_cross_type = false;
+        if (!fc::json::extract_string_param(params, "target", target) || target.empty()) {
+            err = "Missing required string param: target";
+            return false;
+        }
+        fc::json::extract_bool_param(params, "allow_cross_type", allow_cross_type);
+
+        auto fut = ipc_server_.engine_queue().enqueue([this, target, allow_cross_type]() {
+            struct Res { bool ok = false; uint32_t idx = 0; std::string resolved; std::string err; } r;
+            std::lock_guard<std::mutex> lk(state_mu_);
+            r.ok = asset_composer_.add_soldier_part_on_engine_thread(
+                rtti_catalog_, target, allow_cross_type, r.idx, r.resolved, r.err);
+            return r;
+        });
+        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            err = "Engine thread timeout";
+            return false;
+        }
+        auto r = fut.get();
+        if (!r.ok) {
+            err = r.err;
+            return false;
+        }
+        out_res = "{\"added\":true,\"new_index\":" + std::to_string(r.idx) +
+                  ",\"resolved_mesh\":" + fc::json::quote(r.resolved) + "}";
+        return true;
+    });
+
+    ipc_server_.register_method("asset_restore", [this](const std::string&, std::string& out_res, std::string& err) {
+        if (!camera_controller_.is_hooked()) {
+            err = "GameRenderer hook not ready";
+            return false;
+        }
+        auto fut = ipc_server_.engine_queue().enqueue([this]() {
+            return asset_composer_.restore_all_on_engine_thread();
+        });
+        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            err = "Engine thread timeout";
+            return false;
+        }
+        out_res = "{\"restored\":" + std::to_string(fut.get()) + "}";
+        return true;
+    });
+
+    // ---- M3-L2 SuperBundle & On-Demand Bundle Loading IPC commands ----
+    ipc_server_.register_method("asset_list_superbundles", [this](const std::string& params, std::string& out_res, std::string& err) {
+        if (!asset_composer_.is_bundle_loader_ready()) {
+            err = "ResourceManager bundle loader not resolved";
+            return false;
+        }
+        std::string filter;
+        fc::json::extract_string_param(params, "filter", filter);
+        const auto sbs = asset_composer_.list_registered_superbundles(filter);
+        std::ostringstream oss;
+        oss << "{\"count\":" << sbs.size() << ",\"superbundles\":[";
+        for (size_t i = 0; i < sbs.size(); ++i) {
+            oss << (i == 0 ? "" : ",") << fc::json::quote(sbs[i]);
+        }
+        oss << "]}";
+        out_res = oss.str();
+        return true;
+    });
+
+    ipc_server_.register_method("asset_list_mounted_superbundles", [this](const std::string&, std::string& out_res, std::string& err) {
+        if (!asset_composer_.is_bundle_loader_ready()) {
+            err = "ResourceManager bundle loader not resolved";
+            return false;
+        }
+        const auto sbs = asset_composer_.list_mounted_superbundles();
+        std::ostringstream oss;
+        oss << "{\"count\":" << sbs.size() << ",\"mounted\":[";
+        for (size_t i = 0; i < sbs.size(); ++i) {
+            oss << (i == 0 ? "" : ",") << fc::json::quote(sbs[i]);
+        }
+        oss << "]}";
+        out_res = oss.str();
+        return true;
+    });
+
+    ipc_server_.register_method("asset_mount_superbundle", [this](const std::string& params, std::string& out_res, std::string& err) {
+        if (!asset_composer_.is_bundle_loader_ready()) {
+            err = "ResourceManager bundle loader not resolved";
+            return false;
+        }
+        std::string name;
+        if (!fc::json::extract_string_param(params, "name", name) || name.empty()) {
+            err = "Missing required string param: name";
+            return false;
+        }
+        if (!asset_composer_.mount_superbundle(name, err)) {
+            return false;
+        }
+        out_res = "{\"mounted\":true,\"name\":" + fc::json::quote(name) + "}";
+        return true;
+    });
+
+    ipc_server_.register_method("asset_load_bundle", [this](const std::string& params, std::string& out_res, std::string& err) {
+        if (!asset_composer_.is_bundle_loader_ready()) {
+            err = "ResourceManager bundle loader not resolved";
+            return false;
+        }
+        std::string bundle;
+        if (!fc::json::extract_string_param(params, "bundle", bundle) || bundle.empty()) {
+            err = "Missing required string param: bundle";
+            return false;
+        }
+        double comp_d = 3.0; // Default to Comp[3] ("Game") which owns the level heap allocator
+        fc::json::extract_double_param(params, "compartment", comp_d);
+        double timeout_d = 15000.0;
+        fc::json::extract_double_param(params, "timeout_ms", timeout_d);
+        if (timeout_d < 500.0 || timeout_d > 60000.0) timeout_d = 15000.0;
+        bool allow_level_bundle = false;
+        fc::json::extract_bool_param(params, "allow_level_bundle", allow_level_bundle);
+
+        uint32_t ticket = 0;
+        bool completed = false;
+        if (!asset_composer_.load_bundle_blocking(
+                bundle,
+                static_cast<uint16_t>(comp_d),
+                static_cast<uint32_t>(timeout_d),
+                allow_level_bundle,
+                ticket,
+                completed,
+                err)) {
+            return false;
+        }
+        out_res = "{\"loaded\":true,\"completed\":" + std::string(completed ? "true" : "false") +
+                  ",\"ticket\":" + std::to_string(ticket) +
+                  ",\"bundle\":" + fc::json::quote(bundle) + "}";
+        return true;
+    });
+
+    ipc_server_.register_method("asset_rule_add", [this](const std::string& params, std::string& out_res, std::string& err) {
+        std::string kind_str;
+        fc::bf1::assets::AssetRuleKind kind{};
+        if (!fc::json::extract_string_param(params, "kind", kind_str) ||
+            !fc::bf1::assets::AssetComposer::parse_rule_kind(kind_str, kind)) {
+            err = "Invalid kind (expected: replace_weapon | replace_soldier_part | add_soldier_part)";
+            return false;
+        }
+        fc::bf1::assets::AssetRule rule{};
+        rule.kind = kind;
+        fc::json::extract_string_param(params, "match", rule.match);
+        fc::json::extract_string_param(params, "view", rule.view);
+        if (rule.view.empty()) rule.view = "both";
+        if (!fc::json::extract_string_param(params, "target", rule.target_mesh) || rule.target_mesh.empty()) {
+            err = "Missing required string param: target";
+            return false;
+        }
+        double idx_d = -1.0;
+        if (fc::json::extract_double_param(params, "index", idx_d)) {
+            rule.part_index = static_cast<int32_t>(idx_d);
+        }
+        fc::json::extract_bool_param(params, "allow_cross_type", rule.allow_cross_type);
+        const uint64_t rule_id = asset_composer_.add_rule(std::move(rule));
+
+        bool apply_now = true;
+        fc::json::extract_bool_param(params, "apply_now", apply_now);
+        fc::bf1::assets::AssetApplySummary sum{};
+        if (apply_now && asset_composer_.is_ready() && camera_controller_.is_hooked() && ensure_rtti_catalog()) {
+            auto fut = ipc_server_.engine_queue().enqueue([this]() {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                return asset_composer_.apply_rules_on_engine_thread(rtti_catalog_);
+            });
+            if (fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
+                sum = fut.get();
+            }
+        }
+        out_res = "{\"rule_id\":" + std::to_string(rule_id) +
+                  ",\"weapons_replaced\":" + std::to_string(sum.weapons_replaced) +
+                  ",\"parts_replaced\":" + std::to_string(sum.parts_replaced) +
+                  ",\"parts_added\":" + std::to_string(sum.parts_added) +
+                  ",\"target_misses\":" + std::to_string(sum.target_misses) + "}";
+        return true;
+    });
+
+    ipc_server_.register_method("asset_rule_list", [this](const std::string&, std::string& out_res, std::string&) {
+        const auto rules = asset_composer_.list_rules();
+        std::ostringstream oss;
+        oss << "{\"count\":" << rules.size()
+            << ",\"mutated\":" << asset_composer_.mutated_count()
+            << ",\"rules\":[";
+        for (size_t i = 0; i < rules.size(); ++i) {
+            const auto& r = rules[i];
+            oss << (i == 0 ? "" : ",")
+                << "{\"id\":" << r.id
+                << ",\"kind\":" << fc::json::quote(fc::bf1::assets::AssetComposer::rule_kind_to_string(r.kind))
+                << ",\"match\":" << fc::json::quote(r.match)
+                << ",\"view\":" << fc::json::quote(r.view)
+                << ",\"target\":" << fc::json::quote(r.target_mesh)
+                << "}";
+        }
+        oss << "]}";
+        out_res = oss.str();
+        return true;
+    });
+
+    ipc_server_.register_method("asset_rule_clear", [this](const std::string&, std::string& out_res, std::string&) {
+        asset_composer_.clear_rules();
+        out_res = "{\"cleared\":true}";
+        return true;
+    });
+
+    ipc_server_.register_method("asset_apply_rules", [this](const std::string&, std::string& out_res, std::string& err) {
+        if (!asset_composer_.is_ready() || !camera_controller_.is_hooked() || !ensure_rtti_catalog()) {
+            err = "AssetComposer/RTTI/hook not ready";
+            return false;
+        }
+        auto fut = ipc_server_.engine_queue().enqueue([this]() {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            return asset_composer_.apply_rules_on_engine_thread(rtti_catalog_);
+        });
+        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            err = "Engine thread timeout";
+            return false;
+        }
+        const auto sum = fut.get();
+        out_res = "{\"weapons_replaced\":" + std::to_string(sum.weapons_replaced) +
+                  ",\"parts_replaced\":" + std::to_string(sum.parts_replaced) +
+                  ",\"parts_added\":" + std::to_string(sum.parts_added) +
+                  ",\"target_misses\":" + std::to_string(sum.target_misses) + "}";
+        return true;
+    });
+
     ipc_server_.register_method("unload", [this](const std::string&, std::string& out_res, std::string&) {
         request_async_unload();
         out_res = "{\"unloading\":true}";
@@ -1114,8 +1557,9 @@ void RuntimeHost::shutdown_internal() {
         camera_controller_.unregister_frame_callback(composer_frame_cb_id_);
         composer_frame_cb_id_ = 0;
     }
-    if (world_composer_.mutated_count() > 0 && camera_controller_.is_hooked()) {
+    if ((world_composer_.mutated_count() > 0 || asset_composer_.mutated_count() > 0) && camera_controller_.is_hooked()) {
         auto fut = ipc_server_.engine_queue().enqueue([this]() {
+            asset_composer_.restore_all_on_engine_thread();
             return world_composer_.restore_all_on_engine_thread();
         });
         fut.wait_for(std::chrono::seconds(2));
@@ -1144,6 +1588,7 @@ void RuntimeHost::shutdown_internal() {
         }
     }
 
+    asset_composer_.shutdown();
     world_composer_.shutdown();
     world_service_.shutdown();
     hook_hub_.shutdown();

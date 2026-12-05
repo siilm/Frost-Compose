@@ -1,3 +1,4 @@
+#include "bf1/assets/asset_composer.hpp"
 #include "bf1/factory/world_composer.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
 #include "core/hook_hub.hpp"
@@ -487,6 +488,45 @@ void test_world_composer_rules() {
     EXPECT_TRUE(wc.list_rules().empty());
 }
 
+void test_asset_composer_rules() {
+    using namespace fc::bf1::assets;
+
+    AssetRuleKind kind{};
+    EXPECT_TRUE(AssetComposer::parse_rule_kind("replace_weapon", kind) && kind == AssetRuleKind::ReplaceWeapon);
+    EXPECT_TRUE(AssetComposer::parse_rule_kind("replace_soldier_part", kind) && kind == AssetRuleKind::ReplaceSoldierPart);
+    EXPECT_TRUE(AssetComposer::parse_rule_kind("add_part", kind) && kind == AssetRuleKind::AddSoldierPart);
+    EXPECT_TRUE(!AssetComposer::parse_rule_kind("invalid_action", kind));
+
+    EXPECT_TRUE(std::string(AssetComposer::mesh_type_to_string(0)) == "Rigid");
+    EXPECT_TRUE(std::string(AssetComposer::mesh_type_to_string(1)) == "Skinned");
+    EXPECT_TRUE(std::string(AssetComposer::mesh_type_to_string(2)) == "Composite");
+    EXPECT_TRUE(AssetComposer::icase_contains("xpack2/gameplay/weapons/mosinnagant1891/mosinnagant1891_mesh3p_Mesh", "MosinNagant1891"));
+    EXPECT_TRUE(AssetComposer::is_root_level_bundle_path("xpack2/levels/mp/mp_tsaritsyn/mp_tsaritsyn"));
+    EXPECT_TRUE(AssetComposer::is_root_level_bundle_path("Win32/levels/mp/mp_amiens/mp_amiens"));
+    EXPECT_TRUE(!AssetComposer::is_root_level_bundle_path("weapons/gewehr98_1p_bpb"));
+    EXPECT_TRUE(!AssetComposer::is_root_level_bundle_path("xpack2/levels/mp/mp_tsaritsyn/gameplay"));
+
+    AssetComposer composer;
+    AssetRule r1{};
+    r1.kind = AssetRuleKind::ReplaceWeapon;
+    r1.match = "active";
+    r1.view = "both";
+    r1.target_mesh = "mosinnagant1891_mesh3p_Mesh";
+    const uint64_t id1 = composer.add_rule(r1);
+
+    AssetRule r2{};
+    r2.kind = AssetRuleKind::AddSoldierPart;
+    r2.target_mesh = "ger_medic_classgear_Mesh";
+    const uint64_t id2 = composer.add_rule(r2);
+
+    EXPECT_TRUE(id1 != 0 && id2 > id1);
+    EXPECT_TRUE(composer.list_rules().size() == 2);
+    EXPECT_TRUE(composer.remove_rule(id1));
+    EXPECT_TRUE(composer.list_rules().size() == 1);
+    composer.clear_rules();
+    EXPECT_TRUE(composer.list_rules().empty());
+}
+
 } // namespace
 
 int main() {
@@ -501,7 +541,8 @@ int main() {
         {"stub_hook", test_stub_hook},
         {"ipc_server", test_ipc_server},
         {"synthetic_bf1_rtti_probe", test_synthetic_bf1_rtti_probe},
-        {"world_composer_rules", test_world_composer_rules}
+        {"world_composer_rules", test_world_composer_rules},
+        {"asset_composer_rules", test_asset_composer_rules}
     };
 
     for (const auto& c : cases) {

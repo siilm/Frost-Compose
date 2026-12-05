@@ -46,3 +46,13 @@
 - **Symptom**: Querying `list_entities` with a `Component` class crashes `BF1OFFLINE.exe` inside `EntityIterator::Next`.
 - **Root Cause**: Non-`Entity` `ClassInfo` descriptors are only `0x50` bytes (`sizeof(RawClassInfo)`); only `Entity` subclasses allocate the extended `EntityClassInfo` linked-list heads at `+0x60` (`+ ((world_id + 3) << 5)`). Reading `+0x60` on a component reads neighboring static data as an encrypted list head.
 - **Fix / Rule**: Always verify RTTI inheritance (`is_subclass_of(class, "Entity")`) before invoking `EntityIterator::Next`, and verify `is_subclass_of(class, "SpatialEntity")` before invoking `vtable[25]` (`ComputeBoundingBox`).
+
+## 10. `SuperBundleManager::mountSuperBundle` (`vtable[1]`) returns `0` on success, and `RM_loadBundle` must never block the render thread or load a second root level bundle
+- **Symptom**: Treating `sbm->vt[1]`'s `0` return as failure misreports a successful mount; loading a root level bundle (e.g. `xpack2/levels/mp/mp_tsaritsyn/mp_tsaritsyn`) into `Comp[0]` (`"Static"`) or an active level's `Comp[3]` (`"Game"`) exits BF1.
+- **Root Cause**: `sbm->vt[1]` (`0x14037D2B0`) returns `0` (`S_OK` / `void`) while inserting into `sbm + 0xF8`; `ResourceLoader` synchronizes GPU resource creation with the DX11 render thread; and root level bundles contain `LevelData`/`Terrain`/`Enlighten` singletons and duplicate EBX partitions that conflict with the active map (unlike standalone `_bpb` bundles such as `weapons/gewehr98_1p_bpb` or `weapons/mosinnagant1891_1p_bpb`, which stream cleanly into `Comp[3]`).
+- **Fix / Rule**: Verify mounts empirically against `sbm + 0xF8`, invoke `RM_loadBundle` + `RM_isTicketDone` on a non-render thread (IPC worker), default to `Comp[3]` (`"Game"`), and block root level bundle paths unless explicitly overridden.
+
+## 11. Appending a new `ClientSoldierCustomizationComponent` entry with `mesh_handle = 0xFFFFFFFF` does not render
+- **Symptom**: Incrementing `ClientSoldierCustomizationComponent + 0x64` (`count: 11 -> 12`) with a valid `MeshSet*`/`Variation*` and `mesh_handle = 0xFFFFFFFF` does not crash, yet the appended accessory does not appear in 3P.
+- **Root Cause**: Replacing `(MeshSet*, MeshMaterialVariation*)` on an existing slot (`[0..10]`) reuses its already-registered `WorldRenderScene` handle (`+0x30`), whereas a newly appended slot with an unregistered handle is skipped by the renderer.
+- **Fix / Rule**: Prefer in-place replacement of existing customization slots (`asset_replace_soldier_part`) unless registering a new `WorldRenderScene` handle.

@@ -30,8 +30,10 @@
 | `DxRenderer` | DX11 SwapChain / 屏幕分辨率与渲染后端 | `4C 8B 0D ? ? ? ? 45 33 C0 49 8B 89 28 08 00 00 49 2B 89 20 08 00 00`（RVA `0xBEACEA`） | RIP-relative `disp=3, size=7` | `0x39E75F8` | **已实测验证（唯一命中）** |
 | `EntityIterator::Next` | 原生实体迭代函数（自动解 `ObfuscationMgr`） | `48 89 4C 24 38 48 8D 4C 24 30 4C 89 64 24 48 48 89 44 24 40 44 88 64 24 50 E8 ? ? ? ? 48 8B F0 48 85 C0 0F 84 3C 01 00 00`（RVA `0x1662376`） | RIP-relative `CALL` `disp=26, size=30` | `0x1521300` | **已实测验证（唯一命中）** |
 | `RenderView::CopyToWorldView` | 3D 世界主渲染线程双缓冲视口拷贝入口（FreeCam 真正 3D 接管点） | `00 00 48 81 C1 E0 00 00 00 48 8D 95 40 01 00 00 E8 ? ? ? ? 49 8B 04 24 49 8B 8C 06 70 31 00 00 48 81 C1`（RVA `0xAB8BB8`） | RIP-relative `CALL` `disp=17, size=21` 得 `.link` `E9` 跳转桩 | `0xF72590`（本体 `0x6966470`） | **已实测验证（唯一命中，每帧拦截 3D 视口拷贝）** |
-| `EntityFactory` / `CreateEntity` | 关卡/蓝图实体实例化入口 | `[TBD]` | 函数入口 Hook | `[TBD]` | `[待实测验证]` |
-| `ResourceManager` / VFS Hook | 资产与 SuperBundle/CAS 挂载入口 | `[TBD]` | 待 M3-L2 探查 | `[TBD]` | `[待实测验证]` |
+| `g_MeshSetRegistry` | 全局已加载 `MeshSet` 排序向量容器单例 | `48 8B 05 ? ? ? ? 48 8B 48 10 48 89 4D D7 4D 8B 6C 24 28 49 63 44 24 30 48 C1 E0 04`（RVA `0xF55663`） | RIP-relative `disp=3, size=7`；`*(reg+0x10)` 指向 `{begin, end}`（步长 `0x18`） | `0x39E7080` | **已实测验证（唯一命中，枚举 1,546+ 网格）** |
+| `g_MeshVariationManager` | 全局 `MeshMaterialVariation` 哈希表管理器单例 | `48 8B 0D ? ? ? ? 83 F8 07 41 0F 94 C4 48 85 C9 74 05 E8`（RVA `0xF5C537`） | RIP-relative `disp=3, size=7`；`+0x40 buckets`、`+0x48 nbuckets`（键 `(nameHash<<32)\|varHash`） | `0x39E6B90` | **已实测验证（唯一命中，12,477+ 材质变体）** |
+| `g_ResourceManager` | 资源管理器全局单例（持有 `SuperBundleManager` 与 `Compartment[]`） | `4C 8B 3D ? ? ? ? 49 8D 9F 00 63 02 00 48 8B CB E8 ? ? ? ? 90 45 8B 87 A8`（RVA `0x365132`） | RIP-relative `disp=3, size=7`；`+0x08` 为 `Compartment[]`，`+0x26360` 为 `SuperBundleManager*` | `0x3767478` | **已实测验证（唯一命中，含全部 86 个 SuperBundle）** |
+| `RM_loadBundle` / `RM_isTicketDone` | 运行期异步 Bundle 流式加载与完成状态轮询入口 | `48 83 E0 FC 48 89 45 30 33 D2 89 5C 24 30 89 5C 24 28 48 89 5C 24 20 44 8D 4A 01 4C 8D 45 30 48 8D 4C 24 50 E8 ? ? ? ? 8B 4C 24 50 E8 ? ? ? ? 84 C0 75 19`（RVA `0x2EF4A8`） | `+36` 处 `CALL` (`disp=1, size=5`) 与 `+45` 处 `CALL` (`disp=1, size=5`) | `0x362600` / `0x3631F0` | **已实测验证（唯一命中，277ms 热加载 1P 狙击枪包）** |
 
 ---
 
@@ -164,16 +166,40 @@ ClientGameContext::GetInstance()
 
 ---
 
-## 7. 人物 / 枪械模型替换链路（M3 目标）
+## 7. 人物 / 枪械模型替换链路（M3 实测落地）
 
-### 7.1 L1：引擎内资产引用重定向（低成本高收益）
-- **枪械链路**：`SoldierWeaponUnlockAsset` → `SoldierWeaponBlueprint` → `SoldierWeaponData` → 1P/3P `MeshAsset` / `WeaponFiringData`。
-- **人物链路**：`SoldierCustomizationAsset` / `VeniceSoldierCustomizationAsset` → `MeshVariationDatabase` / `SkinnedMeshAsset` + `SkeletonAsset`。
-- **关键约束**：替换蒙皮网格（`SkinnedMeshAsset`）时，源模型与目标模型必须兼容骨架（`SkeletonAsset`），否则会出现骨骼拉丝、第一人称手臂错位或动画崩溃。
+### 7.1 L1：引擎内资产注册表与运行期替换（已实测验证）
+- **全局 `MeshSet` 注册表（`g_MeshSetRegistry` @ `RVA 0x39E7080`）**：
+  - `*(reg + 0x10)` 指向 `{ MeshSetEntry* begin, MeshSetEntry* end }`，条目步长 `0x18`：`+0x00 uint32_t nameHash`、`+0x04 uint32_t handleId`、`+0x08 MeshSet*`。
+  - `MeshSet`（`vtable = 0x142BD24D8`）`+0x20` → `MeshSetLayout*`：`+0x20 MeshSetLod* lod0`（`lod0 + 0xA4 = uint32_t boneCount/partCount`）、`+0x58 const char* fullName`、`+0x60 const char* shortName`、`+0x68 uint32_t nameHash`、`+0x6C uint32_t meshType`（`0=Rigid`、`1=Skinned`、`2=Composite`）、`+0x88` 高字含 `lodCount`。
+- **全局材质变体库（`g_MeshVariationManager` @ `RVA 0x39E6B90`）**：
+  - `+0x40 buckets`、`+0x48 uint32_t nbuckets`（`15,173`）、`+0x4C uint32_t nelems`（`12,477`）。
+  - 链式节点步长 `0x20`：`+0x00 uint64_t key = (uint64_t(nameHash) << 32) | variationHash`、`+0x08 MeshMaterialVariation*`（`vtable = 0x142BD24F0`）、`+0x18 Node* next`。哈希函数对低 32 位 `variationHash` 取模，因此 `buckets[0]` 包含全部默认材质变体（`variationHash == 0`）。
+- **枪械 1P/3P 实时渲染槽（`ClientSoldierWeapon`）**：
+  - `ClientSoldierEntity + 0x6C0` = 当前激活 `ClientSoldierWeapon*`；`+0x30 SoldierWeaponData*`（`+0x180 DamageGiverName`、`+0x1D0 SoldierWeaponBlueprint*`）。
+  - `+0x90..+0x98`（1P 向量）与 `+0xB0..+0xB8`（3P 向量），条目步长 **`0x58`**：`+0x28/+0x30 MeshMaterialVariation*`、`+0x38/+0x40 MeshSet*`、`+0x48/+0x4C uint32_t mesh_handle`。
+  - **实机验证（`MP_Amiens`）**：在引擎线程将突击兵副武器 `Gasser M1870` 替换为 `mosinnagant1891_mesh3p_Mesh`、主武器 `Beretta M1918` 替换为 `gewehr98_mesh3p_Mesh`，画面即时生效且零崩溃（跨枪型存在预期内的骨架/枢轴错位）。
+- **角色外观部件数组（`ClientSoldierCustomizationComponent`）**：
+  - `ClientSoldierEntity + 0x748` → `+0x58` 指向步长 **`0x38`** 数组、`+0x60 cap (64)`、`+0x64 count (11)`；条目：`+0x00 SkinnedMeshAsset*`、`+0x08 MeshSet*`、`+0x10 MeshMaterialVariation*`、`+0x30 uint32_t mesh_handle`。
+  - **实测边界**：原地替换已有槽位 `[0..10]` 的 `MeshSet*`/`Variation*` 可直接复用已注册 `mesh_handle`；仅递增 `count` 并写入 `mesh_handle = 0xFFFFFFFF` 不会自动向 `WorldRenderScene` 注册新渲染句柄。
 
-### 7.2 L2：外部自定义模型与 VFS 挂载
-- 寒霜磁盘资产由 `.toc` / `.sb`（SuperBundle）+ `.cat` / `.cas`（EBX / RES / Chunk）组成。
-- 外部 3D 模型需先经寒霜资产工具链（如 Frosty 生态）编译为标准寒霜资源格式；Frost Compose 的定位是研究并实现运行期/启动期 VFS 路径重定向（类似 `ModData` 覆写），不自研模型编译器。
+### 7.2 L2：运行期 SuperBundle 挂载、按需 Bundle 流式加载与 VFS 技术边界（已实测验证）
+- **`g_ResourceManager`（`RVA 0x3767478` → 静态实例 `0x1437675C0`）**：
+  - `+0x08`: `ResourceCompartment* compartments[]`（`Comp[0] = "Static"` 静态小堆、`Comp[1] = "Frontend"`、`Comp[3] = "Game"` 主关卡大堆分配器 `0x143753260`，全部地图子关卡与 1P 武器 `_bpb` 均挂载于 `parent = Comp[3]`）。
+  - `+0x26360`: `SuperBundleManager*`（`vtable = 0x1429D6C08`）：
+    - `+0x30..+0x38`: `eastl::vector<const char*>` 注册表，包含全游戏 86 个 SuperBundle（含全部 DLC 如 `Win32/xpack2/levels/mp/mp_tsaritsyn/mp_tsaritsyn`）。
+    - `+0xF8..+0x104`: 当前已挂载 SuperBundle 哈希表。
+    - `vtable[1]`（`0x14037D2B0`）：`mountSuperBundle(sbm, relNameNoWin32, flags=0, optional=0)`，**返回 `0` 表示成功**，实测热挂载 `xpack2/levels/mp/mp_tsaritsyn/mp_tsaritsyn` 后已挂载数从 `11 -> 12`，零崩溃、零磁盘修改。
+    - `vtable[5]`（`0x140380180`）：SuperBundle `.toc`/`.sb` 路径解析入口（访问 `"/patch/data/"`、`".toc"`、`".sb"`）。
+  - `+0x26378`: `ResourceLoader*`（工作线程命令队列）。
+- **按需 Bundle 流式加载（`RM_loadBundle` `0x140362600` + `RM_isTicketDone` `0x1403631F0`）**：
+  - **实测验证**：在 IPC 工作线程（**严禁阻塞 DX11 渲染线程**）调用 `RM_loadBundle(&ticket, comp=3, &name, 1, nullptr, 0, 0)`：
+    - `"weapons/gewehr98_1p_bpb"` 耗时 **277 ms** 将 `gewehr98_mesh1p_Mesh` 及完整材质变体流式注入 `MP_Amiens`；
+    - `"weapons/mosinnagant1891_1p_bpb"` 成功将 `mosinnagant1891_mesh1p_Mesh`（`bones=20`）流式注入 `Comp[3]`，零崩溃。
+- **跨关卡阵营模型（如 `Xpack2` 俄白军 `xpack2/characters/mp/rus/*`）与外部自定义模型的技术边界**：
+  - 磁盘 `.sb` 扫描证实：BF1 各阵营士兵模型未拆分为独立 `_bpb` 蓝图包，而是直接烘焙在对应地图的**根关卡包**（如 `mp_tsaritsyn/mp_tsaritsyn`）内，与 `LevelData`、`Terrain`、`Enlighten` 单例捆绑。
+  - 直接将第二个根关卡包加载进已激活关卡的 `Comp[3]` 会因 `LevelData`/关卡单例与重复 EBX 分区冲突触发引擎退出（`AssetComposer` 已内置 `is_root_level_bundle_path` 保护拦截）。
+  - **后续标准演进路径（合成虚拟资产包 + VFS 钩子）**：利用已定位的 VFS 入口（`VirtualFileSystem::fileExists` `0x140383830`、`/native_data/Patch/initfs_` `0x1402EE112`、`layout.toc` `0x1446BCD00`、`SuperBundleManager::vtable[5]` `0x140380180`、`cas.cat` `0x14484FA29`），将目标阵营（或外部工具链编译好的自定义 3D 模型）的纯 `SkinnedMeshAsset` + `MeshSet` + `MeshVariationDatabase` + Chunk SHA1 引用打包为不含 `LevelData` 的轻量虚拟 `_bpb` SuperBundle，在内存 VFS 重定向后直接复用现有 `mount_superbundle` + `load_bundle(comp=3)` 流式加载，全程零篡改原版磁盘文件。
 
 ---
 

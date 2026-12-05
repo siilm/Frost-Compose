@@ -97,8 +97,11 @@
    - 验证框架能否在不修改原版磁盘文件的前提下，从独立目录挂载外部打包好的模型/贴图资产覆写（兼容社区现有寒霜资产格式，不自研 3D 资产编译器）。
 
 ### 验收标准（Exit Criteria）
-- [ ] **L1 达标**：通过声明式配置，成功在局内将指定枪械或人物替换为游戏内另一目标模型，第一/第三人称可见且游戏稳定运行。
-- [ ] **L2 结论明确**：完成外部资产 VFS 挂载的可行性验证（原型跑通，或明确技术边界与与现有资产工具链的衔接方案）。
+- [x] **L1 达标**：通过 `runtime/bf1/assets/asset_composer.{hpp,cpp}`（AOB 解析 `g_MeshSetRegistry` 1,546+ 网格与 `g_MeshVariationManager` 12,477+ 材质变体），实机在 `MP_Amiens` 将突击兵武器热替换为狙击枪模型（`Gasser M1870 → mosinnagant1891_mesh3p_Mesh`、`Beretta M1918 → gewehr98_mesh3p_Mesh`），第一/第三人称实时可见且支持一键还原，游戏稳定运行。
+- [x] **L2 结论明确**：通过 AOB 解析 `g_ResourceManager`、`SuperBundleManager::mountSuperBundle`、`ResourceManager::loadBundle` 与 `isTicketDone`，零磁盘修改实机跑通：
+  1. 跨兵种原生 1P 武器蓝图包运行期热流式加载（`weapons/gewehr98_1p_bpb` 277ms、`weapons/mosinnagant1891_1p_bpb` 成功注入 `Comp[3]` 并注册至全局网格/材质表）；
+  2. 跨 DLC SuperBundle 运行期热挂载（`xpack2/levels/mp/mp_tsaritsyn/mp_tsaritsyn` 挂载成功，`11 → 12`）；
+  3. 明确跨关卡阵营模型（俄白军 `xpack2/characters/mp/rus/*` 烘焙在根关卡包内，含 `LevelData`/`Terrain`/`Enlighten` 冲突）与外部自定义模型的边界，并已登记 VFS 钩子入口（`SuperBundleManager::vtable[5]` `0x140380180`、`VirtualFileSystem` `0x140383830`、`initfs_` / `layout.toc` / `cas.cat`），为后续“轻量虚拟 `_bpb` 资产包 + 内存 VFS 挂载”奠定完整路径。
 
 ---
 

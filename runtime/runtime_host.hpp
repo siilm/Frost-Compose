@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bf1/assets/asset_composer.hpp"
 #include "bf1/camera/camera_controller.hpp"
 #include "bf1/factory/world_composer.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
@@ -77,6 +78,7 @@ private:
     fc::ipc::PipeServer               ipc_server_;
     fc::bf1::world::WorldService      world_service_;
     fc::bf1::factory::WorldComposer   world_composer_;
+    fc::bf1::assets::AssetComposer    asset_composer_;
     fc::bf1::camera::CameraController camera_controller_;
     uint64_t                          composer_frame_cb_id_ = 0;
 };

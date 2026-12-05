@@ -82,11 +82,12 @@ foreach ($src in $CoreSources) {
     $CoreObjs += $fullObj
 }
 
-Write-Host "[3/6] Compiling runtime/bf1 (BF1 RTTI, World, Factory & Camera layers)..."
+Write-Host "[3/6] Compiling runtime/bf1 (BF1 RTTI, World, Factory, Assets & Camera layers)..."
 $Bf1Sources = @(
     "runtime\bf1\typeinfo\typeinfo_scanner.cpp",
     "runtime\bf1\world\world_service.cpp",
     "runtime\bf1\factory\world_composer.cpp",
+    "runtime\bf1\assets\asset_composer.cpp",
     "runtime\bf1\camera\camera_controller.cpp"
 )
 $Bf1Objs = @()
