@@ -1,0 +1,1151 @@
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.IO;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Threading;
+using FrostCompose.App.Models;
+using FrostCompose.App.Services;
+
+namespace FrostCompose.App.ViewModels;
+
+public sealed class MainViewModel : ObservableObject, IDisposable
+{
+    private readonly FrostIpcClient _ipc = new();
+    private readonly LauncherService _launcher = new();
+    private readonly DispatcherTimer _pollTimer;
+    private bool _pollInFlight;
+    private bool _wasConnected;
+
+    private static readonly JsonSerializerOptions PrettyJson = new() { WriteIndented = true };
+
+    public MainViewModel()
+    {
+        // Default selections
+        AvailableEntityClasses =
+        [
+            "ClientSoldierEntity",
+            "ClientVehicleEntity",
+            "ClientSoldierWeapon",
+            "ClientStaticModelEntity",
+            "ClientBreakableModelEntity",
+            "ClientPickupEntity"
+        ];
+        SelectedEntityClass = AvailableEntityClasses[0];
+
+        AvailableWorldActions = ["delete", "disable_collision", "move", "replace_mesh"];
+        SelectedWorldAction = "delete";
+
+        AvailableWeaponViews = ["both", "1p", "3p"];
+        SelectedWeaponView = "both";
+
+        AvailableIpcMethods =
+        [
+            "ping", "status", "world_status", "probe_rtti", "dump_typeinfo",
+            "list_entities", "raycast", "inspect_nearby", "list_loaded_meshes",
+            "world_rule_list", "world_rule_add", "world_apply_rules", "world_restore",
+            "camera_status", "camera_override", "camera_clear",
+            "list_mods", "load_mod", "unload_mod",
+            "asset_inspect_soldier", "asset_list_meshes", "asset_replace_weapon",
+            "asset_replace_soldier_part", "asset_add_soldier_part", "asset_restore",
+            "asset_list_superbundles", "asset_list_mounted_superbundles",
+            "asset_mount_superbundle", "asset_load_bundle",
+            "asset_rule_list", "asset_rule_add", "asset_rule_clear", "asset_apply_rules"
+        ];
+        SelectedIpcMethod = "world_status";
+
+        BundlePresets =
+        [
+            "weapons/gewehr98_1p_bpb",
+            "weapons/mosinnagant1891_1p_bpb",
+            "weapons/tankgewehr_1p_bpb"
+        ];
+        BundlePathInput = BundlePresets[0];
+
+        // Commands
+        SelectNavCommand = new RelayCommand(p => { if (p is string s && int.TryParse(s, out int idx)) ActiveNavIndex = idx; });
+        RefreshNowCommand = new AsyncRelayCommand(RefreshAllLiveAsync);
+        AttachCommand = new AsyncRelayCommand(AttachAsync);
+        EjectCommand = new AsyncRelayCommand(EjectAsync);
+        LaunchAndInjectCommand = new AsyncRelayCommand(LaunchAndInjectAsync);
+        ProbeRttiCommand = new AsyncRelayCommand(ProbeRttiAsync);
+        DumpTypeInfoCommand = new AsyncRelayCommand(DumpTypeInfoAsync);
+        RaycastCommand = new AsyncRelayCommand(RaycastAsync);
+
+        // Mods
+        RefreshModsCommand = new AsyncRelayCommand(RefreshModsAsync);
+        LoadModFromPathCommand = new AsyncRelayCommand(() => LoadModByPathAsync(ModPathInput));
+        LoadSelectedModCommand = new AsyncRelayCommand(async () =>
+        {
+            if (SelectedMod is not null && !SelectedMod.IsLoaded)
+                await LoadModByPathAsync(SelectedMod.Path);
+        });
+        UnloadSelectedModCommand = new AsyncRelayCommand(async () =>
+        {
+            if (SelectedMod is not null && SelectedMod.IsLoaded)
+                await UnloadModByNameAsync(SelectedMod.Name);
+        });
+
+        // World Composer
+        InspectNearbyCommand = new AsyncRelayCommand(InspectNearbyAsync);
+        RefreshWorldRulesCommand = new AsyncRelayCommand(RefreshWorldRulesAsync);
+        RefreshWorldMeshesCommand = new AsyncRelayCommand(RefreshWorldMeshesAsync);
+        AddWorldRuleCommand = new AsyncRelayCommand(AddWorldRuleAsync);
+        ApplyWorldRulesCommand = new AsyncRelayCommand(ApplyWorldRulesAsync);
+        RestoreWorldCommand = new AsyncRelayCommand(() => RestoreWorldAsync(clearRules: false));
+        RestoreAndClearWorldCommand = new AsyncRelayCommand(() => RestoreWorldAsync(clearRules: true));
+        QuickDeleteSelectedNearbyCommand = new AsyncRelayCommand(() => QuickNearbyActionAsync("delete"));
+        QuickDisableCollisionSelectedNearbyCommand = new AsyncRelayCommand(() => QuickNearbyActionAsync("disable_collision"));
+
+        // Asset Composer (L1 & L2)
+        InspectSoldierCommand = new AsyncRelayCommand(InspectSoldierAsync);
+        SearchAssetMeshesCommand = new AsyncRelayCommand(SearchAssetMeshesAsync);
+        ReplaceWeaponCommand = new AsyncRelayCommand(ReplaceWeaponAsync);
+        ReplaceSoldierPartCommand = new AsyncRelayCommand(ReplaceSoldierPartAsync);
+        RestoreAssetsCommand = new AsyncRelayCommand(RestoreAssetsAsync);
+        RefreshSuperBundlesCommand = new AsyncRelayCommand(RefreshSuperBundlesAsync);
+        MountSelectedSuperBundleCommand = new AsyncRelayCommand(MountSelectedSuperBundleAsync);
+        LoadBundleCommand = new AsyncRelayCommand(LoadBundleAsync);
+        ApplyBundlePresetCommand = new RelayCommand(p => { if (p is string s) BundlePathInput = s; });
+        UseSelectedAssetMeshCommand = new RelayCommand(() =>
+        {
+            if (SelectedAssetMesh is not null)
+            {
+                AssetTargetMeshInput = SelectedAssetMesh.Name;
+                AddLog("INFO", $"已填入目标模型: {SelectedAssetMesh.ShortName}");
+            }
+        });
+
+        // Entities & Camera
+        RefreshEntitiesCommand = new AsyncRelayCommand(RefreshEntitiesAsync);
+        SyncCameraFieldsFromLiveCommand = new RelayCommand(SyncCameraFieldsFromLive);
+        ApplyCameraOverrideCommand = new AsyncRelayCommand(ApplyCameraOverrideAsync);
+        ClearCameraOverrideCommand = new AsyncRelayCommand(ClearCameraOverrideAsync);
+
+        // Diagnostics
+        SendRawIpcCommand = new AsyncRelayCommand(SendRawIpcAsync);
+        RefreshLogCommand = new RelayCommand(RefreshRuntimeLog);
+        ClearActivityLogCommand = new RelayCommand(() => ActivityLogs.Clear());
+
+        RepoRootDisplay = _launcher.RepoRoot;
+        RuntimeDllDisplay = _launcher.RuntimeDllPath;
+        RefreshLocalModListOnly();
+        RefreshRuntimeLog();
+        AddLog("INFO", $"Frost Compose 桌面控制台已就绪（仓库根目录: {_launcher.RepoRoot}）");
+
+        _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+        _pollTimer.Tick += async (_, _) => await PollTickAsync();
+        _pollTimer.Start();
+        _ = PollTickAsync();
+    }
+
+    // ---- Navigation ----
+    private int _activeNavIndex;
+    public int ActiveNavIndex
+    {
+        get => _activeNavIndex;
+        set => SetProperty(ref _activeNavIndex, value);
+    }
+
+    public RelayCommand SelectNavCommand { get; }
+
+    // ---- Global Status ----
+    private bool _isGameRunning;
+    public bool IsGameRunning { get => _isGameRunning; set { if (SetProperty(ref _isGameRunning, value)) OnPropertyChanged(nameof(GameProcessBadge)); } }
+
+    private int _gamePid;
+    public int GamePid { get => _gamePid; set { if (SetProperty(ref _gamePid, value)) OnPropertyChanged(nameof(GameProcessBadge)); } }
+
+    public string GameProcessBadge => IsGameRunning ? $"BF1OFFLINE.exe (PID {GamePid})" : "BF1OFFLINE.exe 未运行";
+
+    private bool _isIpcConnected;
+    public bool IsIpcConnected { get => _isIpcConnected; set { if (SetProperty(ref _isIpcConnected, value)) OnPropertyChanged(nameof(IpcBadge)); } }
+
+    public string IpcBadge => IsIpcConnected ? "Runtime IPC 已连接" : "Runtime IPC 未连接";
+
+    private string _runtimeVersion = "-";
+    public string RuntimeVersion { get => _runtimeVersion; set => SetProperty(ref _runtimeVersion, value); }
+
+    private string _activeLevel = "-";
+    public string ActiveLevel { get => _activeLevel; set => SetProperty(ref _activeLevel, value); }
+
+    private string _screenResolution = "-";
+    public string ScreenResolution { get => _screenResolution; set => SetProperty(ref _screenResolution, value); }
+
+    private long _hookedFrames;
+    public long HookedFrames { get => _hookedFrames; set => SetProperty(ref _hookedFrames, value); }
+
+    private int _rttiTypeCount;
+    public int RttiTypeCount { get => _rttiTypeCount; set => SetProperty(ref _rttiTypeCount, value); }
+
+    private int _activeHookCount;
+    public int ActiveHookCount { get => _activeHookCount; set => SetProperty(ref _activeHookCount, value); }
+
+    private string _liveCameraSummary = "-";
+    public string LiveCameraSummary { get => _liveCameraSummary; set => SetProperty(ref _liveCameraSummary, value); }
+
+    private string _hostSha256Short = "-";
+    public string HostSha256Short { get => _hostSha256Short; set => SetProperty(ref _hostSha256Short, value); }
+
+    private string _hostImageBase = "-";
+    public string HostImageBase { get => _hostImageBase; set => SetProperty(ref _hostImageBase, value); }
+
+    private string _raycastSummary = "点击“射线检测”从当前相机视角执行 Havok PhysicsRayQuery";
+    public string RaycastSummary { get => _raycastSummary; set => SetProperty(ref _raycastSummary, value); }
+
+    private CameraPoseDto _lastLiveCamera = new();
+
+    // ---- Launcher Paths ----
+    public string RepoRootDisplay { get; }
+    public string RuntimeDllDisplay { get; }
+
+    private string _gameExePath = "";
+    public string GameExePath { get => _gameExePath; set => SetProperty(ref _gameExePath, value); }
+
+    private string _launchArgs = "";
+    public string LaunchArgs { get => _launchArgs; set => SetProperty(ref _launchArgs, value); }
+
+    private int _launchDelayMs = 4000;
+    public int LaunchDelayMs { get => _launchDelayMs; set => SetProperty(ref _launchDelayMs, value); }
+
+    // ---- Mods ----
+    public ObservableCollection<LoadedModDto> Mods { get; } = [];
+    private LoadedModDto? _selectedMod;
+    public LoadedModDto? SelectedMod { get => _selectedMod; set => SetProperty(ref _selectedMod, value); }
+
+    private string _modPathInput = "";
+    public string ModPathInput { get => _modPathInput; set => SetProperty(ref _modPathInput, value); }
+
+    // ---- World Composer ----
+    public ObservableCollection<NearbyObjectDto> NearbyObjects { get; } = [];
+    public ObservableCollection<WorldRuleDto> WorldRules { get; } = [];
+    public ObservableCollection<WorldMeshDto> WorldMeshes { get; } = [];
+    public IReadOnlyList<string> AvailableWorldActions { get; }
+
+    private NearbyObjectDto? _selectedNearby;
+    public NearbyObjectDto? SelectedNearby
+    {
+        get => _selectedNearby;
+        set
+        {
+            if (SetProperty(ref _selectedNearby, value) && value is not null)
+            {
+                RuleClassInput = string.IsNullOrWhiteSpace(value.EntityClass) ? "*" : value.EntityClass;
+                RuleMatchAssetInput = value.Asset;
+                if (value.Pos.Length >= 3)
+                {
+                    RuleCenterX = value.Pos[0].ToString("F2", CultureInfo.InvariantCulture);
+                    RuleCenterY = value.Pos[1].ToString("F2", CultureInfo.InvariantCulture);
+                    RuleCenterZ = value.Pos[2].ToString("F2", CultureInfo.InvariantCulture);
+                    RuleUseBounds = true;
+                }
+            }
+        }
+    }
+
+    private WorldMeshDto? _selectedWorldMesh;
+    public WorldMeshDto? SelectedWorldMesh
+    {
+        get => _selectedWorldMesh;
+        set
+        {
+            if (SetProperty(ref _selectedWorldMesh, value) && value is not null)
+            {
+                RuleReplaceAssetInput = value.Asset;
+            }
+        }
+    }
+
+    private double _nearbyRadius = 25.0;
+    public double NearbyRadius { get => _nearbyRadius; set => SetProperty(ref _nearbyRadius, value); }
+
+    private bool _nearbyIncludeSmg = true;
+    public bool NearbyIncludeSmg { get => _nearbyIncludeSmg; set => SetProperty(ref _nearbyIncludeSmg, value); }
+
+    private string _worldMeshFilter = "";
+    public string WorldMeshFilter { get => _worldMeshFilter; set => SetProperty(ref _worldMeshFilter, value); }
+
+    private string _selectedWorldAction = "delete";
+    public string SelectedWorldAction { get => _selectedWorldAction; set => SetProperty(ref _selectedWorldAction, value); }
+
+    private string _ruleClassInput = "*";
+    public string RuleClassInput { get => _ruleClassInput; set => SetProperty(ref _ruleClassInput, value); }
+
+    private string _ruleMatchAssetInput = "";
+    public string RuleMatchAssetInput { get => _ruleMatchAssetInput; set => SetProperty(ref _ruleMatchAssetInput, value); }
+
+    private string _ruleReplaceAssetInput = "";
+    public string RuleReplaceAssetInput { get => _ruleReplaceAssetInput; set => SetProperty(ref _ruleReplaceAssetInput, value); }
+
+    private bool _ruleUseBounds;
+    public bool RuleUseBounds { get => _ruleUseBounds; set => SetProperty(ref _ruleUseBounds, value); }
+
+    private string _ruleCenterX = "0";
+    public string RuleCenterX { get => _ruleCenterX; set => SetProperty(ref _ruleCenterX, value); }
+    private string _ruleCenterY = "0";
+    public string RuleCenterY { get => _ruleCenterY; set => SetProperty(ref _ruleCenterY, value); }
+    private string _ruleCenterZ = "0";
+    public string RuleCenterZ { get => _ruleCenterZ; set => SetProperty(ref _ruleCenterZ, value); }
+    private string _ruleRadius = "5";
+    public string RuleRadius { get => _ruleRadius; set => SetProperty(ref _ruleRadius, value); }
+
+    private string _ruleDx = "0";
+    public string RuleDx { get => _ruleDx; set => SetProperty(ref _ruleDx, value); }
+    private string _ruleDy = "2";
+    public string RuleDy { get => _ruleDy; set => SetProperty(ref _ruleDy, value); }
+    private string _ruleDz = "0";
+    public string RuleDz { get => _ruleDz; set => SetProperty(ref _ruleDz, value); }
+
+    private int _worldMutatedCount;
+    public int WorldMutatedCount { get => _worldMutatedCount; set => SetProperty(ref _worldMutatedCount, value); }
+
+    // ---- Asset Composer (L1 & L2) ----
+    public ObservableCollection<SoldierWeaponDto> SoldierWeapons { get; } = [];
+    public ObservableCollection<SoldierPartDto> SoldierParts { get; } = [];
+    public ObservableCollection<LoadedMeshDto> AssetMeshes { get; } = [];
+    public ObservableCollection<SuperBundleRow> SuperBundles { get; } = [];
+    public IReadOnlyList<string> AvailableWeaponViews { get; }
+    public IReadOnlyList<string> BundlePresets { get; }
+
+    private string _soldierSummary = "未检查士兵资产（请部署进入对局后点击“检查当前士兵”）";
+    public string SoldierSummary { get => _soldierSummary; set => SetProperty(ref _soldierSummary, value); }
+
+    private SoldierWeaponDto? _selectedWeapon;
+    public SoldierWeaponDto? SelectedWeapon
+    {
+        get => _selectedWeapon;
+        set
+        {
+            if (SetProperty(ref _selectedWeapon, value) && value is not null)
+            {
+                WeaponSelectorInput = value.Active ? "active" : value.Name;
+            }
+        }
+    }
+
+    private SoldierPartDto? _selectedSoldierPart;
+    public SoldierPartDto? SelectedSoldierPart
+    {
+        get => _selectedSoldierPart;
+        set
+        {
+            if (SetProperty(ref _selectedSoldierPart, value) && value is not null)
+            {
+                SoldierPartIndexInput = value.Index.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+    }
+
+    private LoadedMeshDto? _selectedAssetMesh;
+    public LoadedMeshDto? SelectedAssetMesh { get => _selectedAssetMesh; set => SetProperty(ref _selectedAssetMesh, value); }
+
+    private SuperBundleRow? _selectedSuperBundle;
+    public SuperBundleRow? SelectedSuperBundle { get => _selectedSuperBundle; set => SetProperty(ref _selectedSuperBundle, value); }
+
+    private string _assetMeshFilter = "gewehr";
+    public string AssetMeshFilter { get => _assetMeshFilter; set => SetProperty(ref _assetMeshFilter, value); }
+
+    private string _weaponSelectorInput = "active";
+    public string WeaponSelectorInput { get => _weaponSelectorInput; set => SetProperty(ref _weaponSelectorInput, value); }
+
+    private string _selectedWeaponView = "both";
+    public string SelectedWeaponView { get => _selectedWeaponView; set => SetProperty(ref _selectedWeaponView, value); }
+
+    private string _assetTargetMeshInput = "";
+    public string AssetTargetMeshInput { get => _assetTargetMeshInput; set => SetProperty(ref _assetTargetMeshInput, value); }
+
+    private bool _assetAllowCrossType;
+    public bool AssetAllowCrossType { get => _assetAllowCrossType; set => SetProperty(ref _assetAllowCrossType, value); }
+
+    private string _soldierPartIndexInput = "0";
+    public string SoldierPartIndexInput { get => _soldierPartIndexInput; set => SetProperty(ref _soldierPartIndexInput, value); }
+
+    private string _superBundleFilter = "";
+    public string SuperBundleFilter { get => _superBundleFilter; set => SetProperty(ref _superBundleFilter, value); }
+
+    private string _bundlePathInput = "";
+    public string BundlePathInput { get => _bundlePathInput; set => SetProperty(ref _bundlePathInput, value); }
+
+    private int _bundleCompartment = 3;
+    public int BundleCompartment { get => _bundleCompartment; set => SetProperty(ref _bundleCompartment, value); }
+
+    private string _superBundleSummary = "点击“刷新 SuperBundle”查询引擎已注册与已挂载列表";
+    public string SuperBundleSummary { get => _superBundleSummary; set => SetProperty(ref _superBundleSummary, value); }
+
+    // ---- Entities & Camera ----
+    public IReadOnlyList<string> AvailableEntityClasses { get; }
+    public ObservableCollection<EntityItemDto> Entities { get; } = [];
+
+    private string _selectedEntityClass = "ClientSoldierEntity";
+    public string SelectedEntityClass { get => _selectedEntityClass; set => SetProperty(ref _selectedEntityClass, value); }
+
+    private int _entityMaxCount = 128;
+    public int EntityMaxCount { get => _entityMaxCount; set => SetProperty(ref _entityMaxCount, value); }
+
+    private bool _cameraOverrideActive;
+    public bool CameraOverrideActive { get => _cameraOverrideActive; set => SetProperty(ref _cameraOverrideActive, value); }
+
+    private bool _cameraSuppressInput;
+    public bool CameraSuppressInput { get => _cameraSuppressInput; set => SetProperty(ref _cameraSuppressInput, value); }
+
+    private string _camX = "0";
+    public string CamX { get => _camX; set => SetProperty(ref _camX, value); }
+    private string _camY = "5";
+    public string CamY { get => _camY; set => SetProperty(ref _camY, value); }
+    private string _camZ = "0";
+    public string CamZ { get => _camZ; set => SetProperty(ref _camZ, value); }
+    private string _camYaw = "0";
+    public string CamYaw { get => _camYaw; set => SetProperty(ref _camYaw, value); }
+    private string _camPitch = "0";
+    public string CamPitch { get => _camPitch; set => SetProperty(ref _camPitch, value); }
+    private string _camFov = "70";
+    public string CamFov { get => _camFov; set => SetProperty(ref _camFov, value); }
+
+    // ---- Diagnostics & Logs ----
+    public IReadOnlyList<string> AvailableIpcMethods { get; }
+    private string _selectedIpcMethod = "world_status";
+    public string SelectedIpcMethod { get => _selectedIpcMethod; set => SetProperty(ref _selectedIpcMethod, value); }
+
+    private string _rawIpcParams = "{}";
+    public string RawIpcParams { get => _rawIpcParams; set => SetProperty(ref _rawIpcParams, value); }
+
+    private string _rawIpcOutput = "// 选择方法并点击“发送 IPC”执行任意 JSON-RPC 2.0 调试命令";
+    public string RawIpcOutput { get => _rawIpcOutput; set => SetProperty(ref _rawIpcOutput, value); }
+
+    private string _runtimeLogText = "";
+    public string RuntimeLogText { get => _runtimeLogText; set => SetProperty(ref _runtimeLogText, value); }
+
+    public ObservableCollection<ActivityLogEntry> ActivityLogs { get; } = [];
+
+    // ---- Commands ----
+    public AsyncRelayCommand RefreshNowCommand { get; }
+    public AsyncRelayCommand AttachCommand { get; }
+    public AsyncRelayCommand EjectCommand { get; }
+    public AsyncRelayCommand LaunchAndInjectCommand { get; }
+    public AsyncRelayCommand ProbeRttiCommand { get; }
+    public AsyncRelayCommand DumpTypeInfoCommand { get; }
+    public AsyncRelayCommand RaycastCommand { get; }
+
+    public AsyncRelayCommand RefreshModsCommand { get; }
+    public AsyncRelayCommand LoadModFromPathCommand { get; }
+    public AsyncRelayCommand LoadSelectedModCommand { get; }
+    public AsyncRelayCommand UnloadSelectedModCommand { get; }
+
+    public AsyncRelayCommand InspectNearbyCommand { get; }
+    public AsyncRelayCommand RefreshWorldRulesCommand { get; }
+    public AsyncRelayCommand RefreshWorldMeshesCommand { get; }
+    public AsyncRelayCommand AddWorldRuleCommand { get; }
+    public AsyncRelayCommand ApplyWorldRulesCommand { get; }
+    public AsyncRelayCommand RestoreWorldCommand { get; }
+    public AsyncRelayCommand RestoreAndClearWorldCommand { get; }
+    public AsyncRelayCommand QuickDeleteSelectedNearbyCommand { get; }
+    public AsyncRelayCommand QuickDisableCollisionSelectedNearbyCommand { get; }
+
+    public AsyncRelayCommand InspectSoldierCommand { get; }
+    public AsyncRelayCommand SearchAssetMeshesCommand { get; }
+    public AsyncRelayCommand ReplaceWeaponCommand { get; }
+    public AsyncRelayCommand ReplaceSoldierPartCommand { get; }
+    public AsyncRelayCommand RestoreAssetsCommand { get; }
+    public AsyncRelayCommand RefreshSuperBundlesCommand { get; }
+    public AsyncRelayCommand MountSelectedSuperBundleCommand { get; }
+    public AsyncRelayCommand LoadBundleCommand { get; }
+    public RelayCommand ApplyBundlePresetCommand { get; }
+    public RelayCommand UseSelectedAssetMeshCommand { get; }
+
+    public AsyncRelayCommand RefreshEntitiesCommand { get; }
+    public RelayCommand SyncCameraFieldsFromLiveCommand { get; }
+    public AsyncRelayCommand ApplyCameraOverrideCommand { get; }
+    public AsyncRelayCommand ClearCameraOverrideCommand { get; }
+
+    public AsyncRelayCommand SendRawIpcCommand { get; }
+    public RelayCommand RefreshLogCommand { get; }
+    public RelayCommand ClearActivityLogCommand { get; }
+
+    // ---- Core Polling ----
+    private async Task PollTickAsync()
+    {
+        if (_pollInFlight) return;
+        _pollInFlight = true;
+        try
+        {
+            var proc = await Task.Run(() => LauncherService.ProbeGameProcess("BF1OFFLINE"));
+            IsGameRunning = proc.IsRunning;
+            GamePid = proc.Pid;
+            if (proc.IsRunning && string.IsNullOrWhiteSpace(GameExePath) && !string.IsNullOrWhiteSpace(proc.ExecutablePath))
+            {
+                GameExePath = proc.ExecutablePath;
+            }
+
+            var statusRes = await _ipc.CallAsync<RuntimeStatusDto>("status", connectTimeoutMs: 250, ioTimeoutMs: 1500);
+            if (!statusRes.Ok || statusRes.Value is null)
+            {
+                IsIpcConnected = false;
+                if (_wasConnected)
+                {
+                    _wasConnected = false;
+                    AddLog("WARN", "Runtime IPC 连接已断开");
+                    ResetLiveTelemetry();
+                }
+                return;
+            }
+
+            IsIpcConnected = true;
+            if (!_wasConnected)
+            {
+                _wasConnected = true;
+                AddLog("OK", $"已连接到 fc_runtime.dll v{statusRes.Value.Version} (PID {statusRes.Value.Pid})");
+                _ = RefreshModsAsync();
+                _ = RefreshWorldRulesAsync();
+            }
+
+            var st = statusRes.Value;
+            RuntimeVersion = string.IsNullOrWhiteSpace(st.Version) ? "-" : $"v{st.Version}";
+            RttiTypeCount = st.RttiTypeCount;
+            ActiveHookCount = st.ActiveHooks;
+            HostImageBase = string.IsNullOrWhiteSpace(st.ImageBase) ? "-" : st.ImageBase;
+            HostSha256Short = st.Sha256.Length >= 16 ? st.Sha256[..16] + "..." : (string.IsNullOrEmpty(st.Sha256) ? "-" : st.Sha256);
+
+            var wsRes = await _ipc.CallAsync<WorldStatusDto>("world_status", connectTimeoutMs: 250, ioTimeoutMs: 1500);
+            if (wsRes.Ok && wsRes.Value is not null)
+            {
+                var ws = wsRes.Value;
+                ActiveLevel = string.IsNullOrWhiteSpace(ws.LevelName) ? "(主菜单 / 未加载关卡)" : ws.LevelName;
+                ScreenResolution = ws.Screen.Length >= 2 ? $"{ws.Screen[0]} × {ws.Screen[1]}" : "-";
+                HookedFrames = ws.HookedFrames;
+                _lastLiveCamera = ws.Camera;
+                if (ws.Camera.Valid && ws.Camera.Pos.Length >= 3)
+                {
+                    LiveCameraSummary = $"({ws.Camera.Pos[0]:F2}, {ws.Camera.Pos[1]:F2}, {ws.Camera.Pos[2]:F2})  FOV {ws.Camera.FovDeg:F1}°";
+                }
+                else
+                {
+                    LiveCameraSummary = "相机视角尚未激活";
+                }
+            }
+
+            var camRes = await _ipc.CallAsync<CameraStatusDto>("camera_status", connectTimeoutMs: 250, ioTimeoutMs: 1500);
+            if (camRes.Ok && camRes.Value is not null)
+            {
+                CameraOverrideActive = camRes.Value.OverrideActive;
+            }
+        }
+        finally
+        {
+            _pollInFlight = false;
+        }
+    }
+
+    private void ResetLiveTelemetry()
+    {
+        RuntimeVersion = "-";
+        ActiveLevel = "-";
+        ScreenResolution = "-";
+        HookedFrames = 0;
+        RttiTypeCount = 0;
+        ActiveHookCount = 0;
+        LiveCameraSummary = "-";
+        HostSha256Short = "-";
+        HostImageBase = "-";
+        CameraOverrideActive = false;
+    }
+
+    private async Task RefreshAllLiveAsync()
+    {
+        await PollTickAsync();
+        if (IsIpcConnected)
+        {
+            await RefreshModsAsync();
+            await RefreshWorldRulesAsync();
+        }
+        RefreshRuntimeLog();
+    }
+
+    // ---- Dashboard / Launcher Actions ----
+    private async Task AttachAsync()
+    {
+        AddLog("INFO", "正在将 fc_runtime.dll 注入到 BF1OFFLINE.exe ...");
+        var res = await _launcher.AttachAsync("BF1OFFLINE.exe");
+        AddLog(res.Ok ? "OK" : "ERR", $"Attach (exit={res.ExitCode}): {FirstLine(res.Output)}");
+        await Task.Delay(400);
+        await PollTickAsync();
+    }
+
+    private async Task EjectAsync()
+    {
+        AddLog("INFO", "正在从 BF1OFFLINE.exe 安全卸载 fc_runtime.dll ...");
+        var res = await _launcher.EjectAsync("BF1OFFLINE.exe");
+        AddLog(res.Ok ? "OK" : "ERR", $"Eject (exit={res.ExitCode}): {FirstLine(res.Output)}");
+        await Task.Delay(400);
+        await PollTickAsync();
+    }
+
+    private async Task LaunchAndInjectAsync()
+    {
+        if (string.IsNullOrWhiteSpace(GameExePath) || !File.Exists(GameExePath))
+        {
+            AddLog("ERR", "请先选择有效的离线版 BF1OFFLINE.exe 路径");
+            return;
+        }
+        AddLog("INFO", $"正在启动并注入: {GameExePath} (延迟 {LaunchDelayMs}ms)");
+        var res = await _launcher.LaunchAndInjectAsync(GameExePath, LaunchArgs, LaunchDelayMs);
+        AddLog(res.Ok ? "OK" : "ERR", $"Launch (exit={res.ExitCode}): {FirstLine(res.Output)}");
+        await PollTickAsync();
+    }
+
+    private async Task ProbeRttiAsync()
+    {
+        var res = await _ipc.CallRawAsync("probe_rtti");
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"probe_rtti 失败: {res.ErrorMessage}");
+            return;
+        }
+        AddLog("OK", $"RTTI 探测完成: {res.Result?.GetRawText()}");
+        await PollTickAsync();
+    }
+
+    private async Task DumpTypeInfoAsync()
+    {
+        var res = await _ipc.CallRawAsync("dump_typeinfo", ioTimeoutMs: 20000);
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"dump_typeinfo 失败: {res.ErrorMessage}");
+            return;
+        }
+        AddLog("OK", $"TypeInfo 导出成功: {res.Result?.GetRawText()}");
+    }
+
+    private async Task RaycastAsync()
+    {
+        var res = await _ipc.CallAsync<RayCastResultDto>("raycast", new { max_distance = 500.0 });
+        if (!res.Ok || res.Value is null)
+        {
+            RaycastSummary = $"射线检测失败: {res.Error}";
+            AddLog("ERR", RaycastSummary);
+            return;
+        }
+        var r = res.Value;
+        if (!r.Hit)
+        {
+            RaycastSummary = "未命中任何物理碰撞体（500m 内）";
+        }
+        else
+        {
+            RaycastSummary = $"命中 {r.EntityType} ({r.EntityData}) | 距离 {r.Distance:F2}m | 坐标 ({r.HitPos[0]:F2}, {r.HitPos[1]:F2}, {r.HitPos[2]:F2})";
+        }
+        AddLog("OK", RaycastSummary);
+    }
+
+    // ---- Mods Actions ----
+    private void RefreshLocalModListOnly()
+    {
+        var locals = _launcher.DiscoverLocalModDlls();
+        Mods.Clear();
+        foreach (var m in locals) Mods.Add(m);
+    }
+
+    private async Task RefreshModsAsync()
+    {
+        var locals = _launcher.DiscoverLocalModDlls();
+        var merged = new List<LoadedModDto>();
+        var loadedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (IsIpcConnected)
+        {
+            var res = await _ipc.CallAsync<ListModsResponseDto>("list_mods");
+            if (res.Ok && res.Value is not null)
+            {
+                foreach (var m in res.Value.Mods)
+                {
+                    m.IsLoaded = true;
+                    m.SourceTag = "运行中";
+                    merged.Add(m);
+                    loadedNames.Add(m.Name);
+                }
+            }
+        }
+
+        foreach (var l in locals)
+        {
+            if (!loadedNames.Contains(l.Name))
+            {
+                merged.Add(l);
+            }
+        }
+
+        Mods.Clear();
+        foreach (var item in merged) Mods.Add(item);
+    }
+
+    private async Task LoadModByPathAsync(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            AddLog("ERR", "请先指定或选择一个 Mod DLL 路径");
+            return;
+        }
+        var res = await _ipc.CallRawAsync("load_mod", new { path });
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"加载 Mod 失败: {res.ErrorMessage}");
+            return;
+        }
+        AddLog("OK", $"已加载 Mod: {Path.GetFileName(path)}");
+        await RefreshModsAsync();
+    }
+
+    private async Task UnloadModByNameAsync(string name)
+    {
+        var res = await _ipc.CallRawAsync("unload_mod", new { name });
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"卸载 Mod 失败: {res.ErrorMessage}");
+            return;
+        }
+        AddLog("OK", $"已卸载 Mod: {name}");
+        await RefreshModsAsync();
+    }
+
+    // ---- World Composer Actions ----
+    private async Task InspectNearbyAsync()
+    {
+        var res = await _ipc.CallAsync<InspectNearbyResponseDto>("inspect_nearby", new
+        {
+            radius = NearbyRadius,
+            max = 96,
+            include_smg = NearbyIncludeSmg
+        });
+        if (!res.Ok || res.Value is null)
+        {
+            AddLog("ERR", $"扫描附近物体失败: {res.Error}");
+            return;
+        }
+        NearbyObjects.Clear();
+        foreach (var o in res.Value.Objects) NearbyObjects.Add(o);
+        AddLog("OK", $"附近 {NearbyRadius:F0}m 内扫描到 {NearbyObjects.Count} 个物体");
+    }
+
+    private async Task RefreshWorldRulesAsync()
+    {
+        var res = await _ipc.CallAsync<WorldRuleListResponseDto>("world_rule_list");
+        if (!res.Ok || res.Value is null) return;
+        WorldMutatedCount = res.Value.MutatedEntities;
+        WorldRules.Clear();
+        foreach (var r in res.Value.Rules) WorldRules.Add(r);
+    }
+
+    private async Task RefreshWorldMeshesAsync()
+    {
+        var res = await _ipc.CallAsync<WorldListMeshesResponseDto>("list_loaded_meshes", new
+        {
+            filter = WorldMeshFilter,
+            max = 128
+        });
+        if (!res.Ok || res.Value is null)
+        {
+            AddLog("ERR", $"查询场景模型列表失败: {res.Error}");
+            return;
+        }
+        WorldMeshes.Clear();
+        foreach (var m in res.Value.Meshes) WorldMeshes.Add(m);
+        AddLog("OK", $"列出 {WorldMeshes.Count} 个场景已加载 Mesh");
+    }
+
+    private async Task AddWorldRuleAsync()
+    {
+        var payload = new Dictionary<string, object>
+        {
+            ["action"] = SelectedWorldAction,
+            ["class"] = string.IsNullOrWhiteSpace(RuleClassInput) ? "*" : RuleClassInput.Trim(),
+            ["match_asset"] = RuleMatchAssetInput.Trim(),
+            ["apply_now"] = true
+        };
+
+        if (SelectedWorldAction == "replace_mesh")
+        {
+            payload["replace_asset"] = RuleReplaceAssetInput.Trim();
+        }
+        if (RuleUseBounds &&
+            TryParseDouble(RuleCenterX, out double cx) &&
+            TryParseDouble(RuleCenterY, out double cy) &&
+            TryParseDouble(RuleCenterZ, out double cz) &&
+            TryParseDouble(RuleRadius, out double rad) && rad > 0)
+        {
+            payload["x"] = cx;
+            payload["y"] = cy;
+            payload["z"] = cz;
+            payload["radius"] = rad;
+        }
+        if (SelectedWorldAction == "move")
+        {
+            if (TryParseDouble(RuleDx, out double dx)) payload["dx"] = dx;
+            if (TryParseDouble(RuleDy, out double dy)) payload["dy"] = dy;
+            if (TryParseDouble(RuleDz, out double dz)) payload["dz"] = dz;
+        }
+
+        var res = await _ipc.CallRawAsync("world_rule_add", payload);
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"添加世界规则失败: {res.ErrorMessage}");
+            return;
+        }
+        AddLog("OK", $"已添加并应用世界规则 ({SelectedWorldAction}): {res.Result?.GetRawText()}");
+        await RefreshWorldRulesAsync();
+    }
+
+    private async Task QuickNearbyActionAsync(string action)
+    {
+        if (SelectedNearby is null)
+        {
+            AddLog("WARN", "请先在“附近物体”列表中选择一个对象");
+            return;
+        }
+        var payload = new Dictionary<string, object>
+        {
+            ["action"] = action,
+            ["class"] = string.IsNullOrWhiteSpace(SelectedNearby.EntityClass) ? "*" : SelectedNearby.EntityClass,
+            ["match_asset"] = SelectedNearby.Asset,
+            ["apply_now"] = true
+        };
+        if (SelectedNearby.Pos.Length >= 3)
+        {
+            payload["x"] = SelectedNearby.Pos[0];
+            payload["y"] = SelectedNearby.Pos[1];
+            payload["z"] = SelectedNearby.Pos[2];
+            payload["radius"] = 3.0;
+        }
+        var res = await _ipc.CallRawAsync("world_rule_add", payload);
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"快捷操作 {action} 失败: {res.ErrorMessage}");
+            return;
+        }
+        AddLog("OK", $"快捷 {action} 成功 ({SelectedNearby.ShortAsset}): {res.Result?.GetRawText()}");
+        await RefreshWorldRulesAsync();
+        await InspectNearbyAsync();
+    }
+
+    private async Task ApplyWorldRulesAsync()
+    {
+        var res = await _ipc.CallRawAsync("world_apply_rules");
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"应用世界规则失败: {res.ErrorMessage}");
+            return;
+        }
+        AddLog("OK", $"世界规则已重新应用: {res.Result?.GetRawText()}");
+        await RefreshWorldRulesAsync();
+    }
+
+    private async Task RestoreWorldAsync(bool clearRules)
+    {
+        var res = await _ipc.CallRawAsync("world_restore", new { clear_rules = clearRules });
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"还原世界场景失败: {res.ErrorMessage}");
+            return;
+        }
+        AddLog("OK", $"世界场景已还原 (clear_rules={clearRules}): {res.Result?.GetRawText()}");
+        await RefreshWorldRulesAsync();
+    }
+
+    // ---- Asset Composer Actions (L1 & L2) ----
+    private async Task InspectSoldierAsync()
+    {
+        var res = await _ipc.CallAsync<SoldierAssetsSnapshotDto>("asset_inspect_soldier");
+        if (!res.Ok || res.Value is null)
+        {
+            SoldierSummary = $"检查士兵失败: {res.Error}";
+            AddLog("ERR", SoldierSummary);
+            return;
+        }
+        var s = res.Value;
+        SoldierSummary = $"Soldier {s.Soldier} | 武器 {s.Weapons.Count} 把 | 部位 {s.PartCount}/{s.PartCapacity} | Customization {s.Customization}";
+        SoldierWeapons.Clear();
+        foreach (var w in s.Weapons) SoldierWeapons.Add(w);
+        SoldierParts.Clear();
+        foreach (var p in s.Parts) SoldierParts.Add(p);
+        AddLog("OK", SoldierSummary);
+    }
+
+    private async Task SearchAssetMeshesAsync()
+    {
+        var res = await _ipc.CallAsync<AssetListMeshesResponseDto>("asset_list_meshes", new
+        {
+            filter = AssetMeshFilter.Trim(),
+            max = 200
+        });
+        if (!res.Ok || res.Value is null)
+        {
+            AddLog("ERR", $"查询 MeshSet 注册表失败: {res.Error}");
+            return;
+        }
+        AssetMeshes.Clear();
+        foreach (var m in res.Value.Meshes) AssetMeshes.Add(m);
+        AddLog("OK", $"从 g_MeshSetRegistry 检索到 {AssetMeshes.Count} 个匹配模型");
+    }
+
+    private async Task ReplaceWeaponAsync()
+    {
+        if (string.IsNullOrWhiteSpace(AssetTargetMeshInput))
+        {
+            AddLog("ERR", "请先填写或从 MeshSet 目录双击填入目标模型名称");
+            return;
+        }
+        var res = await _ipc.CallRawAsync("asset_replace_weapon", new
+        {
+            weapon = string.IsNullOrWhiteSpace(WeaponSelectorInput) ? "active" : WeaponSelectorInput.Trim(),
+            view = SelectedWeaponView,
+            target = AssetTargetMeshInput.Trim(),
+            allow_cross_type = AssetAllowCrossType
+        });
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"替换武器模型失败: {res.ErrorMessage}");
+            return;
+        }
+        AddLog("OK", $"武器模型替换成功: {res.Result?.GetRawText()}");
+        await InspectSoldierAsync();
+    }
+
+    private async Task ReplaceSoldierPartAsync()
+    {
+        if (string.IsNullOrWhiteSpace(AssetTargetMeshInput))
+        {
+            AddLog("ERR", "请先填写目标 Mesh 名称");
+            return;
+        }
+        if (!int.TryParse(SoldierPartIndexInput, out int idx) || idx < 0)
+        {
+            AddLog("ERR", "请输入有效的非负士兵部位索引");
+            return;
+        }
+        var res = await _ipc.CallRawAsync("asset_replace_soldier_part", new
+        {
+            index = idx,
+            target = AssetTargetMeshInput.Trim(),
+            allow_cross_type = AssetAllowCrossType
+        });
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"替换士兵部位失败: {res.ErrorMessage}");
+            return;
+        }
+        AddLog("OK", $"士兵部位 #{idx} 替换成功: {res.Result?.GetRawText()}");
+        await InspectSoldierAsync();
+    }
+
+    private async Task RestoreAssetsAsync()
+    {
+        var res = await _ipc.CallRawAsync("asset_restore");
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"还原资产失败: {res.ErrorMessage}");
+            return;
+        }
+        AddLog("OK", $"已还原所有武器/角色模型修改: {res.Result?.GetRawText()}");
+        await InspectSoldierAsync();
+    }
+
+    private async Task RefreshSuperBundlesAsync()
+    {
+        var allRes = await _ipc.CallAsync<SuperBundleListDto>("asset_list_superbundles", new { filter = SuperBundleFilter.Trim() });
+        var mountedRes = await _ipc.CallAsync<SuperBundleListDto>("asset_list_mounted_superbundles");
+        if (!allRes.Ok || allRes.Value is null)
+        {
+            AddLog("ERR", $"查询 SuperBundle 失败: {allRes.Error}");
+            return;
+        }
+        var mountedSet = new HashSet<string>(
+            mountedRes.Ok && mountedRes.Value is not null ? mountedRes.Value.Mounted : [],
+            StringComparer.OrdinalIgnoreCase);
+
+        SuperBundles.Clear();
+        foreach (string sb in allRes.Value.SuperBundles)
+        {
+            SuperBundles.Add(new SuperBundleRow { Name = sb, IsMounted = mountedSet.Contains(sb) });
+        }
+        SuperBundleSummary = $"共匹配 {SuperBundles.Count} 个 SuperBundle（当前已挂载 {mountedSet.Count} 个）";
+        AddLog("OK", SuperBundleSummary);
+    }
+
+    private async Task MountSelectedSuperBundleAsync()
+    {
+        if (SelectedSuperBundle is null)
+        {
+            AddLog("WARN", "请先在列表中选择一个 SuperBundle");
+            return;
+        }
+        AddLog("INFO", $"正在挂载 SuperBundle: {SelectedSuperBundle.Name} ...");
+        var res = await _ipc.CallRawAsync("asset_mount_superbundle", new { name = SelectedSuperBundle.Name }, ioTimeoutMs: 20000);
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"挂载失败: {res.ErrorMessage}");
+            return;
+        }
+        AddLog("OK", $"SuperBundle 挂载成功: {SelectedSuperBundle.Name}");
+        await RefreshSuperBundlesAsync();
+    }
+
+    private async Task LoadBundleAsync()
+    {
+        if (string.IsNullOrWhiteSpace(BundlePathInput))
+        {
+            AddLog("ERR", "请输入要加载的独立 BlueprintBundle 路径（如 weapons/gewehr98_1p_bpb）");
+            return;
+        }
+        AddLog("INFO", $"正在流式加载 Bundle: {BundlePathInput.Trim()} -> Comp[{BundleCompartment}] ...");
+        var res = await _ipc.CallRawAsync("asset_load_bundle", new
+        {
+            bundle = BundlePathInput.Trim(),
+            compartment = BundleCompartment,
+            timeout_ms = 15000,
+            allow_level_bundle = false
+        }, ioTimeoutMs: 25000);
+
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"Bundle 加载失败: {res.ErrorMessage}");
+            return;
+        }
+        AddLog("OK", $"Bundle 流式加载完成: {res.Result?.GetRawText()}");
+    }
+
+    // ---- Entities & Camera Actions ----
+    private async Task RefreshEntitiesAsync()
+    {
+        var res = await _ipc.CallAsync<ListEntitiesResponseDto>("list_entities", new
+        {
+            @class = SelectedEntityClass,
+            max = Math.Clamp(EntityMaxCount, 1, 1024)
+        });
+        if (!res.Ok || res.Value is null)
+        {
+            AddLog("ERR", $"枚举实体失败: {res.Error}");
+            return;
+        }
+        Entities.Clear();
+        foreach (var e in res.Value.Entities) Entities.Add(e);
+        AddLog("OK", $"枚举到 {Entities.Count} 个 {res.Value.ClassName}");
+    }
+
+    private void SyncCameraFieldsFromLive()
+    {
+        if (!_lastLiveCamera.Valid || _lastLiveCamera.Pos.Length < 3 || _lastLiveCamera.Forward.Length < 3)
+        {
+            AddLog("WARN", "当前无有效实时相机姿态");
+            return;
+        }
+        CamX = _lastLiveCamera.Pos[0].ToString("F2", CultureInfo.InvariantCulture);
+        CamY = _lastLiveCamera.Pos[1].ToString("F2", CultureInfo.InvariantCulture);
+        CamZ = _lastLiveCamera.Pos[2].ToString("F2", CultureInfo.InvariantCulture);
+        double yaw = Math.Atan2(_lastLiveCamera.Forward[0], -_lastLiveCamera.Forward[2]);
+        double pitch = Math.Asin(Math.Clamp(_lastLiveCamera.Forward[1], -0.999, 0.999));
+        CamYaw = yaw.ToString("F3", CultureInfo.InvariantCulture);
+        CamPitch = pitch.ToString("F3", CultureInfo.InvariantCulture);
+        CamFov = (_lastLiveCamera.FovDeg > 1 ? _lastLiveCamera.FovDeg : 70.0).ToString("F1", CultureInfo.InvariantCulture);
+        AddLog("INFO", "已同步当前相机位置与朝向到接管表单");
+    }
+
+    private async Task ApplyCameraOverrideAsync()
+    {
+        if (!TryParseDouble(CamX, out double x) ||
+            !TryParseDouble(CamY, out double y) ||
+            !TryParseDouble(CamZ, out double z) ||
+            !TryParseDouble(CamYaw, out double yaw) ||
+            !TryParseDouble(CamPitch, out double pitch) ||
+            !TryParseDouble(CamFov, out double fov))
+        {
+            AddLog("ERR", "相机参数包含无效数字");
+            return;
+        }
+
+        var res = await _ipc.CallRawAsync("camera_override", new
+        {
+            x, y, z, yaw, pitch, fov,
+            suppress_input = CameraSuppressInput
+        });
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"相机接管失败: {res.ErrorMessage}");
+            return;
+        }
+        CameraOverrideActive = true;
+        AddLog("OK", $"已接管游戏相机: ({x:F2}, {y:F2}, {z:F2}) FOV={fov:F1}°");
+    }
+
+    private async Task ClearCameraOverrideAsync()
+    {
+        var res = await _ipc.CallRawAsync("camera_clear");
+        if (!res.Ok)
+        {
+            AddLog("ERR", $"释放相机失败: {res.ErrorMessage}");
+            return;
+        }
+        CameraOverrideActive = false;
+        AddLog("OK", "已释放相机接管，恢复默认游戏控制");
+    }
+
+    // ---- Diagnostics ----
+    private async Task SendRawIpcAsync()
+    {
+        string method = SelectedIpcMethod.Trim();
+        if (string.IsNullOrEmpty(method)) return;
+
+        var res = await _ipc.CallRawAsync(method, RawIpcParams, ioTimeoutMs: 20000);
+        if (!res.Ok)
+        {
+            RawIpcOutput = $"[ERROR] {res.ErrorMessage}\n{res.RawJson}";
+            AddLog("ERR", $"IPC {method} 失败: {res.ErrorMessage}");
+            return;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(res.RawJson);
+            RawIpcOutput = JsonSerializer.Serialize(doc.RootElement, PrettyJson);
+        }
+        catch
+        {
+            RawIpcOutput = res.RawJson;
+        }
+        AddLog("OK", $"IPC {method} 执行成功");
+    }
+
+    private void RefreshRuntimeLog()
+    {
+        RuntimeLogText = _launcher.ReadRuntimeLogTail(150);
+    }
+
+    // ---- Helpers ----
+    public void AddLog(string level, string message)
+    {
+        void Append()
+        {
+            ActivityLogs.Insert(0, new ActivityLogEntry(DateTime.Now.ToString("HH:mm:ss"), level, message));
+            while (ActivityLogs.Count > 100) ActivityLogs.RemoveAt(ActivityLogs.Count - 1);
+        }
+
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.CheckAccess())
+            Append();
+        else
+            dispatcher.Invoke(Append);
+    }
+
+    private static bool TryParseDouble(string text, out double val)
+        => double.TryParse(text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out val);
+
+    private static string FirstLine(string s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return "(无输出)";
+        int idx = s.IndexOfAny(['\r', '\n']);
+        return idx > 0 ? s[..idx] : s;
+    }
+
+    public void Dispose()
+    {
+        _pollTimer.Stop();
+        _ipc.Dispose();
+    }
+}

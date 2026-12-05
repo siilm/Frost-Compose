@@ -1,0 +1,781 @@
+<Window x:Class="FrostCompose.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="clr-namespace:FrostCompose.App.ViewModels"
+        Title="Frost Compose — Battlefield 1 离线模组控制台"
+        Width="1360" Height="860"
+        MinWidth="1080" MinHeight="700"
+        WindowStartupLocation="CenterScreen"
+        ThemeMode="Dark"
+        Background="{StaticResource BgShell}"
+        Foreground="{StaticResource TextPrimary}">
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="58"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="138"/>
+        </Grid.RowDefinitions>
+
+        <!-- ==================== TOP STATUS BAR ==================== -->
+        <Border Grid.Row="0" Background="{StaticResource BgRail}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,0,1" Padding="18,0">
+            <DockPanel LastChildFill="False">
+                <!-- Brand -->
+                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Width="30" Height="30" CornerRadius="8" Background="#1E3A5F" BorderBrush="{StaticResource AccentFrost}" BorderThickness="1" Margin="0,0,10,0">
+                        <TextBlock Text="FC" FontWeight="Bold" FontSize="13" Foreground="{StaticResource AccentFrost}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="Frost Compose" FontSize="15" FontWeight="Bold" Foreground="{StaticResource TextPrimary}"/>
+                        <TextBlock Text="BF1 Offline Composable Modding Console" FontSize="10.5" Foreground="{StaticResource TextMuted}"/>
+                    </StackPanel>
+                </StackPanel>
+
+                <!-- Live Status Pills -->
+                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center" Margin="28,0,0,0">
+                    <Border Background="{StaticResource BgCardAlt}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="14" Padding="10,4" Margin="0,0,10,0">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse Width="8" Height="8" Fill="{Binding IsGameRunning, Converter={StaticResource BoolToStatusBrush}}" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                            <TextBlock Text="{Binding GameProcessBadge}" FontSize="12" Foreground="{StaticResource TextPrimary}"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Background="{StaticResource BgCardAlt}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="14" Padding="10,4" Margin="0,0,10,0">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse Width="8" Height="8" Fill="{Binding IsIpcConnected, Converter={StaticResource BoolToStatusBrush}}" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                            <TextBlock Text="{Binding IpcBadge}" FontSize="12" Foreground="{StaticResource TextPrimary}"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Background="{StaticResource BgCardAlt}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="14" Padding="10,4">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="关卡:" FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="0,0,5,0"/>
+                            <TextBlock Text="{Binding ActiveLevel}" FontSize="12" Foreground="{StaticResource AccentFrost}" MaxWidth="220" TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- Quick Global Controls -->
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Content="注入 Attach" Style="{StaticResource PrimaryButton}" Command="{Binding AttachCommand}" Margin="0,0,8,0"/>
+                    <Button Content="卸载 Eject" Style="{StaticResource DangerButton}" Command="{Binding EjectCommand}" Margin="0,0,8,0"/>
+                    <Button Content="刷新" Style="{StaticResource SubtleButton}" Command="{Binding RefreshNowCommand}"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- ==================== MAIN BODY (NAV + WORKSPACES) ==================== -->
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="216"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- Left Navigation Rail -->
+            <Border Grid.Column="0" Background="{StaticResource BgRail}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,1,0" Padding="0,12">
+                <DockPanel>
+                    <StackPanel DockPanel.Dock="Top">
+                        <TextBlock Text="工作区" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMuted}" Margin="20,2,0,8"/>
+
+                        <Button Style="{StaticResource NavButton}" Command="{Binding SelectNavCommand}" CommandParameter="0"
+                                Tag="{Binding ActiveNavIndex, Converter={StaticResource IndexEquals}, ConverterParameter=0}">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE80F;" FontSize="15" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <TextBlock Text="概览与引导" FontSize="13.5" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Button Style="{StaticResource NavButton}" Command="{Binding SelectNavCommand}" CommandParameter="1"
+                                Tag="{Binding ActiveNavIndex, Converter={StaticResource IndexEquals}, ConverterParameter=1}">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xEA86;" FontSize="15" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <TextBlock Text="模组管理" FontSize="13.5" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Button Style="{StaticResource NavButton}" Command="{Binding SelectNavCommand}" CommandParameter="2"
+                                Tag="{Binding ActiveNavIndex, Converter={StaticResource IndexEquals}, ConverterParameter=2}">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE909;" FontSize="15" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <TextBlock Text="世界编辑器" FontSize="13.5" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Button Style="{StaticResource NavButton}" Command="{Binding SelectNavCommand}" CommandParameter="3"
+                                Tag="{Binding ActiveNavIndex, Converter={StaticResource IndexEquals}, ConverterParameter=3}">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE7B8;" FontSize="15" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <TextBlock Text="资产与模型" FontSize="13.5" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Button Style="{StaticResource NavButton}" Command="{Binding SelectNavCommand}" CommandParameter="4"
+                                Tag="{Binding ActiveNavIndex, Converter={StaticResource IndexEquals}, ConverterParameter=4}">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE722;" FontSize="15" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <TextBlock Text="实体与相机" FontSize="13.5" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Button Style="{StaticResource NavButton}" Command="{Binding SelectNavCommand}" CommandParameter="5"
+                                Tag="{Binding ActiveNavIndex, Converter={StaticResource IndexEquals}, ConverterParameter=5}">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE756;" FontSize="15" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <TextBlock Text="诊断与控制台" FontSize="13.5" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+
+                    <!-- Safety Reminder Footer -->
+                    <Border DockPanel.Dock="Bottom" Margin="12,0,12,4" Padding="10" Background="#151D2B" BorderBrush="#243248" BorderThickness="1" CornerRadius="8">
+                        <StackPanel>
+                            <TextBlock Text="仅限离线单机" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource AccentFrost}"/>
+                            <TextBlock Text="本控制台仅面向离线版 BF1OFFLINE.exe，严格禁止用于在线模式。" FontSize="11" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                        </StackPanel>
+                    </Border>
+                </DockPanel>
+            </Border>
+
+            <!-- Right Workspace Container -->
+            <Grid Grid.Column="1" Margin="18,16,18,12">
+
+                <!-- ========== TAB 0: DASHBOARD & LAUNCHER ========== -->
+                <ScrollViewer VerticalScrollBarVisibility="Auto"
+                              Visibility="{Binding ActiveNavIndex, Converter={StaticResource IndexToVisibility}, ConverterParameter=0}">
+                    <StackPanel>
+                        <TextBlock Text="概览与引导（Dashboard &amp; Launcher）" FontSize="20" FontWeight="Bold" Margin="0,0,0,14"/>
+
+                        <!-- KPI Strip -->
+                        <UniformGrid Columns="4" Margin="0,0,0,14">
+                            <Border Style="{StaticResource CardBorder}" Margin="0,0,10,0">
+                                <StackPanel>
+                                    <TextBlock Text="Runtime 版本" FontSize="12" Foreground="{StaticResource TextSecondary}"/>
+                                    <TextBlock Text="{Binding RuntimeVersion}" FontSize="22" FontWeight="Bold" Foreground="{StaticResource AccentFrost}" Margin="0,6,0,2"/>
+                                    <TextBlock Text="{Binding HostImageBase, StringFormat='Base: {0}'}" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource CardBorder}" Margin="0,0,10,0">
+                                <StackPanel>
+                                    <TextBlock Text="RTTI 类型目录" FontSize="12" Foreground="{StaticResource TextSecondary}"/>
+                                    <TextBlock Text="{Binding RttiTypeCount}" FontSize="22" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" Margin="0,6,0,2"/>
+                                    <TextBlock Text="{Binding ActiveHookCount, StringFormat='活跃 Hook: {0}'}" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource CardBorder}" Margin="0,0,10,0">
+                                <StackPanel>
+                                    <TextBlock Text="已渲染 Hook 帧数" FontSize="12" Foreground="{StaticResource TextSecondary}"/>
+                                    <TextBlock Text="{Binding HookedFrames}" FontSize="22" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" Margin="0,6,0,2"/>
+                                    <TextBlock Text="{Binding ScreenResolution, StringFormat='分辨率: {0}'}" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource CardBorder}">
+                                <StackPanel>
+                                    <TextBlock Text="主机指纹 (SHA-256)" FontSize="12" Foreground="{StaticResource TextSecondary}"/>
+                                    <TextBlock Text="{Binding HostSha256Short}" FontSize="15" FontFamily="Consolas" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" Margin="0,10,0,6"/>
+                                    <TextBlock Text="{Binding LiveCameraSummary}" FontSize="11" Foreground="{StaticResource TextMuted}" TextTrimming="CharacterEllipsis"/>
+                                </StackPanel>
+                            </Border>
+                        </UniformGrid>
+
+                        <!-- Launcher Card -->
+                        <Border Style="{StaticResource CardBorder}" Margin="0,0,0,14">
+                            <StackPanel>
+                                <TextBlock Text="离线游戏引导与注入" Style="{StaticResource SectionTitle}"/>
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="120"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="BF1OFFLINE.exe:" Style="{StaticResource FieldLabel}"/>
+                                    <TextBox Grid.Column="1" Text="{Binding GameExePath, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
+                                    <Button Grid.Column="2" Content="浏览..." Style="{StaticResource SubtleButton}" Click="BrowseGameExe_Click"/>
+                                </Grid>
+                                <Grid Margin="0,0,0,12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="120"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="110"/>
+                                        <ColumnDefinition Width="90"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="启动参数（可选）:" Style="{StaticResource FieldLabel}"/>
+                                    <TextBox Grid.Column="1" Text="{Binding LaunchArgs, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,16,0"/>
+                                    <TextBlock Grid.Column="2" Text="注入延迟(ms):" Style="{StaticResource FieldLabel}"/>
+                                    <TextBox Grid.Column="3" Text="{Binding LaunchDelayMs, UpdateSourceTrigger=PropertyChanged}"/>
+                                </Grid>
+                                <StackPanel Orientation="Horizontal">
+                                    <Button Content="启动并注入（Launch &amp; Inject）" Style="{StaticResource PrimaryButton}" Command="{Binding LaunchAndInjectCommand}" Margin="0,0,10,0"/>
+                                    <Button Content="注入到已运行进程（Attach）" Style="{StaticResource SubtleButton}" Command="{Binding AttachCommand}" Margin="0,0,10,0"/>
+                                    <Button Content="安全卸载 Runtime（Eject）" Style="{StaticResource DangerButton}" Command="{Binding EjectCommand}"/>
+                                </StackPanel>
+                                <TextBlock Text="{Binding RuntimeDllDisplay, StringFormat='Runtime DLL: {0}'}" FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="0,10,0,0"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Quick Operations Card -->
+                        <Border Style="{StaticResource CardBorder}">
+                            <StackPanel>
+                                <TextBlock Text="实时快捷诊断与安全还原" Style="{StaticResource SectionTitle}"/>
+                                <WrapPanel Margin="0,0,0,10">
+                                    <Button Content="射线检测（Raycast）" Style="{StaticResource PrimaryButton}" Command="{Binding RaycastCommand}" Margin="0,0,8,8"/>
+                                    <Button Content="探测 RTTI（Probe）" Style="{StaticResource SubtleButton}" Command="{Binding ProbeRttiCommand}" Margin="0,0,8,8"/>
+                                    <Button Content="导出 TypeInfo JSON" Style="{StaticResource SubtleButton}" Command="{Binding DumpTypeInfoCommand}" Margin="0,0,8,8"/>
+                                    <Button Content="还原世界修改" Style="{StaticResource SubtleButton}" Command="{Binding RestoreWorldCommand}" Margin="0,0,8,8"/>
+                                    <Button Content="还原资产修改" Style="{StaticResource SubtleButton}" Command="{Binding RestoreAssetsCommand}" Margin="0,0,8,8"/>
+                                </WrapPanel>
+                                <Border Background="#11161F" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="10,8">
+                                    <TextBlock Text="{Binding RaycastSummary}" FontFamily="Consolas" FontSize="12.5" Foreground="{StaticResource AccentFrost}" TextWrapping="Wrap"/>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <!-- ========== TAB 1: MODS MANAGER ========== -->
+                <Grid Visibility="{Binding ActiveNavIndex, Converter={StaticResource IndexToVisibility}, ConverterParameter=1}">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <TextBlock Grid.Row="0" Text="模组管理（C-ABI Plugins &amp; Local Mods）" FontSize="20" FontWeight="Bold" Margin="0,0,0,14"/>
+
+                    <Border Grid.Row="1" Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="加载 Mod DLL:" Style="{StaticResource FieldLabel}"/>
+                            <TextBox Grid.Column="1" Text="{Binding ModPathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
+                            <Button Grid.Column="2" Content="浏览..." Style="{StaticResource SubtleButton}" Click="BrowseModDll_Click" Margin="0,0,8,0"/>
+                            <Button Grid.Column="3" Content="热加载 Load Mod" Style="{StaticResource PrimaryButton}" Command="{Binding LoadModFromPathCommand}"/>
+                        </Grid>
+                    </Border>
+
+                    <Border Grid.Row="2" Style="{StaticResource CardBorder}">
+                        <DockPanel>
+                            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+                                <TextBlock Text="已加载与本地发现的 Mod DLL" Style="{StaticResource SectionTitle}" Margin="0"/>
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+                                    <Button Content="加载选中项" Style="{StaticResource PrimaryButton}" Command="{Binding LoadSelectedModCommand}" Margin="0,0,8,0"/>
+                                    <Button Content="卸载选中项" Style="{StaticResource DangerButton}" Command="{Binding UnloadSelectedModCommand}" Margin="0,0,8,0"/>
+                                    <Button Content="刷新列表" Style="{StaticResource SubtleButton}" Command="{Binding RefreshModsCommand}"/>
+                                </StackPanel>
+                            </DockPanel>
+                            <DataGrid Style="{StaticResource DarkGrid}" ItemsSource="{Binding Mods}" SelectedItem="{Binding SelectedMod}">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="状态 / 来源" Binding="{Binding SourceTag}" Width="110"/>
+                                    <DataGridTextColumn Header="模组名称" Binding="{Binding Name}" Width="240"/>
+                                    <DataGridTextColumn Header="完整路径" Binding="{Binding Path}" Width="*"/>
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </Border>
+                </Grid>
+
+                <!-- ========== TAB 2: WORLD COMPOSER ========== -->
+                <Grid Visibility="{Binding ActiveNavIndex, Converter={StaticResource IndexToVisibility}, ConverterParameter=2}">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="240"/>
+                    </Grid.RowDefinitions>
+
+                    <DockPanel Grid.Row="0" Margin="0,0,0,12">
+                        <TextBlock Text="世界编辑器（World Composer — Client + Server Havok 双物理同步）" FontSize="20" FontWeight="Bold"/>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+                            <TextBlock Text="{Binding WorldMutatedCount, StringFormat='已修改实体: {0}'}" Foreground="{StaticResource AccentFrost}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                            <Button Content="重新应用规则" Style="{StaticResource SubtleButton}" Command="{Binding ApplyWorldRulesCommand}" Margin="0,0,8,0"/>
+                            <Button Content="还原场景" Style="{StaticResource SubtleButton}" Command="{Binding RestoreWorldCommand}" Margin="0,0,8,0"/>
+                            <Button Content="还原并清空规则" Style="{StaticResource DangerButton}" Command="{Binding RestoreAndClearWorldCommand}"/>
+                        </StackPanel>
+                    </DockPanel>
+
+                    <!-- Top split: Nearby objects + Rule builder -->
+                    <Grid Grid.Row="1" Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="1.35*"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="1*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Nearby Objects -->
+                        <Border Grid.Column="0" Style="{StaticResource CardBorder}">
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,10">
+                                    <TextBlock Text="附近物体" Style="{StaticResource SectionTitle}" Margin="0,0,14,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="半径(m):" Style="{StaticResource FieldLabel}"/>
+                                    <TextBox Width="56" Text="{Binding NearbyRadius, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,10,0"/>
+                                    <CheckBox Content="含静态模型组 (SMG)" IsChecked="{Binding NearbyIncludeSmg}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                    <Button Content="扫描附近" Style="{StaticResource PrimaryButton}" Command="{Binding InspectNearbyCommand}"/>
+                                </StackPanel>
+                                <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,8,0,0">
+                                    <Button Content="快捷删除选中" Style="{StaticResource DangerButton}" Command="{Binding QuickDeleteSelectedNearbyCommand}" Margin="0,0,8,0"/>
+                                    <Button Content="快捷禁用碰撞（穿墙）" Style="{StaticResource SubtleButton}" Command="{Binding QuickDisableCollisionSelectedNearbyCommand}"/>
+                                </StackPanel>
+                                <DataGrid Style="{StaticResource DarkGrid}" ItemsSource="{Binding NearbyObjects}" SelectedItem="{Binding SelectedNearby}">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="距离" Binding="{Binding Distance, StringFormat='{}{0:F1}m'}" Width="64"/>
+                                        <DataGridTextColumn Header="资产名" Binding="{Binding ShortAsset}" Width="*"/>
+                                        <DataGridTextColumn Header="类型" Binding="{Binding EntityClass}" Width="165"/>
+                                        <DataGridTextColumn Header="物理" Binding="{Binding PhysicsBadge}" Width="76"/>
+                                        <DataGridTextColumn Header="坐标" Binding="{Binding PosFormatted}" Width="155"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </DockPanel>
+                        </Border>
+
+                        <!-- Rule Builder -->
+                        <Border Grid.Column="2" Style="{StaticResource CardBorder}">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                <StackPanel>
+                                    <TextBlock Text="添加声明式世界规则（点击左侧物体自动填充）" Style="{StaticResource SectionTitle}"/>
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="96"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="操作 Action:" Style="{StaticResource FieldLabel}"/>
+                                        <ComboBox Grid.Column="1" ItemsSource="{Binding AvailableWorldActions}" SelectedItem="{Binding SelectedWorldAction}"/>
+                                    </Grid>
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="96"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="实体类 Class:" Style="{StaticResource FieldLabel}"/>
+                                        <TextBox Grid.Column="1" Text="{Binding RuleClassInput, UpdateSourceTrigger=PropertyChanged}"/>
+                                    </Grid>
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="96"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="匹配资产:" Style="{StaticResource FieldLabel}"/>
+                                        <TextBox Grid.Column="1" Text="{Binding RuleMatchAssetInput, UpdateSourceTrigger=PropertyChanged}"/>
+                                    </Grid>
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="96"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="替换资产:" Style="{StaticResource FieldLabel}"/>
+                                        <TextBox Grid.Column="1" Text="{Binding RuleReplaceAssetInput, UpdateSourceTrigger=PropertyChanged}" ToolTip="仅 replace_mesh 需要"/>
+                                    </Grid>
+
+                                    <CheckBox Content="限制球形范围 (X, Y, Z, Radius)" IsChecked="{Binding RuleUseBounds}" Margin="0,2,0,6"/>
+                                    <UniformGrid Columns="4" Margin="0,0,0,8">
+                                        <TextBox Text="{Binding RuleCenterX, UpdateSourceTrigger=PropertyChanged}" ToolTip="Center X" Margin="0,0,4,0"/>
+                                        <TextBox Text="{Binding RuleCenterY, UpdateSourceTrigger=PropertyChanged}" ToolTip="Center Y" Margin="0,0,4,0"/>
+                                        <TextBox Text="{Binding RuleCenterZ, UpdateSourceTrigger=PropertyChanged}" ToolTip="Center Z" Margin="0,0,4,0"/>
+                                        <TextBox Text="{Binding RuleRadius, UpdateSourceTrigger=PropertyChanged}" ToolTip="Radius (m)"/>
+                                    </UniformGrid>
+
+                                    <TextBlock Text="位移偏移 dX / dY / dZ（仅 move 操作）:" Style="{StaticResource FieldLabel}" Margin="0,0,0,4"/>
+                                    <UniformGrid Columns="3" Margin="0,0,0,12">
+                                        <TextBox Text="{Binding RuleDx, UpdateSourceTrigger=PropertyChanged}" ToolTip="dX" Margin="0,0,4,0"/>
+                                        <TextBox Text="{Binding RuleDy, UpdateSourceTrigger=PropertyChanged}" ToolTip="dY" Margin="0,0,4,0"/>
+                                        <TextBox Text="{Binding RuleDz, UpdateSourceTrigger=PropertyChanged}" ToolTip="dZ"/>
+                                    </UniformGrid>
+
+                                    <Button Content="添加并立即应用规则" Style="{StaticResource PrimaryButton}" Command="{Binding AddWorldRuleCommand}"/>
+                                </StackPanel>
+                            </ScrollViewer>
+                        </Border>
+                    </Grid>
+
+                    <!-- Bottom split: Rules list + Loaded World Meshes -->
+                    <Grid Grid.Row="2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="1*"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="1*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <Border Grid.Column="0" Style="{StaticResource CardBorder}">
+                            <DockPanel>
+                                <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                                    <TextBlock Text="当前生效规则" Style="{StaticResource SectionTitle}" Margin="0"/>
+                                    <Button DockPanel.Dock="Right" Content="刷新规则" Style="{StaticResource SubtleButton}" Command="{Binding RefreshWorldRulesCommand}" HorizontalAlignment="Right"/>
+                                </DockPanel>
+                                <DataGrid Style="{StaticResource DarkGrid}" ItemsSource="{Binding WorldRules}">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="#" Binding="{Binding Id}" Width="44"/>
+                                        <DataGridTextColumn Header="操作" Binding="{Binding Action}" Width="115"/>
+                                        <DataGridTextColumn Header="匹配资产" Binding="{Binding MatchAsset}" Width="*"/>
+                                        <DataGridTextColumn Header="替换目标" Binding="{Binding ReplaceAsset}" Width="140"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </DockPanel>
+                        </Border>
+
+                        <Border Grid.Column="2" Style="{StaticResource CardBorder}">
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8">
+                                    <TextBlock Text="场景已加载 Mesh" Style="{StaticResource SectionTitle}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                                    <TextBox Width="160" Text="{Binding WorldMeshFilter, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
+                                    <Button Content="查询" Style="{StaticResource SubtleButton}" Command="{Binding RefreshWorldMeshesCommand}"/>
+                                </StackPanel>
+                                <DataGrid Style="{StaticResource DarkGrid}" ItemsSource="{Binding WorldMeshes}" SelectedItem="{Binding SelectedWorldMesh}">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="实例" Binding="{Binding Instances}" Width="54"/>
+                                        <DataGridTextColumn Header="资产路径（点击填入替换目标）" Binding="{Binding Asset}" Width="*"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </DockPanel>
+                        </Border>
+                    </Grid>
+                </Grid>
+
+                <!-- ========== TAB 3: ASSET COMPOSER (L1 & L2) ========== -->
+                <Grid Visibility="{Binding ActiveNavIndex, Converter={StaticResource IndexToVisibility}, ConverterParameter=3}">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <DockPanel Grid.Row="0" Margin="0,0,0,10">
+                        <TextBlock Text="资产与模型替换（Asset Composer L1 实时替换 + L2 按需流式加载）" FontSize="20" FontWeight="Bold"/>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+                            <Button Content="检查当前士兵" Style="{StaticResource PrimaryButton}" Command="{Binding InspectSoldierCommand}" Margin="0,0,8,0"/>
+                            <Button Content="一键还原所有模型" Style="{StaticResource DangerButton}" Command="{Binding RestoreAssetsCommand}"/>
+                        </StackPanel>
+                    </DockPanel>
+
+                    <TabControl Grid.Row="1" Background="Transparent" BorderBrush="{StaticResource BorderSubtle}">
+                        <!-- Subtab 1: L1 Live Swap -->
+                        <TabItem Header="L1 实时武器 / 士兵模型替换">
+                            <Grid Margin="8,10,8,4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="1.15*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="1*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <!-- Left: Soldier Weapons + Parts -->
+                                <Grid Grid.Column="0">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="1*"/>
+                                        <RowDefinition Height="10"/>
+                                        <RowDefinition Height="1*"/>
+                                    </Grid.RowDefinitions>
+
+                                    <Border Grid.Row="0" Background="#121824" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="10,7" Margin="0,0,0,10">
+                                        <TextBlock Text="{Binding SoldierSummary}" FontSize="12" Foreground="{StaticResource AccentFrost}" TextTrimming="CharacterEllipsis"/>
+                                    </Border>
+
+                                    <Border Grid.Row="1" Style="{StaticResource CardBorder}" Padding="12">
+                                        <DockPanel>
+                                            <TextBlock DockPanel.Dock="Top" Text="士兵武器槽位（点击自动选中目标武器）" Style="{StaticResource SectionTitle}" FontSize="13.5"/>
+                                            <DataGrid Style="{StaticResource DarkGrid}" ItemsSource="{Binding SoldierWeapons}" SelectedItem="{Binding SelectedWeapon}">
+                                                <DataGrid.Columns>
+                                                    <DataGridTextColumn Header="状态" Binding="{Binding ActiveBadge}" Width="68"/>
+                                                    <DataGridTextColumn Header="武器" Binding="{Binding Name}" Width="140"/>
+                                                    <DataGridTextColumn Header="1P 模型" Binding="{Binding Primary1PMesh}" Width="*"/>
+                                                    <DataGridTextColumn Header="骨骼" Binding="{Binding Bones1P}" Width="56"/>
+                                                </DataGrid.Columns>
+                                            </DataGrid>
+                                        </DockPanel>
+                                    </Border>
+
+                                    <Border Grid.Row="3" Style="{StaticResource CardBorder}" Padding="12">
+                                        <DockPanel>
+                                            <TextBlock DockPanel.Dock="Top" Text="士兵角色部位（MeshVariation 部件表）" Style="{StaticResource SectionTitle}" FontSize="13.5"/>
+                                            <DataGrid Style="{StaticResource DarkGrid}" ItemsSource="{Binding SoldierParts}" SelectedItem="{Binding SelectedSoldierPart}">
+                                                <DataGrid.Columns>
+                                                    <DataGridTextColumn Header="#" Binding="{Binding Index}" Width="38"/>
+                                                    <DataGridTextColumn Header="类型" Binding="{Binding MeshType}" Width="80"/>
+                                                    <DataGridTextColumn Header="骨骼" Binding="{Binding Bones}" Width="52"/>
+                                                    <DataGridTextColumn Header="当前 Mesh" Binding="{Binding ShortMesh}" Width="*"/>
+                                                </DataGrid.Columns>
+                                            </DataGrid>
+                                        </DockPanel>
+                                    </Border>
+                                </Grid>
+
+                                <!-- Right: MeshSet Catalog + Swap Controls -->
+                                <Grid Grid.Column="2">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="*"/>
+                                        <RowDefinition Height="10"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+
+                                    <Border Grid.Row="0" Style="{StaticResource CardBorder}" Padding="12">
+                                        <DockPanel>
+                                            <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8">
+                                                <TextBlock Text="g_MeshSetRegistry" Style="{StaticResource SectionTitle}" FontSize="13.5" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                                                <TextBox Width="140" Text="{Binding AssetMeshFilter, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,6,0"/>
+                                                <Button Content="搜索" Style="{StaticResource PrimaryButton}" Command="{Binding SearchAssetMeshesCommand}" Margin="0,0,6,0"/>
+                                                <Button Content="填入目标" Style="{StaticResource SubtleButton}" Command="{Binding UseSelectedAssetMeshCommand}"/>
+                                            </StackPanel>
+                                            <DataGrid Style="{StaticResource DarkGrid}" ItemsSource="{Binding AssetMeshes}" SelectedItem="{Binding SelectedAssetMesh}" MouseDoubleClick="AssetMeshesGrid_MouseDoubleClick">
+                                                <DataGrid.Columns>
+                                                    <DataGridTextColumn Header="类型" Binding="{Binding MeshType}" Width="74"/>
+                                                    <DataGridTextColumn Header="骨骼" Binding="{Binding Bones}" Width="48"/>
+                                                    <DataGridTextColumn Header="名称（双击填入目标）" Binding="{Binding ShortName}" Width="*"/>
+                                                </DataGrid.Columns>
+                                            </DataGrid>
+                                        </DockPanel>
+                                    </Border>
+
+                                    <Border Grid.Row="2" Style="{StaticResource CardBorder}" Padding="12">
+                                        <StackPanel>
+                                            <TextBlock Text="执行模型替换" Style="{StaticResource SectionTitle}" FontSize="13.5"/>
+                                            <Grid Margin="0,0,0,6">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="82"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="目标 Mesh:" Style="{StaticResource FieldLabel}"/>
+                                                <TextBox Grid.Column="1" Text="{Binding AssetTargetMeshInput, UpdateSourceTrigger=PropertyChanged}"/>
+                                            </Grid>
+                                            <Grid Margin="0,0,0,6">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="82"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="52"/>
+                                                    <ColumnDefinition Width="84"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="武器选择:" Style="{StaticResource FieldLabel}"/>
+                                                <TextBox Grid.Column="1" Text="{Binding WeaponSelectorInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,10,0"/>
+                                                <TextBlock Grid.Column="2" Text="视角:" Style="{StaticResource FieldLabel}"/>
+                                                <ComboBox Grid.Column="3" ItemsSource="{Binding AvailableWeaponViews}" SelectedItem="{Binding SelectedWeaponView}"/>
+                                            </Grid>
+                                            <StackPanel Orientation="Horizontal" Margin="0,2,0,8">
+                                                <TextBlock Text="部位索引:" Style="{StaticResource FieldLabel}"/>
+                                                <TextBox Width="52" Text="{Binding SoldierPartIndexInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,14,0"/>
+                                                <CheckBox Content="允许跨 MeshType 替换" IsChecked="{Binding AssetAllowCrossType}" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                            <StackPanel Orientation="Horizontal">
+                                                <Button Content="替换武器模型" Style="{StaticResource PrimaryButton}" Command="{Binding ReplaceWeaponCommand}" Margin="0,0,8,0"/>
+                                                <Button Content="替换士兵部位" Style="{StaticResource SubtleButton}" Command="{Binding ReplaceSoldierPartCommand}"/>
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </Border>
+                                </Grid>
+                            </Grid>
+                        </TabItem>
+
+                        <!-- Subtab 2: L2 SuperBundle & Bundle Streaming -->
+                        <TabItem Header="L2 跨图 SuperBundle 挂载与按需加载">
+                            <Grid Margin="8,10,8,4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="1.2*"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="1*"/>
+                                </Grid.ColumnDefinitions>
+
+                                <!-- SuperBundle Table -->
+                                <Border Grid.Column="0" Style="{StaticResource CardBorder}">
+                                    <DockPanel>
+                                        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                                <TextBlock Text="SuperBundle 目录" Style="{StaticResource SectionTitle}" Margin="0,0,12,0" VerticalAlignment="Center"/>
+                                                <TextBox Width="160" Text="{Binding SuperBundleFilter, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
+                                                <Button Content="刷新" Style="{StaticResource PrimaryButton}" Command="{Binding RefreshSuperBundlesCommand}" Margin="0,0,8,0"/>
+                                                <Button Content="挂载选中 SuperBundle" Style="{StaticResource SubtleButton}" Command="{Binding MountSelectedSuperBundleCommand}"/>
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding SuperBundleSummary}" FontSize="11.5" Foreground="{StaticResource TextSecondary}"/>
+                                        </StackPanel>
+                                        <DataGrid Style="{StaticResource DarkGrid}" ItemsSource="{Binding SuperBundles}" SelectedItem="{Binding SelectedSuperBundle}">
+                                            <DataGrid.Columns>
+                                                <DataGridTextColumn Header="状态" Binding="{Binding StatusBadge}" Width="80"/>
+                                                <DataGridTextColumn Header="SuperBundle 名称" Binding="{Binding Name}" Width="*"/>
+                                            </DataGrid.Columns>
+                                        </DataGrid>
+                                    </DockPanel>
+                                </Border>
+
+                                <!-- On-Demand Bundle Loader -->
+                                <Border Grid.Column="2" Style="{StaticResource CardBorder}">
+                                    <StackPanel>
+                                        <TextBlock Text="独立 BlueprintBundle 按需流式加载" Style="{StaticResource SectionTitle}"/>
+                                        <Border Background="#2A1F0D" BorderBrush="{StaticResource AccentWarn}" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,12">
+                                            <TextBlock Text="安全提示：默认加载至 Comp[3] (Game 堆)，适用于 weapons/*_bpb 等独立资产包。直接加载其他地图的根关卡包会导致 LevelData/Terrain 冲突，已由后端默认拦截。"
+                                                       FontSize="11.5" Foreground="#FDE68A" TextWrapping="Wrap"/>
+                                        </Border>
+
+                                        <TextBlock Text="Bundle 路径:" Style="{StaticResource FieldLabel}" Margin="0,0,0,4"/>
+                                        <TextBox Text="{Binding BundlePathInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10"/>
+
+                                        <TextBlock Text="快捷预设（已实机验证流式加载成功）:" Style="{StaticResource FieldLabel}" Margin="0,0,0,6"/>
+                                        <WrapPanel Margin="0,0,0,12">
+                                            <Button Content="Gewehr 98 (1P)" Style="{StaticResource SubtleButton}" Command="{Binding ApplyBundlePresetCommand}" CommandParameter="weapons/gewehr98_1p_bpb" Margin="0,0,6,6"/>
+                                            <Button Content="Mosin-Nagant 1891 (1P)" Style="{StaticResource SubtleButton}" Command="{Binding ApplyBundlePresetCommand}" CommandParameter="weapons/mosinnagant1891_1p_bpb" Margin="0,0,6,6"/>
+                                            <Button Content="Tankgewehr (1P)" Style="{StaticResource SubtleButton}" Command="{Binding ApplyBundlePresetCommand}" CommandParameter="weapons/tankgewehr_1p_bpb" Margin="0,0,6,6"/>
+                                        </WrapPanel>
+
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
+                                            <TextBlock Text="目标 Compartment:" Style="{StaticResource FieldLabel}"/>
+                                            <TextBox Width="60" Text="{Binding BundleCompartment, UpdateSourceTrigger=PropertyChanged}"/>
+                                            <TextBlock Text="（推荐 3 = Game）" FontSize="11.5" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                        </StackPanel>
+
+                                        <Button Content="流式加载 Bundle 到当前关卡" Style="{StaticResource PrimaryButton}" Command="{Binding LoadBundleCommand}"/>
+                                    </StackPanel>
+                                </Border>
+                            </Grid>
+                        </TabItem>
+                    </TabControl>
+                </Grid>
+
+                <!-- ========== TAB 4: ENTITIES & CAMERA ========== -->
+                <Grid Visibility="{Binding ActiveNavIndex, Converter={StaticResource IndexToVisibility}, ConverterParameter=4}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="1.45*"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="1*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Entities Browser -->
+                    <Border Grid.Column="0" Style="{StaticResource CardBorder}">
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,10">
+                                <TextBlock Text="实时实体列表" Style="{StaticResource SectionTitle}" Margin="0,0,12,0" VerticalAlignment="Center"/>
+                                <ComboBox Width="210" ItemsSource="{Binding AvailableEntityClasses}" SelectedItem="{Binding SelectedEntityClass}" IsEditable="True" Margin="0,0,8,0"/>
+                                <TextBlock Text="上限:" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Width="52" Text="{Binding EntityMaxCount, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
+                                <Button Content="枚举实体" Style="{StaticResource PrimaryButton}" Command="{Binding RefreshEntitiesCommand}"/>
+                            </StackPanel>
+                            <DataGrid Style="{StaticResource DarkGrid}" ItemsSource="{Binding Entities}">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="类型" Binding="{Binding Type}" Width="160"/>
+                                    <DataGridTextColumn Header="资产" Binding="{Binding Asset}" Width="*"/>
+                                    <DataGridTextColumn Header="生命值" Binding="{Binding HealthFormatted}" Width="82"/>
+                                    <DataGridTextColumn Header="坐标" Binding="{Binding PosFormatted}" Width="155"/>
+                                    <DataGridTextColumn Header="VA" Binding="{Binding Va}" Width="130"/>
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- Camera Controller -->
+                    <Border Grid.Column="2" Style="{StaticResource CardBorder}">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,10">
+                                    <TextBlock Text="自由相机接管（Camera Controller）" Style="{StaticResource SectionTitle}" Margin="0"/>
+                                    <Ellipse DockPanel.Dock="Right" Width="10" Height="10" Fill="{Binding CameraOverrideActive, Converter={StaticResource BoolToStatusBrush}}" VerticalAlignment="Center" ToolTip="绿色 = 正在接管相机"/>
+                                </DockPanel>
+
+                                <Border Background="#11161F" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,12">
+                                    <StackPanel>
+                                        <TextBlock Text="当前实时相机姿态:" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                                        <TextBlock Text="{Binding LiveCameraSummary}" FontFamily="Consolas" FontSize="12.5" Foreground="{StaticResource AccentFrost}" Margin="0,3,0,0"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Button Content="从当前游戏相机同步坐标与朝向" Style="{StaticResource SubtleButton}" Command="{Binding SyncCameraFieldsFromLiveCommand}" Margin="0,0,0,12"/>
+
+                                <UniformGrid Columns="3" Margin="0,0,0,8">
+                                    <StackPanel Margin="0,0,6,0">
+                                        <TextBlock Text="X" Style="{StaticResource FieldLabel}"/>
+                                        <TextBox Text="{Binding CamX, UpdateSourceTrigger=PropertyChanged}"/>
+                                    </StackPanel>
+                                    <StackPanel Margin="0,0,6,0">
+                                        <TextBlock Text="Y" Style="{StaticResource FieldLabel}"/>
+                                        <TextBox Text="{Binding CamY, UpdateSourceTrigger=PropertyChanged}"/>
+                                    </StackPanel>
+                                    <StackPanel>
+                                        <TextBlock Text="Z" Style="{StaticResource FieldLabel}"/>
+                                        <TextBox Text="{Binding CamZ, UpdateSourceTrigger=PropertyChanged}"/>
+                                    </StackPanel>
+                                </UniformGrid>
+
+                                <UniformGrid Columns="3" Margin="0,0,0,10">
+                                    <StackPanel Margin="0,0,6,0">
+                                        <TextBlock Text="Yaw (rad)" Style="{StaticResource FieldLabel}"/>
+                                        <TextBox Text="{Binding CamYaw, UpdateSourceTrigger=PropertyChanged}"/>
+                                    </StackPanel>
+                                    <StackPanel Margin="0,0,6,0">
+                                        <TextBlock Text="Pitch (rad)" Style="{StaticResource FieldLabel}"/>
+                                        <TextBox Text="{Binding CamPitch, UpdateSourceTrigger=PropertyChanged}"/>
+                                    </StackPanel>
+                                    <StackPanel>
+                                        <TextBlock Text="FOV (deg)" Style="{StaticResource FieldLabel}"/>
+                                        <TextBox Text="{Binding CamFov, UpdateSourceTrigger=PropertyChanged}"/>
+                                    </StackPanel>
+                                </UniformGrid>
+
+                                <CheckBox Content="屏蔽游戏鼠标/键盘输入（suppress_input）" IsChecked="{Binding CameraSuppressInput}" Margin="0,0,0,14"/>
+
+                                <StackPanel Orientation="Horizontal">
+                                    <Button Content="接管相机 Override" Style="{StaticResource PrimaryButton}" Command="{Binding ApplyCameraOverrideCommand}" Margin="0,0,8,0"/>
+                                    <Button Content="释放相机 Clear" Style="{StaticResource DangerButton}" Command="{Binding ClearCameraOverrideCommand}"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </Border>
+                </Grid>
+
+                <!-- ========== TAB 5: DIAGNOSTICS & IPC CONSOLE ========== -->
+                <Grid Visibility="{Binding ActiveNavIndex, Converter={StaticResource IndexToVisibility}, ConverterParameter=5}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="1*"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="1*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Raw JSON-RPC Console -->
+                    <Border Grid.Column="0" Style="{StaticResource CardBorder}">
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+                                <TextBlock Text="JSON-RPC 2.0 原始 IPC 调试台" Style="{StaticResource SectionTitle}"/>
+                                <DockPanel Margin="0,0,0,8">
+                                    <Button DockPanel.Dock="Right" Content="发送 IPC" Style="{StaticResource PrimaryButton}" Command="{Binding SendRawIpcCommand}" Margin="8,0,0,0"/>
+                                    <ComboBox ItemsSource="{Binding AvailableIpcMethods}" SelectedItem="{Binding SelectedIpcMethod}" IsEditable="True"/>
+                                </DockPanel>
+                                <TextBlock Text="Params (JSON Object):" Style="{StaticResource FieldLabel}" Margin="0,0,0,4"/>
+                                <TextBox Text="{Binding RawIpcParams, UpdateSourceTrigger=PropertyChanged}" FontFamily="Consolas" Height="56" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
+                            </StackPanel>
+                            <TextBox Text="{Binding RawIpcOutput, Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas" FontSize="12"
+                                     Background="#0D1117" Foreground="#CBD5E1" BorderBrush="{StaticResource BorderSubtle}"
+                                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" TextWrapping="NoWrap"/>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- Runtime Log Viewer -->
+                    <Border Grid.Column="2" Style="{StaticResource CardBorder}">
+                        <DockPanel>
+                            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+                                <TextBlock Text="fc_runtime.log 实时尾部日志" Style="{StaticResource SectionTitle}" Margin="0"/>
+                                <Button DockPanel.Dock="Right" Content="刷新日志" Style="{StaticResource SubtleButton}" Command="{Binding RefreshLogCommand}" HorizontalAlignment="Right"/>
+                            </DockPanel>
+                            <TextBox Text="{Binding RuntimeLogText, Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas" FontSize="11.5"
+                                     Background="#0D1117" Foreground="#94A3B8" BorderBrush="{StaticResource BorderSubtle}"
+                                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" TextWrapping="NoWrap"/>
+                        </DockPanel>
+                    </Border>
+                </Grid>
+
+            </Grid>
+        </Grid>
+
+        <!-- ==================== BOTTOM ACTIVITY CONSOLE ==================== -->
+        <Border Grid.Row="2" Background="{StaticResource BgRail}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,1,0,0" Padding="14,8">
+            <DockPanel>
+                <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                    <TextBlock Text="操作记录（Activity Log）" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                    <Button DockPanel.Dock="Right" Content="清空" Style="{StaticResource SubtleButton}" Padding="8,2" FontSize="11" Command="{Binding ClearActivityLogCommand}" HorizontalAlignment="Right"/>
+                </DockPanel>
+                <ListBox ItemsSource="{Binding ActivityLogs}" Background="#0D1117" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Orientation="Horizontal" Margin="2,1">
+                                <TextBlock Text="{Binding Timestamp}" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextMuted}" Margin="0,0,8,0"/>
+                                <TextBlock Text="{Binding Level}" FontFamily="Consolas" FontSize="11.5" FontWeight="Bold" Width="42"
+                                           Foreground="{Binding Level, Converter={StaticResource LogLevelToBrush}}" Margin="0,0,8,0"/>
+                                <TextBlock Text="{Binding Message}" FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextPrimary}" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </DockPanel>
+        </Border>
+    </Grid>
+</Window>
