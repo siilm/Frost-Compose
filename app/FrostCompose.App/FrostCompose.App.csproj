@@ -14,4 +14,8 @@
     <NoWarn>$(NoWarn);WPF0001</NoWarn>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\FrostCompose.ModUI.Contracts\FrostCompose.ModUI.Contracts.csproj" />
+  </ItemGroup>
+
 </Project>

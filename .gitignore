@@ -16,3 +16,11 @@ logs/
 .vscode/
 app/**/bin/
 app/**/obj/
+mods/**/bin/
+mods/**/obj/
+mods/enabled_mods.json
+mods/bf1-robot/presets/user/
+mods/bf1-robot/navigation.bf1pack
+mods/bf1-robot/config.txt
+mods/bf1-robot/patches/director_state.json
+*.deps.json

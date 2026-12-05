@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <sstream>
+#include <unordered_set>
 
 namespace fc {
 
@@ -237,7 +239,14 @@ void RuntimeHost::initialize_worker() {
 
     init_host_api();
 
-    // M1/M2: Resolve BF1 world/renderer singletons, initialize WorldComposer & GameRenderer frame hook.
+    // Load enabled "early" mods (e.g. bf1-robot) BEFORE waiting for GameRenderer/engine boot.
+    load_manifest_mods_for_stage("early");
+
+    // Start IPC immediately so desktop console / CLI can query status even during early boot.
+    register_ipc_methods();
+    ipc_server_.start(fc::ipc::kDefaultPipeName);
+
+    // M1/M2/M3: Resolve BF1 world/renderer singletons, initialize WorldComposer, AssetComposer & frame hook.
     fc::pe::ModuleFingerprint fp_copy;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
@@ -247,7 +256,18 @@ void RuntimeHost::initialize_worker() {
         ensure_rtti_catalog();
         world_composer_.init(fp_copy, &world_service_);
         asset_composer_.init(fp_copy, &world_service_);
-        if (camera_controller_.init(fp_copy, &world_service_, &ipc_server_.engine_queue())) {
+
+        // When injected early at process launch, GameRenderer may take a few seconds to materialize.
+        bool camera_ready = false;
+        for (int attempt = 0; attempt < 180 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
+            if (camera_controller_.init(fp_copy, &world_service_, &ipc_server_.engine_queue())) {
+                camera_ready = true;
+                break;
+            }
+            Sleep(250);
+        }
+
+        if (camera_ready && !shutting_down_.load(std::memory_order_acquire)) {
             composer_frame_cb_id_ = camera_controller_.register_frame_callback(
                 [](float /*dt*/, void* ud) {
                     auto* self = static_cast<RuntimeHost*>(ud);
@@ -263,12 +283,10 @@ void RuntimeHost::initialize_worker() {
                     }
                 },
                 this);
+            load_manifest_mods_for_stage("runtime");
             load_local_mods_if_present();
         }
     }
-
-    register_ipc_methods();
-    ipc_server_.start(fc::ipc::kDefaultPipeName);
 }
 
 bool RuntimeHost::ensure_rtti_catalog() {
@@ -427,6 +445,99 @@ bool RuntimeHost::unload_mod(const std::string& name, std::string& out_err) {
 
     fc::log::info("modhost", "unloaded C-ABI mod", {{"name", target.name}});
     return true;
+}
+
+void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) {
+    std::error_code ec;
+    const std::filesystem::path mods_dir = std::filesystem::path(runtime_dir_) / L".." / L"mods";
+    if (!std::filesystem::exists(mods_dir, ec) || !std::filesystem::is_directory(mods_dir, ec)) {
+        return;
+    }
+
+    auto read_text_file = [](const std::filesystem::path& p, std::string& out) -> bool {
+        std::ifstream ifs(p, std::ios::binary);
+        if (!ifs) return false;
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        out = ss.str();
+        return true;
+    };
+
+    // Parse mods/enabled_mods.json if present (array of mod id strings: ["bf1-robot", ...])
+    bool has_enabled_list = false;
+    std::unordered_set<std::string> enabled_ids;
+    std::string enabled_raw;
+    if (read_text_file(mods_dir / L"enabled_mods.json", enabled_raw)) {
+        has_enabled_list = true;
+        size_t pos = 0;
+        while (pos < enabled_raw.size()) {
+            const size_t q1 = enabled_raw.find('"', pos);
+            if (q1 == std::string::npos) break;
+            const size_t q2 = enabled_raw.find('"', q1 + 1);
+            if (q2 == std::string::npos) break;
+            std::string tok = enabled_raw.substr(q1 + 1, q2 - q1 - 1);
+            if (!tok.empty() && tok != "enabled") {
+                enabled_ids.insert(to_lower_ascii(tok));
+            }
+            pos = q2 + 1;
+        }
+    }
+
+    std::vector<std::filesystem::path> mod_dirs;
+    for (const auto& entry : std::filesystem::directory_iterator(mods_dir, ec)) {
+        if (entry.is_directory(ec)) {
+            mod_dirs.push_back(entry.path());
+        }
+    }
+    std::sort(mod_dirs.begin(), mod_dirs.end());
+
+    const std::string stage_low = to_lower_ascii(target_stage);
+    for (const auto& dir : mod_dirs) {
+        std::string manifest_raw;
+        if (!read_text_file(dir / L"mod.json", manifest_raw)) {
+            continue;
+        }
+        std::string mod_id;
+        std::string runtime_dll;
+        std::string load_stage = "runtime";
+        bool enabled_by_default = false;
+        fc::json::extract_string_param(manifest_raw, "id", mod_id);
+        fc::json::extract_string_param(manifest_raw, "runtime_dll", runtime_dll);
+        fc::json::extract_string_param(manifest_raw, "load_stage", load_stage);
+        fc::json::extract_bool_param(manifest_raw, "enabled_by_default", enabled_by_default);
+
+        if (mod_id.empty()) {
+            mod_id = fc::pe::wide_to_utf8(dir.filename().wstring());
+        }
+        if (runtime_dll.empty() || to_lower_ascii(load_stage) != stage_low) {
+            continue;
+        }
+
+        const bool is_enabled = has_enabled_list
+            ? (enabled_ids.find(to_lower_ascii(mod_id)) != enabled_ids.end())
+            : enabled_by_default;
+        if (!is_enabled) {
+            continue;
+        }
+
+        const std::filesystem::path dll_path = dir / fc::pe::utf8_to_wide(runtime_dll);
+        std::string loaded_name;
+        std::string err;
+        if (!load_mod(dll_path.wstring(), loaded_name, err)) {
+            fc::log::warn("modhost", "failed to load manifest mod", {
+                {"id", mod_id},
+                {"stage", stage_low},
+                {"path", fc::pe::wide_to_utf8(dll_path.wstring())},
+                {"error", err}
+            });
+        } else {
+            fc::log::info("modhost", "loaded manifest mod", {
+                {"id", mod_id},
+                {"stage", stage_low},
+                {"name", loaded_name}
+            });
+        }
+    }
 }
 
 void RuntimeHost::load_local_mods_if_present() {

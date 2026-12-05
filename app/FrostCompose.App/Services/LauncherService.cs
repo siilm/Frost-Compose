@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using FrostCompose.App.Models;
+using Microsoft.Win32;
 
 namespace FrostCompose.App.Services;
 
@@ -96,10 +97,62 @@ public sealed class LauncherService
     public Task<LauncherExecResult> EjectAsync(string processName = "BF1OFFLINE.exe", CancellationToken ct = default)
         => RunLauncherAsync($"eject --process \"{processName}\"", ct);
 
-    public Task<LauncherExecResult> LaunchAndInjectAsync(string exePath, string args = "", int delayMs = 4000, CancellationToken ct = default)
+    public static string DetectGameDirectory(string currentGameExePath = "")
+    {
+        if (!string.IsNullOrWhiteSpace(currentGameExePath))
+        {
+            string? dir = Path.GetDirectoryName(currentGameExePath);
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) return dir;
+        }
+
+        var proc = ProbeGameProcess("BF1OFFLINE");
+        if (proc.IsRunning && !string.IsNullOrWhiteSpace(proc.ExecutablePath))
+        {
+            string? dir = Path.GetDirectoryName(proc.ExecutablePath);
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) return dir;
+        }
+
+        string[] regKeys =
+        [
+            @"SOFTWARE\EA Games\Battlefield 1",
+            @"SOFTWARE\WOW6432Node\EA Games\Battlefield 1"
+        ];
+        foreach (var root in new[] { Registry.LocalMachine, Registry.CurrentUser })
+        {
+            foreach (var sub in regKeys)
+            {
+                try
+                {
+                    using var key = root.OpenSubKey(sub);
+                    if (key?.GetValue("Install Dir") is string val && Directory.Exists(val))
+                    {
+                        return val.TrimEnd('\\', '/');
+                    }
+                }
+                catch { /* ignore registry errors */ }
+            }
+        }
+
+        string[] candidates =
+        [
+            @"C:\Program Files (x86)\Steam\steamapps\common\Battlefield 1",
+            @"D:\SteamLibrary\steamapps\common\Battlefield 1",
+            @"E:\SteamLibrary\steamapps\common\Battlefield 1",
+            @"F:\SteamLibrary\steamapps\common\Battlefield 1",
+            @"G:\SteamLibrary\steamapps\common\Battlefield 1"
+        ];
+        foreach (string c in candidates)
+        {
+            if (Directory.Exists(c)) return c;
+        }
+        return "";
+    }
+
+    public Task<LauncherExecResult> LaunchAndInjectAsync(string exePath, string args = "", int delayMs = 4000, bool earlyInject = true, CancellationToken ct = default)
     {
         string extra = string.IsNullOrWhiteSpace(args) ? "" : $" --args \"{args}\"";
-        return RunLauncherAsync($"launch --exe \"{exePath}\"{extra} --dll \"{RuntimeDllPath}\" --delay-ms {delayMs}", ct);
+        string earlyFlag = earlyInject ? " --early" : $" --delay-ms {delayMs}";
+        return RunLauncherAsync($"launch --exe \"{exePath}\"{extra} --dll \"{RuntimeDllPath}\"{earlyFlag}", ct);
     }
 
     public string ReadRuntimeLogTail(int maxLines = 120)

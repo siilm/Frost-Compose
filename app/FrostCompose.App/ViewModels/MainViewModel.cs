@@ -6,6 +6,8 @@ using System.Windows;
 using System.Windows.Threading;
 using FrostCompose.App.Models;
 using FrostCompose.App.Services;
+using FrostCompose.App.Views;
+using FrostCompose.ModUI.Contracts;
 
 namespace FrostCompose.App.ViewModels;
 
@@ -13,6 +15,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 {
     private readonly FrostIpcClient _ipc = new();
     private readonly LauncherService _launcher = new();
+    private readonly ModRegistryService _modRegistry;
     private readonly DispatcherTimer _pollTimer;
     private bool _pollInFlight;
     private bool _wasConnected;
@@ -21,6 +24,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public MainViewModel()
     {
+        _modRegistry = new ModRegistryService(_launcher.RepoRoot);
+        string detectedDir = LauncherService.DetectGameDirectory();
+        if (!string.IsNullOrEmpty(detectedDir))
+        {
+            string offlineExe = Path.Combine(detectedDir, "BF1OFFLINE.exe");
+            if (File.Exists(offlineExe)) GameExePath = offlineExe;
+        }
+
         // Default selections
         AvailableEntityClasses =
         [
@@ -77,14 +88,15 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         LoadModFromPathCommand = new AsyncRelayCommand(() => LoadModByPathAsync(ModPathInput));
         LoadSelectedModCommand = new AsyncRelayCommand(async () =>
         {
-            if (SelectedMod is not null && !SelectedMod.IsLoaded)
-                await LoadModByPathAsync(SelectedMod.Path);
+            if (SelectedMod is not null && !SelectedMod.IsLoaded && !string.IsNullOrWhiteSpace(SelectedMod.RuntimeDllPath))
+                await LoadModByPathAsync(SelectedMod.RuntimeDllPath);
         });
         UnloadSelectedModCommand = new AsyncRelayCommand(async () =>
         {
-            if (SelectedMod is not null && SelectedMod.IsLoaded)
-                await UnloadModByNameAsync(SelectedMod.Name);
+            if (SelectedMod is not null && SelectedMod.IsLoaded && !string.IsNullOrWhiteSpace(SelectedMod.RuntimeDllName))
+                await UnloadModByNameAsync(SelectedMod.RuntimeDllName);
         });
+        ToggleSelectedModEnabledCommand = new RelayCommand(ToggleSelectedModEnabled);
 
         // World Composer
         InspectNearbyCommand = new AsyncRelayCommand(InspectNearbyAsync);
@@ -208,10 +220,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private int _launchDelayMs = 4000;
     public int LaunchDelayMs { get => _launchDelayMs; set => SetProperty(ref _launchDelayMs, value); }
 
+    private bool _launchEarlyInject = true;
+    public bool LaunchEarlyInject { get => _launchEarlyInject; set => SetProperty(ref _launchEarlyInject, value); }
+
     // ---- Mods ----
-    public ObservableCollection<LoadedModDto> Mods { get; } = [];
-    private LoadedModDto? _selectedMod;
-    public LoadedModDto? SelectedMod { get => _selectedMod; set => SetProperty(ref _selectedMod, value); }
+    public ObservableCollection<ModPackageItem> Mods { get; } = [];
+    private ModPackageItem? _selectedMod;
+    public ModPackageItem? SelectedMod { get => _selectedMod; set => SetProperty(ref _selectedMod, value); }
 
     private string _modPathInput = "";
     public string ModPathInput { get => _modPathInput; set => SetProperty(ref _modPathInput, value); }
@@ -430,6 +445,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public AsyncRelayCommand LoadModFromPathCommand { get; }
     public AsyncRelayCommand LoadSelectedModCommand { get; }
     public AsyncRelayCommand UnloadSelectedModCommand { get; }
+    public RelayCommand ToggleSelectedModEnabledCommand { get; }
 
     public AsyncRelayCommand InspectNearbyCommand { get; }
     public AsyncRelayCommand RefreshWorldRulesCommand { get; }
@@ -586,8 +602,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             AddLog("ERR", "请先选择有效的离线版 BF1OFFLINE.exe 路径");
             return;
         }
-        AddLog("INFO", $"正在启动并注入: {GameExePath} (延迟 {LaunchDelayMs}ms)");
-        var res = await _launcher.LaunchAndInjectAsync(GameExePath, LaunchArgs, LaunchDelayMs);
+        string modeDesc = LaunchEarlyInject ? "早期注入 --early" : $"延迟 {LaunchDelayMs}ms";
+        AddLog("INFO", $"正在启动并注入: {GameExePath} ({modeDesc})");
+        var res = await _launcher.LaunchAndInjectAsync(GameExePath, LaunchArgs, LaunchDelayMs, LaunchEarlyInject);
         AddLog(res.Ok ? "OK" : "ERR", $"Launch (exit={res.ExitCode}): {FirstLine(res.Output)}");
         await PollTickAsync();
     }
@@ -639,42 +656,86 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     // ---- Mods Actions ----
     private void RefreshLocalModListOnly()
     {
-        var locals = _launcher.DiscoverLocalModDlls();
+        var items = _modRegistry.DiscoverAllMods([]);
         Mods.Clear();
-        foreach (var m in locals) Mods.Add(m);
+        foreach (var item in items) Mods.Add(item);
     }
 
     private async Task RefreshModsAsync()
     {
-        var locals = _launcher.DiscoverLocalModDlls();
-        var merged = new List<LoadedModDto>();
-        var loadedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
+        var runtimeLoaded = new List<LoadedModDto>();
         if (IsIpcConnected)
         {
             var res = await _ipc.CallAsync<ListModsResponseDto>("list_mods");
             if (res.Ok && res.Value is not null)
             {
-                foreach (var m in res.Value.Mods)
-                {
-                    m.IsLoaded = true;
-                    m.SourceTag = "运行中";
-                    merged.Add(m);
-                    loadedNames.Add(m.Name);
-                }
+                runtimeLoaded = res.Value.Mods;
             }
         }
 
-        foreach (var l in locals)
-        {
-            if (!loadedNames.Contains(l.Name))
-            {
-                merged.Add(l);
-            }
-        }
-
+        string? prevId = SelectedMod?.Id;
+        var items = _modRegistry.DiscoverAllMods(runtimeLoaded);
         Mods.Clear();
-        foreach (var item in merged) Mods.Add(item);
+        foreach (var item in items) Mods.Add(item);
+
+        if (!string.IsNullOrEmpty(prevId))
+        {
+            SelectedMod = Mods.FirstOrDefault(m => string.Equals(m.Id, prevId, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    private void ToggleSelectedModEnabled()
+    {
+        if (SelectedMod is null || !SelectedMod.IsManifestPackage)
+        {
+            AddLog("WARN", "仅标准模组包（含 mod.json）支持启用/禁用启动清单持久化");
+            return;
+        }
+        SelectedMod.IsEnabled = !SelectedMod.IsEnabled;
+        PersistEnabledMods();
+        AddLog("OK", $"{(SelectedMod.IsEnabled ? "已启用" : "已禁用")}模组 {SelectedMod.Name}（已保存至 mods/enabled_mods.json）");
+        _ = RefreshModsAsync();
+    }
+
+    public void PersistEnabledMods()
+    {
+        var ids = Mods.Where(m => m.IsManifestPackage && m.IsEnabled).Select(m => m.Id);
+        _modRegistry.SaveEnabledModIds(ids);
+    }
+
+    public void OpenSelectedModConfigWindow(Window owner)
+    {
+        if (SelectedMod is null)
+        {
+            AddLog("WARN", "请先在模组列表中选择一个模组");
+            return;
+        }
+        var (ok, provider, err) = _modRegistry.CreateConfigProvider(SelectedMod);
+        if (!ok || provider is null)
+        {
+            AddLog("WARN", $"无法打开“{SelectedMod.Name}”的配置窗口: {err}");
+            MessageBox.Show(owner, err, "模组配置不可用", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var ctx = new ModConfigContext
+        {
+            ModId = SelectedMod.Id,
+            ModName = SelectedMod.Name,
+            ModDirectory = SelectedMod.ModDirectory,
+            GameDirectory = LauncherService.DetectGameDirectory(GameExePath),
+            RepoRoot = _launcher.RepoRoot,
+            IsRuntimeConnected = () => IsIpcConnected,
+            SendIpcAsync = async (method, parameters) =>
+            {
+                var r = await _ipc.CallRawAsync(method, parameters);
+                return (r.Ok, r.RawJson, r.ErrorMessage);
+            },
+            Log = AddLog
+        };
+
+        var win = new ModConfigWindow(SelectedMod, provider, ctx) { Owner = owner };
+        win.ShowDialog();
     }
 
     private async Task LoadModByPathAsync(string path)

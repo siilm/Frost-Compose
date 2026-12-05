@@ -14,6 +14,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\FrostCompose.App\FrostCompose.App.csproj" />
+    <ProjectReference Include="..\FrostCompose.ModUI.Contracts\FrostCompose.ModUI.Contracts.csproj" />
+    <ProjectReference Include="..\..\mods\bf1-robot\ui\FrostCompose.Mod.Bf1Robot.UI.csproj" />
   </ItemGroup>
 
 </Project>

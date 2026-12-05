@@ -55,6 +55,7 @@ private:
 
     bool load_mod(const std::wstring& path, std::string& out_name, std::string& out_err);
     bool unload_mod(const std::string& name, std::string& out_err);
+    void load_manifest_mods_for_stage(const std::string& target_stage);
     void load_local_mods_if_present();
 
     std::wstring resolve_runtime_dir() const;

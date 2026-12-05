@@ -5,6 +5,9 @@ using System.Text;
 using System.Text.Json;
 using FrostCompose.App.Models;
 using FrostCompose.App.Services;
+using FrostCompose.App.Views;
+using FrostCompose.Mod.Bf1Robot.UI;
+using FrostCompose.ModUI.Contracts;
 
 int passed = 0;
 int failed = 0;
@@ -150,6 +153,89 @@ await RunTestAsync("LauncherService_DiscoverRepoRoot", () =>
 {
     string root = LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory);
     Assert(File.Exists(Path.Combine(root, "scripts", "build.ps1")), $"Could not locate repo root from {AppContext.BaseDirectory} (got {root})");
+    return Task.CompletedTask;
+});
+
+await RunTestAsync("ModRegistry_DiscoverBf1RobotAndLoadTier2Plugin", () =>
+{
+    string root = LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory);
+    var reg = new ModRegistryService(root);
+    var mods = reg.DiscoverAllMods([]);
+    var bf1Robot = mods.FirstOrDefault(m => m.Id == "bf1-robot");
+    Assert(bf1Robot is not null, "bf1-robot mod.json not discovered");
+    Assert(bf1Robot!.LoadStage == "early", $"expected early stage, got {bf1Robot.LoadStage}");
+    Assert(bf1Robot.ConfigModeBadge == "自定义 UI", $"expected 自定义 UI, got {bf1Robot.ConfigModeBadge}");
+
+    var (ok, provider, err) = reg.CreateConfigProvider(bf1Robot);
+    Assert(ok && provider is not null, $"Tier-2 dynamic plugin load failed: {err}");
+    Assert(provider!.DisplayTitle.Contains("Battlefield-Director"), "provider title mismatch");
+    return Task.CompletedTask;
+});
+
+await RunTestAsync("ModRegistry_Tier1SchemaProvider", () =>
+{
+    string root = LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory);
+    var reg = new ModRegistryService(root);
+    var fakeMod = new ModPackageItem
+    {
+        Id = "sample-schema",
+        Name = "Sample Schema Mod",
+        ModDirectory = Path.GetTempPath(),
+        Manifest = new ModManifestDto
+        {
+            Id = "sample-schema",
+            Name = "Sample Schema Mod",
+            ConfigSchema =
+            [
+                new ConfigSchemaSectionDto
+                {
+                    Id = "general",
+                    Title = "General",
+                    Fields = [new ConfigSchemaFieldDto { Key = "speed", Label = "Speed", Type = "float", Min = 1, Max = 50 }]
+                }
+            ]
+        }
+    };
+    var (ok, provider, err) = reg.CreateConfigProvider(fakeMod);
+    Assert(ok && provider is SchemaConfigProvider, $"Expected SchemaConfigProvider, got error={err}");
+    return Task.CompletedTask;
+});
+
+await RunTestAsync("DirectorConfigEngine_113PatchCompilationParity", () =>
+{
+    string root = LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory);
+    string modDir = Path.Combine(root, "mods", "bf1-robot");
+    var engine = new DirectorConfigEngine(modDir, "");
+    var baseline = engine.LoadBaseline();
+    Assert(baseline.Patches.Count == 113, $"Expected 113 baseline rows, got {baseline.Patches.Count}");
+
+    var defState = new DirectorConfigState();
+    var (count, text) = engine.CompilePatchesTable(defState);
+    Assert(count == 113, $"Default compile should emit 113 rows, got {count}");
+
+    // Verify every compiled row reproduces baseline_v35.json bytes exactly
+    var compiledLines = text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+        .Where(l => !l.TrimStart().StartsWith('#'))
+        .ToList();
+    Assert(compiledLines.Count == 113, $"Expected 113 non-comment lines, got {compiledLines.Count}");
+    for (int i = 0; i < 113; ++i)
+    {
+        var row = baseline.Patches[i];
+        string expectedPrefix = $"{row.Rva} | {row.Expect} | {row.Bytes} |";
+        Assert(compiledLines[i].StartsWith(expectedPrefix, StringComparison.Ordinal),
+            $"Row {i} ({row.Rva}) mismatch:\n  expected: {expectedPrefix}\n  actual:   {compiledLines[i]}");
+    }
+
+    // Verify optional row omission (disabling heavy MG removes 4 rows -> 109)
+    defState.Modules["fixed_weapons"]["allow_heavy_mg"] = false;
+    var (countNoMg, _) = engine.CompilePatchesTable(defState);
+    Assert(countNoMg == 109, $"Expected 109 rows with allow_heavy_mg=false, got {countNoMg}");
+
+    // Verify weapon catalog & presets load cleanly
+    var weapons = engine.LoadWeaponCatalog(defState.DisabledWeapons);
+    Assert(weapons.Count > 50, $"Expected >50 weapons from bf1_class_equipment.json, got {weapons.Count}");
+    var presets = engine.ListPresets();
+    Assert(presets.Count >= 4, $"Expected >=4 builtin presets, got {presets.Count}");
     return Task.CompletedTask;
 });
 

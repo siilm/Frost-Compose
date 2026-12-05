@@ -1,0 +1,15 @@
+{
+  "name": "步兵清爽（禁迫击炮 / 禁自动补弹）",
+  "description": "保留手雷、支援、推进、脱困、翻越优化和主动标记，禁止人机部署迫击炮及自动补弹。",
+  "config": {
+    "modules": {
+      "vehicle_crew": {"enabled": false},
+      "autoboard": {"enabled": false},
+      "mortar_nerf": {"team_limit": 0, "disable_auto_refill": true},
+      "aircraft_anti_aa": {"enabled": false},
+      "dynamic_deploy": {"enabled": false},
+      "fixed_weapons": {"enabled": false},
+      "vault_optimization": {"enabled": true}
+    }
+  }
+}

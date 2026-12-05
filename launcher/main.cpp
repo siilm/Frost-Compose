@@ -278,7 +278,7 @@ int cmd_eject(DWORD pid, const std::wstring& dll_name, const std::wstring& pipe_
     return 1;
 }
 
-int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, const std::wstring& dll_path, DWORD delay_ms) {
+int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, const std::wstring& dll_path, DWORD delay_ms, bool early) {
     std::filesystem::path p(exe_path);
     if (!std::filesystem::exists(p)) {
         std::cerr << "[ERROR] Target executable not found: " << wide_to_utf8(exe_path) << "\n";
@@ -307,8 +307,16 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 
-    std::cout << "[INFO] Launched PID " << pid << ", waiting " << delay_ms << "ms before attach...\n";
-    if (delay_ms > 0) {
+    if (early || delay_ms == 0) {
+        std::cout << "[INFO] Launched PID " << pid << " (early attach mode, waiting for kernel32.dll)...\n";
+        for (int i = 0; i < 500; ++i) {
+            if (find_remote_module(pid, L"kernel32.dll") != nullptr) {
+                break;
+            }
+            Sleep(10);
+        }
+    } else {
+        std::cout << "[INFO] Launched PID " << pid << ", waiting " << delay_ms << "ms before attach...\n";
         Sleep(delay_ms);
     }
     return cmd_attach(pid, dll_path);
@@ -446,6 +454,7 @@ int main(int argc, char** argv) {
         std::wstring extra_args;
         std::wstring dll_path = default_runtime_dll_path();
         DWORD delay_ms = 2000;
+        bool early = false;
 
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
@@ -457,13 +466,15 @@ int main(int argc, char** argv) {
                 dll_path = utf8_to_wide(argv[++i]);
             } else if (a == "--delay-ms" && i + 1 < argc) {
                 delay_ms = static_cast<DWORD>(std::stoul(argv[++i]));
+            } else if (a == "--early") {
+                early = true;
             }
         }
         if (exe_path.empty()) {
             std::cerr << "[ERROR] Specify --exe\n";
             return 1;
         }
-        return cmd_launch(exe_path, extra_args, dll_path, delay_ms);
+        return cmd_launch(exe_path, extra_args, dll_path, delay_ms, early);
     }
 
     if (cmd == "eject") {

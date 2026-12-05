@@ -201,6 +201,10 @@
                                     <TextBlock Grid.Column="2" Text="注入延迟(ms):" Style="{StaticResource FieldLabel}"/>
                                     <TextBox Grid.Column="3" Text="{Binding LaunchDelayMs, UpdateSourceTrigger=PropertyChanged}"/>
                                 </Grid>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                    <CheckBox Content="早期注入（--early，推荐：供 bf1-robot 等启动期模组在引擎初始化前载入）"
+                                              IsChecked="{Binding LaunchEarlyInject}" VerticalAlignment="Center"/>
+                                </StackPanel>
                                 <StackPanel Orientation="Horizontal">
                                     <Button Content="启动并注入（Launch &amp; Inject）" Style="{StaticResource PrimaryButton}" Command="{Binding LaunchAndInjectCommand}" Margin="0,0,10,0"/>
                                     <Button Content="注入到已运行进程（Attach）" Style="{StaticResource SubtleButton}" Command="{Binding AttachCommand}" Margin="0,0,10,0"/>
@@ -257,18 +261,24 @@
                     <Border Grid.Row="2" Style="{StaticResource CardBorder}">
                         <DockPanel>
                             <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
-                                <TextBlock Text="已加载与本地发现的 Mod DLL" Style="{StaticResource SectionTitle}" Margin="0"/>
+                                <TextBlock Text="已安装模组包（mods/*/mod.json）与运行中 DLL" Style="{StaticResource SectionTitle}" Margin="0"/>
                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
-                                    <Button Content="加载选中项" Style="{StaticResource PrimaryButton}" Command="{Binding LoadSelectedModCommand}" Margin="0,0,8,0"/>
-                                    <Button Content="卸载选中项" Style="{StaticResource DangerButton}" Command="{Binding UnloadSelectedModCommand}" Margin="0,0,8,0"/>
+                                    <Button Content="模组配置..." Style="{StaticResource PrimaryButton}" Click="OpenModConfig_Click" Margin="0,0,8,0"/>
+                                    <Button Content="启用 / 禁用" Style="{StaticResource SubtleButton}" Command="{Binding ToggleSelectedModEnabledCommand}" Margin="0,0,8,0"/>
+                                    <Button Content="热加载" Style="{StaticResource SubtleButton}" Command="{Binding LoadSelectedModCommand}" Margin="0,0,8,0"/>
+                                    <Button Content="卸载" Style="{StaticResource DangerButton}" Command="{Binding UnloadSelectedModCommand}" Margin="0,0,8,0"/>
                                     <Button Content="刷新列表" Style="{StaticResource SubtleButton}" Command="{Binding RefreshModsCommand}"/>
                                 </StackPanel>
                             </DockPanel>
-                            <DataGrid Style="{StaticResource DarkGrid}" ItemsSource="{Binding Mods}" SelectedItem="{Binding SelectedMod}">
+                            <DataGrid Style="{StaticResource DarkGrid}" ItemsSource="{Binding Mods}" SelectedItem="{Binding SelectedMod}"
+                                      MouseDoubleClick="ModsGrid_MouseDoubleClick">
                                 <DataGrid.Columns>
-                                    <DataGridTextColumn Header="状态 / 来源" Binding="{Binding SourceTag}" Width="110"/>
-                                    <DataGridTextColumn Header="模组名称" Binding="{Binding Name}" Width="240"/>
-                                    <DataGridTextColumn Header="完整路径" Binding="{Binding Path}" Width="*"/>
+                                    <DataGridTextColumn Header="状态" Binding="{Binding StatusBadge}" Width="135"/>
+                                    <DataGridTextColumn Header="模组名称" Binding="{Binding Name}" Width="210"/>
+                                    <DataGridTextColumn Header="版本" Binding="{Binding Version}" Width="76"/>
+                                    <DataGridTextColumn Header="加载阶段" Binding="{Binding LoadStage}" Width="84"/>
+                                    <DataGridTextColumn Header="配置界面" Binding="{Binding ConfigModeBadge}" Width="90"/>
+                                    <DataGridTextColumn Header="说明 / 路径" Binding="{Binding Description}" Width="*"/>
                                 </DataGrid.Columns>
                             </DataGrid>
                         </DockPanel>

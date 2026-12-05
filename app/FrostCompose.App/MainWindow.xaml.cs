@@ -51,4 +51,17 @@ public partial class MainWindow : Window
             _vm.UseSelectedAssetMeshCommand.Execute(null);
         }
     }
+
+    private void OpenModConfig_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.OpenSelectedModConfigWindow(this);
+    }
+
+    private void ModsGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (_vm.SelectedMod is { HasConfigUi: true })
+        {
+            _vm.OpenSelectedModConfigWindow(this);
+        }
+    }
 }
