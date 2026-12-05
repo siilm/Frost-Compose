@@ -1,0 +1,111 @@
+# Frost Compose — 探查与验证 Roadmap（实验阶段）
+
+> **原则**：先打地基、先拿实证、后做封装。每一个里程碑都必须以**在真实 BF1 进程中可复现的实测结果**作为验收标准；**桌面 GUI、第一方正式 Mod、公开 Mod 开发文档**全部后置至地基（M0–M3）跑通后再启动。
+
+---
+
+## 总览
+
+| 阶段 | 核心主题 | 验证的框架能力 | 状态 |
+|---|---|---|---|
+| **M0** | 仓库骨架、安全注入与 RTTI 反射 | 零冲突载入、日志/SEH 保护、`FirstTypeInfo` 全量导出 | 待启动 |
+| **M1** | 世界实体观测与相机接管 | 人物/载具位置与状态实时读取、FreeCam 矩阵与输入接管、射线拾取 | 待启动 |
+| **M2** | 地图组件删除与替换 | `EntityFactory` / `StaticModelGroup` 拦截、视觉与物理碰撞同步删改 | 待启动 |
+| **M3** | 人物 / 枪械模型替换 | L1 游戏内资产引用重定向 → L2 外部资产包 VFS 挂载探查 | 待启动 |
+| **M4** | **后置工程化阶段** | `.NET 10 WPF` GUI、第一方 Mod 拆分、Mod 编写文档与公开 SDK | 显式后置 |
+
+---
+
+## M0：核心骨架、安全引导与 BF1 RTTI 探针
+
+### 目标
+在不修改任何游戏原始文件、不抢占 `dinput8.dll` 的前提下，把 `fc_runtime.dll` 稳定送入 BF1 进程，并拿回寒霜引擎最核心的地图——**运行时完整 `TypeInfo` 反射表**。
+
+### 关键任务
+1. **构建与仓库骨架**：建立 `runtime/core`、`runtime/bf1`、`runtime/sdk`、`launcher` 最小编译链路（C++20 x64）。
+2. **独立引导器（`launcher/`）**：实现干净的 DLL 注入与卸载验证（支持附着已运行进程或拉起进程注入）。
+3. **内核基建**：
+   - 带掩码的 AOB 特征码扫描器；
+   - 文件 + 控制台诊断日志；
+   - SEH 异常安全读封装（防止探针误读导致整机闪退）；
+   - 最小 Named Pipe 心跳（`ping` / `status`），为后续调试命令打通通道。
+4. **首个逆向突破**：定位 `bf1.exe` 中的 `FirstTypeInfo`，遍历导出所有 `TypeInfo` / `ClassInfo` / `FieldInfo` 到本地 JSON，确认关键类名（`ClientSoldierEntity`、`ClientVehicleEntity`、`StaticModelGroupEntityData`、`SoldierWeaponUnlockAsset` 等）均可被动态索引。
+
+### 验收标准（Exit Criteria）
+- [ ] `fc_runtime.dll` 注入 BF1 后游戏可正常进主菜单与进图，零崩溃；退出或卸载无残留。
+- [ ] 成功导出 BF1 完整 `TypeInfo` 反射清单（数千个类型条目），且重启游戏后特征码扫描 100% 稳定命中。
+- [ ] 二进制指纹与已验证特征码全部登记至 [reverse-engineering-notes.md](./reverse-engineering-notes.md)。
+
+---
+
+## M1：运动实体观测与 FreeCam 底层探查
+
+### 目标
+证明框架能够**实时读懂战场动态状态**，并能**干净接管相机与输入**，同时为 M2 提供“飞过去指哪查哪”的场景探查利器。
+
+### 关键任务
+1. **世界入口与实体遍历（`runtime/bf1/world/`）**：
+   - 通过特征码定位 `ClientGameContext`、`ClientPlayerManager`、`ClientLevel`、`GameWorld`；
+   - 验证寒霜 `EntityIterator` 按 `ClassInfo*` 枚举场上全部 `ClientSoldierEntity` 与 `ClientVehicleEntity`；
+   - 验证读取每个实体的世界矩阵（位置/朝向）、血量、阵营、存活状态与载具关联。
+2. **相机接管与输入拦截（`runtime/bf1/camera/`）**：
+   - 定位 `GameRenderer` / `RenderView` 相机更新链路，挂接 Hook Hub 实现视角矩阵与 FOV 覆写；
+   - 挂接输入拦截点，验证开启 FreeCam 时键鼠仅控制镜头，角色不随之移动或误开火；
+   - 验证切换进出 FreeCam、切图/结算重置后无视角卡死或崩溃。
+3. **物理射线拾取**：
+   - 定位并封装 `IPhysicsRayCaster::PhysicsRayQuery`，验证从相机中心发射射线能返回精确 3D 命中坐标与被命中实体指针/类型名。
+
+### 验收标准（Exit Criteria）
+- [ ] 在局内可通过诊断命令或 IPC 实时拉取全部人物与载具的坐标、血量、阵营与状态，切图后自动重建上下文不崩溃。
+- [ ] 可随时快捷键开关 FreeCam，自由飞行、调速、改 FOV，退出后无缝回到角色视角。
+- [ ] FreeCam 准星指向任意地面、载具、士兵或静态建筑时，能准确打印命中坐标与对象 `TypeInfo` / `EntityData` 标识。
+
+---
+
+## M2：地图组件删除与替换探查（World Composer）
+
+### 目标
+证明框架无需重打包巨型地图文件，即可在加载期对地图组件执行**声明式删除与替换**，且**视觉与物理碰撞完全一致**。
+
+### 关键任务
+1. **场景组件结构摸底**：
+   - 利用 M1 的射线拾取与实体检查能力，区分 BF1 地图中“独立实体（`SpatialEntity` / `ObjectBlueprint`）”与“批量静态组（`StaticModelGroupEntityData`）”的分布比例和数据结构。
+2. **实例化拦截（`runtime/bf1/factory/`）**：
+   - 定位 `EntityFactory` 或 `SubWorldData` 加载创建钩子，验证按规则（Blueprint 名 + 坐标包围盒）跳过指定独立实体创建；
+   - 针对 `StaticModelGroupEntityData`，验证定位并修改/剔除指定实例的变换与对应 Havok 物理碰撞体。
+3. **组件替换验证**：
+   - 验证在指定坐标将组件 A 替换为组件 B（或改变其位置/旋转/缩放），并在局内实地走动/开火测试碰撞体积。
+
+### 验收标准（Exit Criteria）
+- [ ] 在测试地图中通过声明式规则删除一个可见掩体/建筑：模型消失且人物与子弹可正常穿过（**无空气墙**）。
+- [ ] 在测试地图中通过声明式规则替换或新增一个同图已有组件：渲染正常、光照/碰撞正常、重复重载地图稳定不崩。
+
+---
+
+## M3：人物 / 枪械模型替换探查（Asset Composer）
+
+### 目标
+打通人物与枪械模型的替换机制，优先跑通低风险的 **L1（游戏内资产重定向）**，再系统探查 **L2（外部自定义模型 VFS 挂载）**。
+
+### 关键任务
+1. **L1 — 游戏内资产引用重定向（优先验证）**：
+   - 追踪枪械渲染模型链路（`SoldierWeaponUnlockAsset` → `SoldierWeaponBlueprint` → `WeaponEntityData` / `SkinnedMeshAsset`）与人物模型链路（`SoldierCustomizationAsset` / `CharacterSpawnTemplateData` → `SkinnedMeshAsset`）；
+   - 验证在加载期/生成期重定向资产指针：将武器 A 替换为游戏内武器 B 的第一/第三人称模型，将兵种/阵营人物 A 替换为另一角色外观模型；
+   - 检查骨骼绑定（Skeleton）、持枪手位与动画兼容性，记录哪些跨骨架替换会导致穿模或崩溃。
+2. **L2 — 外部资产包 VFS 挂载探查（进阶）**：
+   - 调研 BF1 启动期 `InitFS` / SuperBundle / CAS / `ModData` 读取钩子；
+   - 验证框架能否在不修改原版磁盘文件的前提下，从独立目录挂载外部打包好的模型/贴图资产覆写（兼容社区现有寒霜资产格式，不自研 3D 资产编译器）。
+
+### 验收标准（Exit Criteria）
+- [ ] **L1 达标**：通过声明式配置，成功在局内将指定枪械或人物替换为游戏内另一目标模型，第一/第三人称可见且游戏稳定运行。
+- [ ] **L2 结论明确**：完成外部资产 VFS 挂载的可行性验证（原型跑通，或明确技术边界与与现有资产工具链的衔接方案）。
+
+---
+
+## M4：后置阶段（地基完全落实后启动）
+
+> 以下内容在 M0–M3 验收通过前**不提前设计与施工**，避免接口频繁返工：
+
+1. **桌面 GUI 设计与施工（`app/`）**：基于 **.NET 10 (LTS) WPF** 构建原生桌面管理器（Mod 组合清单、一键引导注入、实时实体列表、世界检查器与规则编辑器）。
+2. **第一方标准 Mod 拆分（`mods/`）**：将 M1–M3 验证通过的实验能力从探针剥离为独立的标准插件（`freecam`、`entity-monitor`、`world-patcher`、`model-swapper`），检验 `fc_sdk.h` 真实可用性。
+3. **Mod 编写文档与公开 API 参考**：沉淀 `fc_sdk.h` 完整接口参考、示例插件模板与调试指南。
