@@ -151,11 +151,152 @@ void* host_get_game_window(void) {
     return static_cast<void*>(RuntimeHost::instance().camera_controller().get_game_window());
 }
 
+using Ws2ConnectFn = int (WINAPI*)(uintptr_t s, const void* name, int namelen);
+using LsxInitFn = int (__cdecl*)();
+
+struct SockAddrInCompat {
+    uint16_t sin_family;
+    uint16_t sin_port;
+    uint32_t sin_addr;
+    uint8_t  sin_zero[8];
+};
+
+constexpr uint16_t bswap16_const(uint16_t v) noexcept {
+    return static_cast<uint16_t>((v >> 8) | (v << 8));
+}
+
+std::atomic<uintptr_t> g_orig_ws2_connect{0};
+std::atomic<bool>      g_lsx_redirect_ready{false};
+
+int WINAPI lsx_connect_detour(uintptr_t s, const void* name, int namelen) {
+    auto orig = reinterpret_cast<Ws2ConnectFn>(g_orig_ws2_connect.load(std::memory_order_acquire));
+    if (!orig) return -1;
+
+    if (g_lsx_redirect_ready.load(std::memory_order_acquire) &&
+        name != nullptr &&
+        namelen >= static_cast<int>(sizeof(SockAddrInCompat))) {
+        const auto* in = static_cast<const SockAddrInCompat*>(name);
+        // AF_INET == 2, 127.0.0.1 == 0x0100007F (LE), Origin LSX ports 3215 / 3216 -> 30721
+        if (in->sin_family == 2u &&
+            in->sin_addr == 0x0100007Fu &&
+            (in->sin_port == bswap16_const(3215u) || in->sin_port == bswap16_const(3216u))) {
+            SockAddrInCompat redirected = *in;
+            redirected.sin_port = bswap16_const(30721u);
+            return orig(s, &redirected, static_cast<int>(sizeof(SockAddrInCompat)));
+        }
+    }
+    return orig(s, name, namelen);
+}
+
+size_t decode_prologue_insn_len(const uint8_t* p) noexcept {
+    if (p[0] >= 0x50u && p[0] <= 0x57u) return 1;
+    if (p[0] >= 0x40u && p[0] <= 0x4Fu) {
+        const uint8_t op = p[1];
+        if (op >= 0x50u && op <= 0x57u) return 2;
+        if (op == 0x83u && p[2] == 0xECu) return 4; // sub rsp, imm8
+        if (op == 0x81u && p[2] == 0xECu) return 7; // sub rsp, imm32
+        if (op == 0x89u || op == 0x8Bu) {
+            const uint8_t modrm = p[2];
+            const uint8_t mod = (modrm >> 6) & 0x3u;
+            const uint8_t rm = modrm & 0x7u;
+            if (mod == 3u) return 3;
+            if (mod == 1u) return (rm == 4u) ? 5u : 4u;
+            if (mod == 2u) return (rm == 4u) ? 8u : 7u;
+        }
+    }
+    return 0;
+}
+
+void* alloc_near_exec_page(uintptr_t anchor) noexcept {
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000u;
+    const uintptr_t min_addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    const uintptr_t max_addr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+    const uintptr_t max_delta = 0x70000000ull; // +/- 1.75 GB safe rel32 window
+
+    const uintptr_t low = (anchor > min_addr + max_delta) ? ((anchor - max_delta) & ~(gran - 1)) : min_addr;
+    const uintptr_t high = (anchor + max_delta < max_addr) ? (anchor + max_delta) : max_addr;
+
+    for (uintptr_t cur = (anchor & ~(gran - 1)); cur >= low; ) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) break;
+        if (mbi.State == MEM_FREE && mbi.RegionSize >= 4096u) {
+            const uintptr_t cand = (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + gran - 1) & ~(gran - 1);
+            if (cand >= low && cand + 4096u <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) {
+                if (void* mem = VirtualAlloc(reinterpret_cast<LPVOID>(cand), 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)) {
+                    return mem;
+                }
+            }
+        }
+        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (base < gran || base <= low) break;
+        cur = base - gran;
+    }
+
+    for (uintptr_t cur = (anchor & ~(gran - 1)) + gran; cur < high; ) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) break;
+        if (mbi.State == MEM_FREE && mbi.RegionSize >= 4096u) {
+            const uintptr_t cand = (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + gran - 1) & ~(gran - 1);
+            if (cand < high && cand + 4096u <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) {
+                if (void* mem = VirtualAlloc(reinterpret_cast<LPVOID>(cand), 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)) {
+                    return mem;
+                }
+            }
+        }
+        cur = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+    return nullptr;
+}
+
+bool is_bf1_bootstrapped_env() {
+    wchar_t buf[64]{};
+    if (GetEnvironmentVariableW(L"BF1_PORT_BOOTSTRAPPED", buf, static_cast<DWORD>(std::size(buf))) > 0) {
+        return true;
+    }
+    if (GetEnvironmentVariableW(L"OriginSessionKey", buf, static_cast<DWORD>(std::size(buf))) > 0) {
+        return true;
+    }
+    return false;
+}
+
+void set_offline_origin_env_if_missing() {
+    auto set_if_missing = [](const wchar_t* key, const wchar_t* val) {
+        wchar_t buf[64]{};
+        if (GetEnvironmentVariableW(key, buf, static_cast<DWORD>(std::size(buf))) == 0) {
+            SetEnvironmentVariableW(key, val);
+        }
+    };
+    set_if_missing(L"EAFreeTrialGame", L"false");
+    set_if_missing(L"EAAuthCode", L"NeedsAFreshAuthCode");
+    set_if_missing(L"EALaunchOfflineMode", L"false");
+    set_if_missing(L"EALaunchEnv", L"production");
+    set_if_missing(L"EAEntitlementSource", L"EA");
+    set_if_missing(L"EAUseIGOAPI", L"0");
+    set_if_missing(L"EALicenseToken", L"Origin.OFR.50.0000721");
+    set_if_missing(L"EALaunchCode", L"unavailable");
+    set_if_missing(L"EARtPLaunchCode", L"0123456789ABCDEF");
+    set_if_missing(L"EALsxPort", L"3216");
+    set_if_missing(L"EAEgsProxyIpcPort", L"1705");
+    set_if_missing(L"EASteamProxyIpcPort", L"1704");
+    set_if_missing(L"EASecureLaunchTokenTemp", L"1001006949032");
+    set_if_missing(L"EAExternalSource", L"EA");
+    set_if_missing(L"ContentId", L"1026023");
+    set_if_missing(L"EAConnectionId", L"1026023");
+    set_if_missing(L"OPENSSL_ia32cap", L"~0x200000200000000");
+    set_if_missing(L"EALaunchOwner", L"EA");
+    set_if_missing(L"OriginSessionKey", L"71020304-0506-4708-890a-0b0c0d0e0f10");
+}
+
 } // namespace
 
 RuntimeHost& RuntimeHost::instance() {
-    static RuntimeHost inst;
-    return inst;
+    // Immortal heap singleton: avoids std::terminate (0xC0000409) from joining background std::thread
+    // inside static destructors when host or bootstrapper calls CRT exit(0). Dynamic unload still
+    // invokes on_dll_detach() -> shutdown_internal() cleanly.
+    static RuntimeHost* inst = new RuntimeHost();
+    return *inst;
 }
 
 std::wstring RuntimeHost::resolve_runtime_dir() const {
@@ -240,17 +381,35 @@ void RuntimeHost::initialize_worker() {
 
     init_host_api();
 
-    // Start IPC immediately so desktop console / CLI can query status even during early boot.
-    register_ipc_methods();
-    ipc_server_.start(fc::ipc::kDefaultPipeName);
-
-    // M1/M2/M3: Wait silently until host executable code is unpacked in memory (when injected via --early).
     fc::pe::ModuleFingerprint fp_copy;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         fp_copy = host_fingerprint_;
     }
 
+    const bool is_bf1_offline = (to_lower_ascii(fp_copy.module_name) == "bf1offline.exe");
+    const bool bf1_robot_enabled = is_bf1_offline && is_mod_enabled_in_manifest("bf1-robot", false);
+
+    // If BF1OFFLINE.exe was launched fresh with bf1-robot enabled and has not yet spawned its
+    // bootstrapped child process, let bf1-robot spawn the child immediately WITHOUT opening IPC
+    // in this transient parent process (avoids false IPC connect->disconnect in desktop console).
+    if (bf1_robot_enabled && !is_bf1_bootstrapped_env() && GetModuleHandleW(L"bf1bot.dll") == nullptr) {
+        fc::log::info("runtime", "transient bootstrapper parent detected; handing off child relaunch to early mod");
+        load_manifest_mods_for_stage("early");
+        return;
+    }
+
+    // If BF1OFFLINE.exe is launched with bf1-robot disabled, initialize built-in offline Origin/LSX
+    // bootstrap immediately so EA dbdata.dll does not crash at OriginSDK::Initialize.
+    if (is_bf1_offline && !bf1_robot_enabled && GetModuleHandleW(L"bf1bot.dll") == nullptr) {
+        ensure_offline_lsx_bootstrap();
+    }
+
+    // Start IPC immediately on the real game process so desktop console / CLI can query live status.
+    register_ipc_methods();
+    ipc_server_.start(fc::ipc::kDefaultPipeName);
+
+    // M1/M2/M3: Wait silently until host executable code is unpacked in memory (when injected via --early).
     fc::scan::CompiledPattern unpack_probe{};
     if (fc::scan::parse_ida_pattern("48 8B 05 ? ? ? ? 48 85 C0 48 8D 48 08 75 03 49 8B CF E8", unpack_probe)) {
         for (int attempt = 0; attempt < 300 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
@@ -274,19 +433,27 @@ void RuntimeHost::initialize_worker() {
     load_manifest_mods_for_stage("early");
 
     if (world_service_.init(fp_copy)) {
-        ensure_rtti_catalog();
+        bool rtti_ready = ensure_rtti_catalog();
         world_composer_.init(fp_copy, &world_service_);
         asset_composer_.init(fp_copy, &world_service_);
 
-        // When injected early at process launch, GameRenderer may take several seconds to materialize.
+        // When injected early at process launch, _initterm TypeInfo registration and GameRenderer
+        // may take several seconds to materialize.
         bool camera_ready = false;
         for (int attempt = 0; attempt < 240 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
+            if (!rtti_ready && (attempt % 4) == 3) {
+                rtti_ready = ensure_rtti_catalog();
+            }
             if (world_service_.get_game_renderer() != 0 &&
                 camera_controller_.init(fp_copy, &world_service_, &ipc_server_.engine_queue())) {
                 camera_ready = true;
                 break;
             }
             Sleep(250);
+        }
+
+        if (!rtti_ready && !shutting_down_.load(std::memory_order_acquire)) {
+            ensure_rtti_catalog();
         }
 
         if (camera_ready && !shutting_down_.load(std::memory_order_acquire)) {
@@ -469,6 +636,177 @@ bool RuntimeHost::unload_mod(const std::string& name, std::string& out_err) {
     return true;
 }
 
+bool RuntimeHost::is_mod_enabled_in_manifest(const std::string& target_id, bool default_enabled) const {
+    std::error_code ec;
+    const std::filesystem::path mods_dir = std::filesystem::path(runtime_dir_) / L".." / L"mods";
+    const std::filesystem::path enabled_file = mods_dir / L"enabled_mods.json";
+    std::ifstream ifs(enabled_file, std::ios::binary);
+    if (!ifs) {
+        return default_enabled;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string raw = ss.str();
+    const std::string needle = to_lower_ascii(target_id);
+
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t q1 = raw.find('"', pos);
+        if (q1 == std::string::npos) break;
+        const size_t q2 = raw.find('"', q1 + 1);
+        if (q2 == std::string::npos) break;
+        std::string tok = to_lower_ascii(raw.substr(q1 + 1, q2 - q1 - 1));
+        if (tok == needle) {
+            return true;
+        }
+        pos = q2 + 1;
+    }
+    return false;
+}
+
+void RuntimeHost::ensure_offline_lsx_bootstrap() {
+    set_offline_origin_env_if_missing();
+
+    if (GetModuleHandleW(L"2042LSX.dll") != nullptr || GetModuleHandleW(L"bf1bot.dll") != nullptr) {
+        return;
+    }
+
+    wchar_t exe_buf[MAX_PATH * 4]{};
+    const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, static_cast<DWORD>(std::size(exe_buf)));
+    if (exe_len == 0 || exe_len >= std::size(exe_buf)) {
+        return;
+    }
+    const std::filesystem::path game_dir = std::filesystem::path(std::wstring(exe_buf, exe_len)).parent_path();
+    const std::filesystem::path lsx_path = game_dir / L"2042LSX.dll";
+
+    std::error_code ec;
+    if (!std::filesystem::exists(lsx_path, ec)) {
+        return;
+    }
+
+    HMODULE hWs2 = LoadLibraryW(L"ws2_32.dll");
+    FARPROC real_connect = hWs2 ? GetProcAddress(hWs2, "connect") : nullptr;
+    if (!real_connect) {
+        return;
+    }
+
+    // Install reversible process-wide prologue hook on ws2_32!connect so BOTH dbdata.dll AND
+    // BF1OFFLINE.exe's internal Frostbite LSX client (127.0.0.1:3215/3216) redirect to 2042LSX (30721).
+    const uintptr_t target = reinterpret_cast<uintptr_t>(real_connect);
+    const auto* code = reinterpret_cast<const uint8_t*>(target);
+    size_t stolen = 0;
+    while (stolen < 5u && stolen < sizeof(lsx_connect_orig_bytes_)) {
+        const size_t n = decode_prologue_insn_len(code + stolen);
+        if (n == 0 || stolen + n > sizeof(lsx_connect_orig_bytes_)) {
+            stolen = 0;
+            break;
+        }
+        stolen += n;
+    }
+
+    if (stolen >= 5u) {
+        void* page = alloc_near_exec_page(target);
+        if (page) {
+            auto* tramp = static_cast<uint8_t*>(page);
+            std::memcpy(lsx_connect_orig_bytes_, code, stolen);
+            std::memcpy(tramp, code, stolen);
+
+            // Jump back from trampoline[stolen] -> target + stolen
+            tramp[stolen + 0] = 0xFFu;
+            tramp[stolen + 1] = 0x25u;
+            std::memset(tramp + stolen + 2, 0, 4);
+            const uint64_t resume_va = static_cast<uint64_t>(target + stolen);
+            std::memcpy(tramp + stolen + 6, &resume_va, sizeof(resume_va));
+
+            // Relay stub at trampoline[32] -> &lsx_connect_detour
+            uint8_t* relay = tramp + 32;
+            relay[0] = 0xFFu;
+            relay[1] = 0x25u;
+            std::memset(relay + 2, 0, 4);
+            const uint64_t detour_va = reinterpret_cast<uint64_t>(&lsx_connect_detour);
+            std::memcpy(relay + 6, &detour_va, sizeof(detour_va));
+
+            DWORD old_tramp_prot = 0;
+            VirtualProtect(page, 4096u, PAGE_EXECUTE_READ, &old_tramp_prot);
+            FlushInstructionCache(GetCurrentProcess(), page, 64u);
+
+            g_orig_ws2_connect.store(reinterpret_cast<uintptr_t>(tramp), std::memory_order_release);
+
+            const intptr_t disp = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(relay)) -
+                                  static_cast<intptr_t>(target + 5u);
+            if (disp >= INT32_MIN && disp <= INT32_MAX) {
+                DWORD old_code_prot = 0;
+                if (VirtualProtect(reinterpret_cast<LPVOID>(target), stolen, PAGE_EXECUTE_READWRITE, &old_code_prot)) {
+                    uint8_t patch[16]{};
+                    patch[0] = 0xE9u;
+                    const int32_t rel32 = static_cast<int32_t>(disp);
+                    std::memcpy(patch + 1, &rel32, sizeof(rel32));
+                    for (size_t k = 5; k < stolen; ++k) patch[k] = 0x90u;
+                    std::memcpy(reinterpret_cast<void*>(target), patch, stolen);
+                    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(target), stolen);
+                    DWORD dummy = 0;
+                    VirtualProtect(reinterpret_cast<LPVOID>(target), stolen, old_code_prot, &dummy);
+
+                    lsx_connect_target_ = target;
+                    lsx_connect_trampoline_ = page;
+                    lsx_connect_stolen_len_ = stolen;
+                } else {
+                    VirtualFree(page, 0, MEM_RELEASE);
+                }
+            } else {
+                VirtualFree(page, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    HMODULE hLsx = LoadLibraryExW(lsx_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!hLsx) {
+        restore_offline_lsx_iat();
+        fc::log::warn("runtime", "failed to load 2042LSX.dll for pure offline bootstrap", {
+            {"err", std::to_string(GetLastError())}
+        });
+        return;
+    }
+
+    auto lsx_init = reinterpret_cast<LsxInitFn>(reinterpret_cast<uintptr_t>(GetProcAddress(hLsx, "LSX_Init")));
+    if (!lsx_init) {
+        restore_offline_lsx_iat();
+        fc::log::warn("runtime", "2042LSX.dll missing LSX_Init export");
+        return;
+    }
+
+    const int rc = lsx_init();
+    if (rc == 0) {
+        g_lsx_redirect_ready.store(true, std::memory_order_release);
+        fc::log::info("runtime", "offline Origin/LSX bootstrap active (bf1-robot disabled; pure FC offline mode)", {
+            {"ws2_hooked", lsx_connect_target_ != 0 ? "true" : "false"}
+        });
+    } else {
+        restore_offline_lsx_iat();
+        fc::log::warn("runtime", "2042LSX.dll LSX_Init returned non-zero", {{"rc", std::to_string(rc)}});
+    }
+}
+
+void RuntimeHost::restore_offline_lsx_iat() {
+    g_lsx_redirect_ready.store(false, std::memory_order_release);
+    if (lsx_connect_target_ != 0 && lsx_connect_stolen_len_ > 0) {
+        DWORD old_prot = 0;
+        if (VirtualProtect(reinterpret_cast<LPVOID>(lsx_connect_target_), lsx_connect_stolen_len_,
+                           PAGE_EXECUTE_READWRITE, &old_prot)) {
+            std::memcpy(reinterpret_cast<void*>(lsx_connect_target_),
+                        lsx_connect_orig_bytes_, lsx_connect_stolen_len_);
+            FlushInstructionCache(GetCurrentProcess(),
+                                  reinterpret_cast<LPCVOID>(lsx_connect_target_),
+                                  lsx_connect_stolen_len_);
+            DWORD dummy = 0;
+            VirtualProtect(reinterpret_cast<LPVOID>(lsx_connect_target_), lsx_connect_stolen_len_,
+                           old_prot, &dummy);
+        }
+        lsx_connect_target_ = 0;
+        lsx_connect_stolen_len_ = 0;
+    }
+}
+
 void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) {
     std::error_code ec;
     const std::filesystem::path mods_dir = std::filesystem::path(runtime_dir_) / L".." / L"mods";
@@ -600,6 +938,11 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("status", [this](const std::string&, std::string& out_res, std::string&) {
+        size_t mod_count = 0;
+        {
+            std::lock_guard<std::mutex> mlk(mods_mu_);
+            mod_count = loaded_mods_.size();
+        }
         std::lock_guard<std::mutex> lk(state_mu_);
         out_res = "{"
             "\"version\":" + fc::json::quote(kRuntimeVersion) + ","
@@ -612,6 +955,7 @@ void RuntimeHost::register_ipc_methods() {
             "\"image_base\":" + fc::json::hex_u64(host_fingerprint_.image_base) + ","
             "\"size_of_image\":" + fc::json::hex_u64(host_fingerprint_.size_of_image) + ","
             "\"active_hooks\":" + std::to_string(hook_hub_.active_target_count()) + ","
+            "\"loaded_mods\":" + std::to_string(mod_count) + ","
             "\"rtti_probed\":" + std::string(rtti_probed_ ? "true" : "false") + ","
             "\"rtti_type_count\":" + std::to_string(rtti_catalog_.types.size()) + ","
             "\"first_type_info_ptr_rva\":" + fc::json::hex_u64(rtti_catalog_.discovery.first_type_info_ptr_rva) + ","
@@ -1721,6 +2065,7 @@ void RuntimeHost::shutdown_internal() {
         }
     }
 
+    restore_offline_lsx_iat();
     asset_composer_.shutdown();
     world_composer_.shutdown();
     world_service_.shutdown();

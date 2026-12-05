@@ -18,7 +18,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly ModRegistryService _modRegistry;
     private readonly DispatcherTimer _pollTimer;
     private bool _pollInFlight;
+    private bool _launchInFlight;
     private bool _wasConnected;
+    private int _lastConnectedPid;
+    private int _lastLoadedModsCount = -1;
 
     private static readonly JsonSerializerOptions PrettyJson = new() { WriteIndented = true };
 
@@ -488,7 +491,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     // ---- Core Polling ----
     private async Task PollTickAsync()
     {
-        if (_pollInFlight) return;
+        if (_pollInFlight || _launchInFlight) return;
         _pollInFlight = true;
         try
         {
@@ -507,22 +510,33 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 if (_wasConnected)
                 {
                     _wasConnected = false;
+                    _lastConnectedPid = 0;
+                    _lastLoadedModsCount = -1;
                     AddLog("WARN", "Runtime IPC 连接已断开");
                     ResetLiveTelemetry();
+                    RefreshLocalModListOnly();
                 }
                 return;
             }
 
+            var st = statusRes.Value;
             IsIpcConnected = true;
-            if (!_wasConnected)
+            if (!_wasConnected || st.Pid != _lastConnectedPid)
             {
                 _wasConnected = true;
-                AddLog("OK", $"已连接到 fc_runtime.dll v{statusRes.Value.Version} (PID {statusRes.Value.Pid})");
+                _lastConnectedPid = st.Pid;
+                _lastLoadedModsCount = st.LoadedMods;
+                AddLog("OK", $"已连接到 fc_runtime.dll v{st.Version} (PID {st.Pid}, 已载入模组: {st.LoadedMods})");
                 _ = RefreshModsAsync();
                 _ = RefreshWorldRulesAsync();
             }
+            else if (st.LoadedMods != _lastLoadedModsCount)
+            {
+                _lastLoadedModsCount = st.LoadedMods;
+                AddLog("INFO", $"检测到运行期模组状态更新（当前已加载 {st.LoadedMods} 个模组），已同步模组列表");
+                _ = RefreshModsAsync();
+            }
 
-            var st = statusRes.Value;
             RuntimeVersion = string.IsNullOrWhiteSpace(st.Version) ? "-" : $"v{st.Version}";
             RttiTypeCount = st.RttiTypeCount;
             ActiveHookCount = st.ActiveHooks;
@@ -611,15 +625,22 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
         var bf1RobotMod = Mods.FirstOrDefault(m => string.Equals(m.Id, "bf1-robot", StringComparison.OrdinalIgnoreCase));
-        if (Path.GetFileName(GameExePath).Equals("BF1OFFLINE.exe", StringComparison.OrdinalIgnoreCase) &&
-            bf1RobotMod is { IsEnabled: false })
-        {
-            AddLog("WARN", "提示：BF1OFFLINE.exe 依赖 bf1-robot（bf1bot.dll + 2042LSX.dll）提供离线 Origin/LSX 引导；禁用该模组会导致 BF1OFFLINE.exe 在 dbdata.dll 阶段退出。如仅需关闭人机，可在模组配置中将 Bots 设为 0。");
-        }
+        string botState = bf1RobotMod is { IsEnabled: true } ? "已启用 bf1-robot 离线人机模组" : "纯 Frost Compose 原生离线模式（未加载人机模组）";
         string modeDesc = LaunchEarlyInject ? "早期注入 --early" : $"延迟 {LaunchDelayMs}ms";
-        AddLog("INFO", $"正在启动并注入: {GameExePath} ({modeDesc})");
-        var res = await _launcher.LaunchAndInjectAsync(GameExePath, LaunchArgs, LaunchDelayMs, LaunchEarlyInject);
-        AddLog(res.Ok ? "OK" : "ERR", $"Launch (exit={res.ExitCode}): {FirstLine(res.Output)}");
+        AddLog("INFO", $"正在启动并注入: {GameExePath} ({modeDesc}, {botState})");
+        _launchInFlight = true;
+        try
+        {
+            var res = await _launcher.LaunchAndInjectAsync(GameExePath, LaunchArgs, LaunchDelayMs, LaunchEarlyInject);
+            string lastLine = res.Output
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                .LastOrDefault() ?? FirstLine(res.Output);
+            AddLog(res.Ok ? "OK" : "ERR", $"Launch (exit={res.ExitCode}): {lastLine}");
+        }
+        finally
+        {
+            _launchInFlight = false;
+        }
         await PollTickAsync();
     }
 

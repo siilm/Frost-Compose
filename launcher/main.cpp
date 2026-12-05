@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -308,11 +310,85 @@ int cmd_eject(DWORD pid, const std::wstring& dll_name, const std::wstring& pipe_
     return 1;
 }
 
+bool is_manifest_mod_enabled(const std::wstring& runtime_dll_path, const char* target_id, bool default_enabled) {
+    std::error_code ec;
+    std::filesystem::path rt = std::filesystem::weakly_canonical(std::filesystem::path(runtime_dll_path), ec);
+    if (ec) rt = std::filesystem::path(runtime_dll_path);
+    const std::filesystem::path enabled_file = rt.parent_path() / L".." / L"mods" / L"enabled_mods.json";
+    std::ifstream ifs(enabled_file, std::ios::binary);
+    if (!ifs) {
+        return default_enabled;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string raw = ss.str();
+
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t q1 = raw.find('"', pos);
+        if (q1 == std::string::npos) break;
+        const size_t q2 = raw.find('"', q1 + 1);
+        if (q2 == std::string::npos) break;
+        const std::string tok = raw.substr(q1 + 1, q2 - q1 - 1);
+        if (_stricmp(tok.c_str(), target_id) == 0) {
+            return true;
+        }
+        pos = q2 + 1;
+    }
+    return false;
+}
+
+void ensure_offline_origin_env_defaults() {
+    auto set_if_missing = [](const wchar_t* key, const wchar_t* val) {
+        wchar_t buf[64]{};
+        if (GetEnvironmentVariableW(key, buf, static_cast<DWORD>(std::size(buf))) == 0) {
+            SetEnvironmentVariableW(key, val);
+        }
+    };
+    set_if_missing(L"EAFreeTrialGame", L"false");
+    set_if_missing(L"EAAuthCode", L"NeedsAFreshAuthCode");
+    set_if_missing(L"EALaunchOfflineMode", L"false");
+    set_if_missing(L"EALaunchEnv", L"production");
+    set_if_missing(L"EAEntitlementSource", L"EA");
+    set_if_missing(L"EAUseIGOAPI", L"0");
+    set_if_missing(L"EALicenseToken", L"Origin.OFR.50.0000721");
+    set_if_missing(L"EALaunchCode", L"unavailable");
+    set_if_missing(L"EARtPLaunchCode", L"0123456789ABCDEF");
+    set_if_missing(L"EALsxPort", L"3216");
+    set_if_missing(L"EAEgsProxyIpcPort", L"1705");
+    set_if_missing(L"EASteamProxyIpcPort", L"1704");
+    set_if_missing(L"EASecureLaunchTokenTemp", L"1001006949032");
+    set_if_missing(L"EAExternalSource", L"EA");
+    set_if_missing(L"ContentId", L"1026023");
+    set_if_missing(L"EAConnectionId", L"1026023");
+    set_if_missing(L"OPENSSL_ia32cap", L"~0x200000200000000");
+    set_if_missing(L"EALaunchOwner", L"EA");
+    set_if_missing(L"OriginSessionKey", L"71020304-0506-4708-890a-0b0c0d0e0f10");
+}
+
+void wait_for_ipc_ready(const std::wstring& pipe_name, DWORD max_wait_ms) {
+    const ULONGLONG deadline = GetTickCount64() + max_wait_ms;
+    std::string resp;
+    while (GetTickCount64() < deadline) {
+        if (send_ipc(pipe_name, R"({"jsonrpc":"2.0","id":1,"method":"ping","params":{}})", resp, 150)) {
+            return;
+        }
+        Sleep(50);
+    }
+}
+
 int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, const std::wstring& dll_path, DWORD delay_ms, bool early) {
     std::filesystem::path p(exe_path);
     if (!std::filesystem::exists(p)) {
         std::cerr << "[ERROR] Target executable not found: " << wide_to_utf8(exe_path) << "\n";
         return 1;
+    }
+
+    const std::wstring exe_name = p.filename().wstring();
+    const bool is_bf1_offline = iequals_w(exe_name, L"BF1OFFLINE.exe");
+    const bool bf1_robot_enabled = is_bf1_offline && is_manifest_mod_enabled(dll_path, "bf1-robot", false);
+    if (is_bf1_offline && !bf1_robot_enabled) {
+        ensure_offline_origin_env_defaults();
     }
 
     std::wstring cmdline = L"\"" + exe_path + L"\"";
@@ -351,13 +427,18 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
     }
     const int rc = cmd_attach(pid, dll_path);
     if (rc != 0 || !early) {
+        if (rc == 0) wait_for_ipc_ready(kDefaultPipe, 1500);
         return rc;
     }
 
-    // Some offline bootstrappers (e.g. BF1OFFLINE.exe + bf1bot.dll) relaunch a child process with
-    // inherited environment variables and exit the parent within ~1-3 seconds. Follow the child if spawned.
-    const std::wstring exe_name = p.filename().wstring();
-    for (int i = 0; i < 80; ++i) {
+    if (!bf1_robot_enabled) {
+        wait_for_ipc_ready(kDefaultPipe, 1500);
+        return 0;
+    }
+
+    // BF1OFFLINE.exe + bf1bot.dll relaunches a child process with inherited Origin/RTP environment
+    // variables and exits the parent bootstrapper process. Follow and attach to the child process.
+    for (int i = 0; i < 160; ++i) {
         const DWORD child_pid = find_child_process_by_parent(pid, exe_name);
         if (child_pid != 0) {
             std::cout << "[INFO] Detected relaunched child PID " << child_pid
@@ -368,13 +449,18 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
                 }
                 Sleep(10);
             }
-            return cmd_attach(child_pid, dll_path);
+            const int child_rc = cmd_attach(child_pid, dll_path);
+            if (child_rc == 0) {
+                wait_for_ipc_ready(kDefaultPipe, 1500);
+            }
+            return child_rc;
         }
-        if (!is_process_alive(pid) && i >= 20) {
+        if (!is_process_alive(pid) && i >= 30) {
             break;
         }
         Sleep(50);
     }
+    wait_for_ipc_ready(kDefaultPipe, 1500);
     return 0;
 }
 

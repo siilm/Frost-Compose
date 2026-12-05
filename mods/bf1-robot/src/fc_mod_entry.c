@@ -153,6 +153,39 @@ static bool is_legacy_dinput8_proxy_loaded(void) {
   return _wcsnicmp(di_path, sys_dir, sn) != 0;
 }
 
+static bool is_process_bootstrapped(void) {
+  WCHAR buf[64];
+  if (GetEnvironmentVariableW(L"BF1_PORT_BOOTSTRAPPED", buf, 64) > 0) return true;
+  if (GetEnvironmentVariableW(L"OriginSessionKey", buf, 64) > 0) return true;
+  return false;
+}
+
+static void suppress_bf1bot_console(HMODULE m) {
+  if (!m) return;
+  IMAGE_NT_HEADERS64 nt;
+  if (mapped_pe(m, &nt) && nt.OptionalHeader.SizeOfImage >= 0x71B1720u) {
+    // Arm bf1bot.dll's internal console_once atomic guard (RVA 0x71B171C) verified by EXPECT bytes
+    // at RVA 0x14E589 (`lock cmpxchg [rip+0x706318a], r12d; jne 0x14e701`) so AllocConsole is skipped.
+    static const unsigned char kExpectConsoleGuard[15] = {
+      0xF0, 0x44, 0x0F, 0xB1, 0x25, 0x8A, 0x31, 0x06, 0x07,
+      0x0F, 0x85, 0x69, 0x01, 0x00, 0x00
+    };
+    unsigned char cur[15];
+    if (read_exact((BYTE *)m + 0x14E589u, cur, sizeof(cur)) &&
+        memcmp(cur, kExpectConsoleGuard, sizeof(cur)) == 0) {
+      InterlockedExchange((volatile LONG *)((BYTE *)m + 0x71B171Cu), 1);
+      plog("suppressed bf1bot.dll AllocConsole banner window (console_once guard armed)");
+    }
+  }
+  IMAGE_NT_HEADERS64 host_nt;
+  HMODULE host_exe = GetModuleHandleW(NULL);
+  if (host_exe && mapped_pe(host_exe, &host_nt) &&
+      host_nt.OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI &&
+      GetConsoleWindow() != NULL) {
+    FreeConsole();
+  }
+}
+
 FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi *host) {
   if (!host) return FC_ERR_INVALID_ARG;
   if (host->struct_size < sizeof(FcHostApi)) return FC_ERR_BUFFER_TOO_SMALL;
@@ -174,6 +207,8 @@ FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi *host) {
   plog("=== Frost Compose mod attach: bf1-robot (Battlefield-Director v3.5-r2) ===");
   fc_log_msg("starting Battlefield-Director (pure FC mod mode, zero dinput8 proxy)");
 
+  const bool was_bootstrapped = is_process_bootstrapped();
+
   // 1. Check if bf1bot.dll is already loaded in the process
   HMODULE m = GetModuleHandleW(L"bf1bot.dll");
   if (m && m != g_self) {
@@ -182,6 +217,7 @@ FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi *host) {
       fc_log_msg("legacy dinput8.dll proxy already active; skipping duplicate patch install (delete game-dir dinput8.dll for pure FC mode)");
       return FC_OK;
     }
+    suppress_bf1bot_console(m);
     plog("detected already-loaded bf1bot.dll at %p", (void *)m);
     fc_log_msg("detected already-loaded bf1bot.dll; attaching Director patches & hooks");
   } else {
@@ -212,7 +248,14 @@ FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi *host) {
       fc_log_msg("LoadLibraryW(bf1bot.dll) failed");
       return FC_ERR_INTERNAL;
     }
-    fc_log_msg("loaded bf1bot.dll directly via Frost Compose mod loader");
+    suppress_bf1bot_console(m);
+    if (!was_bootstrapped) {
+      plog("bootstrapper parent process (pid=%lu): loaded bf1bot.dll for child relaunch; deferring patches to child",
+           GetCurrentProcessId());
+      fc_log_msg("bootstrapper parent process: loaded bf1bot.dll to relaunch offline child process");
+      return FC_OK;
+    }
+    fc_log_msg("loaded bf1bot.dll directly via Frost Compose mod loader (silent console)");
   }
 
   // Pin our DLL once we patch bf1bot.dll's code with near RX relay hooks so bf1bot.dll can never jump into unmapped pages.

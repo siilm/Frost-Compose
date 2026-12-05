@@ -55,6 +55,9 @@ private:
 
     bool load_mod(const std::wstring& path, std::string& out_name, std::string& out_err);
     bool unload_mod(const std::string& name, std::string& out_err);
+    bool is_mod_enabled_in_manifest(const std::string& target_id, bool default_enabled) const;
+    void ensure_offline_lsx_bootstrap();
+    void restore_offline_lsx_iat();
     void load_manifest_mods_for_stage(const std::string& target_stage);
     void load_local_mods_if_present();
 
@@ -65,6 +68,11 @@ private:
     std::atomic<bool>                initialized_{false};
     std::atomic<bool>                shutting_down_{false};
     std::atomic<bool>                unload_requested_{false};
+
+    uintptr_t                        lsx_connect_target_ = 0;
+    void*                            lsx_connect_trampoline_ = nullptr;
+    uint8_t                          lsx_connect_orig_bytes_[16]{};
+    size_t                           lsx_connect_stolen_len_ = 0;
 
     mutable std::mutex               state_mu_;
     fc::pe::ModuleFingerprint        host_fingerprint_;

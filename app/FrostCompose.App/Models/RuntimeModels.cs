@@ -14,6 +14,7 @@ public sealed class RuntimeStatusDto
     [JsonPropertyName("image_base")] public string ImageBase { get; set; } = "";
     [JsonPropertyName("size_of_image")] public string SizeOfImage { get; set; } = "";
     [JsonPropertyName("active_hooks")] public int ActiveHooks { get; set; }
+    [JsonPropertyName("loaded_mods")] public int LoadedMods { get; set; }
     [JsonPropertyName("rtti_probed")] public bool RttiProbed { get; set; }
     [JsonPropertyName("rtti_type_count")] public int RttiTypeCount { get; set; }
     [JsonPropertyName("log_path")] public string LogPath { get; set; } = "";
