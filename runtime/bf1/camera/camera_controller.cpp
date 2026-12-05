@@ -39,6 +39,10 @@ BOOL CALLBACK enum_windows_cb(HWND hwnd, LPARAM lparam) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid == ctx->pid && IsWindowVisible(hwnd)) {
+        const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ((ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) {
+            return TRUE;
+        }
         wchar_t cls[64]{};
         GetClassNameW(hwnd, cls, 64);
         if (_wcsicmp(cls, L"ConsoleWindowClass") == 0) {
