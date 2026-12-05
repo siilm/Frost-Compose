@@ -278,10 +278,11 @@ void RuntimeHost::initialize_worker() {
         world_composer_.init(fp_copy, &world_service_);
         asset_composer_.init(fp_copy, &world_service_);
 
-        // When injected early at process launch, GameRenderer may take a few seconds to materialize.
+        // When injected early at process launch, GameRenderer may take several seconds to materialize.
         bool camera_ready = false;
-        for (int attempt = 0; attempt < 180 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
-            if (camera_controller_.init(fp_copy, &world_service_, &ipc_server_.engine_queue())) {
+        for (int attempt = 0; attempt < 240 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
+            if (world_service_.get_game_renderer() != 0 &&
+                camera_controller_.init(fp_copy, &world_service_, &ipc_server_.engine_queue())) {
                 camera_ready = true;
                 break;
             }

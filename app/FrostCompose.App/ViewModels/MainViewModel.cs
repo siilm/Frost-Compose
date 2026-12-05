@@ -610,6 +610,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             AddLog("ERR", "请先选择有效的离线版 BF1OFFLINE.exe 路径");
             return;
         }
+        var bf1RobotMod = Mods.FirstOrDefault(m => string.Equals(m.Id, "bf1-robot", StringComparison.OrdinalIgnoreCase));
+        if (Path.GetFileName(GameExePath).Equals("BF1OFFLINE.exe", StringComparison.OrdinalIgnoreCase) &&
+            bf1RobotMod is { IsEnabled: false })
+        {
+            AddLog("WARN", "提示：BF1OFFLINE.exe 依赖 bf1-robot（bf1bot.dll + 2042LSX.dll）提供离线 Origin/LSX 引导；禁用该模组会导致 BF1OFFLINE.exe 在 dbdata.dll 阶段退出。如仅需关闭人机，可在模组配置中将 Bots 设为 0。");
+        }
         string modeDesc = LaunchEarlyInject ? "早期注入 --early" : $"延迟 {LaunchDelayMs}ms";
         AddLog("INFO", $"正在启动并注入: {GameExePath} ({modeDesc})");
         var res = await _launcher.LaunchAndInjectAsync(GameExePath, LaunchArgs, LaunchDelayMs, LaunchEarlyInject);

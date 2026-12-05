@@ -70,6 +70,36 @@ DWORD find_process_by_name(const std::wstring& name_or_path) {
     return pid;
 }
 
+DWORD find_child_process_by_parent(DWORD parent_pid, const std::wstring& exe_filename) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    DWORD found = 0;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ParentProcessID == parent_pid &&
+                pe.th32ProcessID != parent_pid &&
+                iequals_w(pe.szExeFile, exe_filename)) {
+                found = pe.th32ProcessID;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+bool is_process_alive(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    DWORD code = 0;
+    const bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+}
+
 HMODULE find_remote_module(DWORD pid, const std::wstring& dll_filename) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (snap == INVALID_HANDLE_VALUE) return nullptr;
@@ -319,7 +349,33 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
         std::cout << "[INFO] Launched PID " << pid << ", waiting " << delay_ms << "ms before attach...\n";
         Sleep(delay_ms);
     }
-    return cmd_attach(pid, dll_path);
+    const int rc = cmd_attach(pid, dll_path);
+    if (rc != 0 || !early) {
+        return rc;
+    }
+
+    // Some offline bootstrappers (e.g. BF1OFFLINE.exe + bf1bot.dll) relaunch a child process with
+    // inherited environment variables and exit the parent within ~1-3 seconds. Follow the child if spawned.
+    const std::wstring exe_name = p.filename().wstring();
+    for (int i = 0; i < 80; ++i) {
+        const DWORD child_pid = find_child_process_by_parent(pid, exe_name);
+        if (child_pid != 0) {
+            std::cout << "[INFO] Detected relaunched child PID " << child_pid
+                      << " (parent " << pid << "), waiting for kernel32.dll...\n";
+            for (int k = 0; k < 500; ++k) {
+                if (find_remote_module(child_pid, L"kernel32.dll") != nullptr) {
+                    break;
+                }
+                Sleep(10);
+            }
+            return cmd_attach(child_pid, dll_path);
+        }
+        if (!is_process_alive(pid) && i >= 20) {
+            break;
+        }
+        Sleep(50);
+    }
+    return 0;
 }
 
 int cmd_fingerprint(const std::wstring& file_path) {
