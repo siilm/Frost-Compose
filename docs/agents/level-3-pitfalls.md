@@ -16,3 +16,18 @@
 - **Symptom**: All classes report `is_class == false` and zero parsed fields despite valid `TypeInfo` pointers.
 - **Root Cause**: In BF1 Frostbite 3, `(m_Flags >> 4) & 0x1F` encodes `Class = 3` (not BF4's `2`, which is `ValueType/Message`), `m_Alignment` (`+0x18`) and `m_FieldCount` (`+0x1A`) are `uint16_t`, `m_CreateFunc` sits at `+0x28`, and `FieldInfoData* m_Fields` sits at `+0x30`.
 - **Fix / Rule**: Use `kBasicTypeClass = 3`, `RawTypeInfoData::field_count` (`uint16_t` at `+0x1A`), and `RawClassInfoData::fields_ptr` at `+0x30` (`sizeof == 0x38`).
+
+## 4. `SpatialEntity::vtable[25]` (`+0xC8`) is `ComputeBoundingBox` (`0x60` bytes), not `0x40`-byte `GetTransform`
+- **Symptom**: Calling `vtable[25](entity, &mat4)` with a 64-byte `Mat4` buffer causes an immediate stack corruption crash in BF1.
+- **Root Cause**: `vtable[25]` copies `0x60` bytes (`Mat4 transform` + `Vec4 aabb_min` + `Vec4 aabb_max`) via aligned `movaps` stores (`[rdx+0x00..0x50]`), overflowing a 64-byte `Mat4` by 32 bytes.
+- **Fix / Rule**: Always pass an `alignas(16)` `TransformAABB` buffer of at least `0x60` bytes (we allocate `0x80` bytes with a guard tail).
+
+## 5. `RenderView + 0x00` is local 1P camera-relative transform, not world space
+- **Symptom**: In first-person infantry gameplay, `RenderView + 0x00` reports eye-height local coordinates like `(-0.06, 1.56, -0.04)`, causing world raycasts to miss all geometry.
+- **Root Cause**: BF1 stores the true world-space camera transform at `RenderView + 0x40` (and `m_ViewMatrixInverse` at `+0x320`), whereas `+0x00` is camera-origin-relative in 1P.
+- **Fix / Rule**: Always read world-space camera pose from `RenderView + 0x40` (`kRvWorldTransform`), and update `+0x00`, `+0x40`, and `+0x320` together during FreeCam override.
+
+## 6. Overriding only `GameRenderer + 0x60` moves HUD icons but leaves the 3D scene bound to the soldier
+- **Symptom**: Enabling FreeCam moves 3D-to-2D HUD interaction icons (e.g., vehicle prompts), while the actual rendered 3D world remains locked to the first-person soldier view.
+- **Root Cause**: `GameRenderer` double-buffers `RenderView` (`GR + 0x60` -> `GR + 0x90` feeds UI/HUD, while `GR + 0x7720` -> `GR + 0x7750` feeds the 3D world GPU render thread via `RenderView::CopyToWorldView` at `.link` stub `0x140F72590`).
+- **Fix / Rule**: Hook `RenderView::CopyToWorldView` (`0x140F72590`) via `StubHook` and override both `GR + 0x60` and `GR + 0x7720` (`+0x00`, `+0x40`, zero `+0x80` origin, `+0x2A0`, `+0x2E0`, `+0x320`, `+0x460`).

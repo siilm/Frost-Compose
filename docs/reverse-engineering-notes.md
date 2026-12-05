@@ -24,9 +24,12 @@
 | 符号 / 概念 | 用途 | AOB 特征码（Mask） | 解析方式 | 当前 RVA（参考） | 状态 |
 |---|---|---|---|---|---|
 | `FirstTypeInfo` | 寒霜 RTTI 反射链表头 | 主：`48 8B 35 ? ? ? ? 48 8B C6 48 85 F6 0F 84 ? ? ? ? 45 33 E4`（`FirstTypeInfo_Walk`, RVA `0x366229`）<br>备：`48 8B 0D ? ? ? ? 31 C0 48 85 C9 74 0D 66 90 48 8B 49 08 FF C0`（`FirstTypeInfo_Count`, RVA `0x48324E0`） | RIP-relative `disp_offset=3, instr_size=7`，解引用得头节点 | `0x3767488`（链头 `PartyEvent` @ `0x143F3F390`） | **已实测验证（唯一命中，14,473 类型）** |
-| `ClientGameContext` | 客户端全局上下文根单例 | `[TBD]` | RIP-relative 指针 | `[TBD]` | `[待实测验证]` |
-| `GameRenderer` | 渲染器单例（含 `RenderView`） | `[TBD]` | RIP-relative 指针 | `[TBD]` | `[待实测验证]` |
-| `DxRenderer` | DX11 SwapChain / 渲染后端（可选调试覆盖） | `[TBD]` | RIP-relative 指针 | `[TBD]` | `[待实测验证]` |
+| `ClientGameContext` | 客户端全局上下文根单例 | `48 8B 05 ? ? ? ? 48 85 C0 48 8D 48 08 75 03 49 8B CF E8`（RVA `0x2F0DDE`） | RIP-relative `disp=3, size=7` | `0x39C92E0` | **已实测验证（唯一命中）** |
+| `ClientGameWorld` | 客户端世界 / 物理射线根单例 | `48 8B 0D ? ? ? ? E8 ? ? ? ? 4D 89 AE A0 03 00 00 41 C7 86 68 03`（RVA `0x675F8E`） | RIP-relative `disp=3, size=7` | `0x37F7740` | **已实测验证（唯一命中）** |
+| `GameRenderer` | 渲染器单例（含 `RenderView`） | `48 8B 0D ? ? ? ? 48 8B 01 FF 90 A0 00 00 00 48 8D 98 60 04 00 00`（RVA `0x151FCF7`） | RIP-relative `disp=3, size=7` | `0x39E6D08` | **已实测验证（唯一命中）** |
+| `DxRenderer` | DX11 SwapChain / 屏幕分辨率与渲染后端 | `4C 8B 0D ? ? ? ? 45 33 C0 49 8B 89 28 08 00 00 49 2B 89 20 08 00 00`（RVA `0xBEACEA`） | RIP-relative `disp=3, size=7` | `0x39E75F8` | **已实测验证（唯一命中）** |
+| `EntityIterator::Next` | 原生实体迭代函数（自动解 `ObfuscationMgr`） | `48 89 4C 24 38 48 8D 4C 24 30 4C 89 64 24 48 48 89 44 24 40 44 88 64 24 50 E8 ? ? ? ? 48 8B F0 48 85 C0 0F 84 3C 01 00 00`（RVA `0x1662376`） | RIP-relative `CALL` `disp=26, size=30` | `0x1521300` | **已实测验证（唯一命中）** |
+| `RenderView::CopyToWorldView` | 3D 世界主渲染线程双缓冲视口拷贝入口（FreeCam 真正 3D 接管点） | `00 00 48 81 C1 E0 00 00 00 48 8D 95 40 01 00 00 E8 ? ? ? ? 49 8B 04 24 49 8B 8C 06 70 31 00 00 48 81 C1`（RVA `0xAB8BB8`） | RIP-relative `CALL` `disp=17, size=21` 得 `.link` `E9` 跳转桩 | `0xF72590`（本体 `0x6966470`） | **已实测验证（唯一命中，每帧拦截 3D 视口拷贝）** |
 | `EntityFactory` / `CreateEntity` | 关卡/蓝图实体实例化入口 | `[TBD]` | 函数入口 Hook | `[TBD]` | `[待实测验证]` |
 | `ResourceManager` / VFS Hook | 资产与 SuperBundle/CAS 挂载入口 | `[TBD]` | 待 M3-L2 探查 | `[TBD]` | `[待实测验证]` |
 
@@ -87,18 +90,32 @@ ClientGameContext::GetInstance()
         └── m_Players (ClientPlayer 列表 -> 关联 ClientSoldierEntity / ClientVehicleEntity)
 ```
 
-### 4.2 重点观测目标类（待 M1 核验字段偏移）
-1. **`ClientSoldierEntity`（步兵实体）**：
-   - 世界变换 / 位置（`GetTransform` 虚函数或 `ClientSoldierPrediction` 位置字段） -> `[TBD]`
-   - 血量组件（`HealthComponent`：`m_Health` / `m_MaxHealth`） -> `[TBD]`
-   - 姿态（站/蹲/趴）、朝向（Yaw/Pitch）、速度矢量 -> `[TBD]`
-   - 当前手持武器组件（`ClientSoldierWeaponsComponent`） -> `[TBD]`
-2. **`ClientVehicleEntity`（载具实体）**：
-   - 世界变换与包围盒（`ComputeBoundingBox` / `GetTransform`） -> `[TBD]`
-   - `VehicleEntityData`（载具资产名/类型）、血量、乘员/阵营 -> `[TBD]`
-3. **`IPhysicsRayCaster::PhysicsRayQuery`**：
-   - 调用约定（x64 `__fastcall`）、输入参数（起点 `Vec4`、终点 `Vec4`、输出 `RayCastHit`、碰撞过滤标志 `CheckDetailMesh` / `DontCheckWater` 等） -> `[TBD]`
-   - 线程安全要求：**必须确认仅在游戏安全帧/主线程调用**，避免在外部 IPC 线程直接调用引发 Havok 锁死或崩溃。
+### 4.2 已在 M1 主菜单实测确认的世界 / 物理 / 相机偏移
+- `ClientGameContext`：`+0x28 GameTime*`、`+0x30 ClientLevel*`、`+0x68 ClientPlayerManager*`
+- `ClientLevel`：`+0x28 const char* m_LevelName`（主菜单实测 `"Levels/Frontend/Frontend"`）、`+0xB8 HavokPhysicsManager*`、`+0xC0 WorldRenderModule*`
+- `ClientGameWorld`：`+0x28 int32_t m_WorldId`（客户端为 `0`）、`+0x30 IPhysicsRayCaster` 子对象、`+0x50 HavokPhysicsManager*`
+  - `GetEntityList(ClassInfo*, GameWorld*)` 实测公式：`ClassInfo + ((m_WorldId + 3) << 5)`（`m_WorldId=0` 时为 `ClassInfo + 0x60`）；BF1 实体链节点采用 `ObfuscationMgr`（Bit 63 标记加密指针），调用原生 `EntityIterator::Next` 可直接解密并遍历。
+- `IPhysicsRayCaster`（`ClientGameWorld + 0x30`）：
+  - **`vtable[1]`（`+0x08`）** = `bool __fastcall PhysicsRayQuery(const char* id, const Vec4* from, const Vec4* to, RayCastHit* hit, int32_t flags, void* excluded)`（实测已在引擎帧钩子线程零崩溃执行；注意 `vtable[0]` 不是 `PhysicsRayQuery`）。
+  - `RayCastHit`：`+0x00 position (Vec4)`、`+0x10 normal (Vec4)`、`+0x20 rigid_body`、`+0x28 material`、`+0x38 lambda`。
+- `GameRenderer`：`+0x60 RenderView*`，`vtable[8]`（`+0x40`）为每帧渲染入口（实测已通过 `VTableHook` 零冲突挂接与卸载，1,813 帧无崩溃）；`RenderView`：`+0x00`/`+0x40 m_Transform`、`+0xE8 m_FovY (rad)`、`+0xEC m_NearPlane`、`+0xF0 m_FarPlane`、`+0x2A0 m_ViewMatrix`、`+0x2E0 m_ViewMatrixTranspose`、`+0x420 m_ProjMatrix`、`+0x460 m_ViewProj`。
+- `Dx11Renderer`：`+0x820 Dx11Screen*`（`+0x258 uint32 width, height`、`+0x278 IDXGISwapChain*`）。
+
+### 4.3 已在 M1 局内（`MP_Amiens`）实测核验的实体与相机偏移
+- **`RenderView` 世界空间相机**：`+0x00` 在第一人称下为局部眼高偏移（如 `(-0.06, 1.56, -0.04)`），**`+0x40`（`kRvWorldTransform`）与 `+0x320`（`m_ViewMatrixInverse`）** 才是真实世界坐标矩阵（实测 `(223.705, 65.561, 123.830)`）。
+- **`SpatialEntity` 通用空间接口**：
+  - `+0x30`：`EntityData* m_pData`（实测 `SoldierEntityData` / `VehicleEntityData` / `StaticModelEntityData`）
+  - **`vtable[25]`（`+0xC8`）**：`void __fastcall ComputeBoundingBox(TransformAABB* out)` — 使用 `movaps` 写入 **`0x60` 字节**（`+0x00..0x3F Mat4 transform`、`+0x40 Vec4 aabb_min`、`+0x50 Vec4 aabb_max`），调用方缓冲区必须 16 字节对齐且 `>= 0x60` 字节。
+- **`ClientSoldierEntity`（步兵实体）**：
+  - `+0x1D0`：`HealthComponent*`（`+0x20 float m_Health`，`+0x24 float m_MaxHealth`，实测 `100.0 / 100.0`）
+  - `+0x960..0x99F`：内联 4x4 世界变换矩阵（`+0x990` / `+0x7E0` 为脚底世界坐标）
+- **`ClientVehicleEntity`（载具实体）**：
+  - `+0x1D0`：`HealthComponent*`（`+0x40 float m_VehicleHealth`，实测 `1000.0`）
+  - `VehicleEntityData + 0x1D8`：`const char*` 载具资产路径（实测 `'Gameplay/Vehicles/GER_Ehrhardt_EV4/GER_Ehrhardt_EV4'`），`+0x2F8` 为本地化名 ID（`'ID_P_VNAME_EHRHARDT'`）
+- **`IPhysicsRayCaster::PhysicsRayQuery`（`vtable[1]`）**：
+  - 局内准星射线实测命中装甲车：`hit=true`, `distance=2.5566m`, `hit_pos=[221.2014, 65.5376, 123.2008]`, `hit_normal=[0.9775, 0.1853, 0.1006]`。
+  - `RayCastHit` 实测布局：`+0x00 position (Vec4)`、`+0x10 normal (Vec4)`、`+0x20 MaterialDecl (u64)`、`+0x28 part (u32)` / `+0x2C bone (i32)`、`+0x30 float lambda`（`0.005113 * 500m = 2.5566m`）。
+- **FreeCam 实机 3D 接管点**：BF1 `GameRenderer` 采用双缓冲视口（`GR + 0x60` 指向 `GR + 0x90` 用于 UI/HUD 投影，`GR + 0x7720` 指向 `GR + 0x7750` 用于 3D 世界渲染线程）。通过 `StubHook` 挂接 `RenderView::CopyToWorldView`（`.link` `E9` 桩 `0x140F72590`，由 `GameRenderer` 渲染循环 `0x14695EFCD` 每帧调用）并同步覆写 `GR + 0x60` 与 `GR + 0x7720`，实测每帧同时拦截 `0x40FB3C80 -> 0x40FBB340` 等全部 3D 世界视口拷贝。
 
 ---
 

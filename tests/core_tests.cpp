@@ -6,6 +6,7 @@
 #include "core/memory.hpp"
 #include "core/pattern_scanner.hpp"
 #include "core/pe_info.hpp"
+#include "core/vtable_hook.hpp"
 
 #include <windows.h>
 
@@ -344,6 +345,103 @@ void test_synthetic_bf1_rtti_probe() {
     VirtualFree(arena, 0, MEM_RELEASE);
 }
 
+static int g_vt_orig_calls = 0;
+static int g_vt_detour_calls = 0;
+static fc::hook::VTableHook* g_vt_test_hook = nullptr;
+
+static int __fastcall vt_dummy_orig(void* /*self*/, int x) {
+    ++g_vt_orig_calls;
+    return x + 10;
+}
+
+static int __fastcall vt_dummy_detour(void* self, int x) {
+    fc::hook::VTableHook::ScopedCall guard(*g_vt_test_hook);
+    ++g_vt_detour_calls;
+    auto orig = g_vt_test_hook->original<int(__fastcall*)(void*, int)>();
+    return orig(self, x) * 2;
+}
+
+void test_vtable_hook() {
+    g_vt_orig_calls = 0;
+    g_vt_detour_calls = 0;
+    void* fake_vtable[4] = {
+        reinterpret_cast<void*>(&vt_dummy_orig),
+        reinterpret_cast<void*>(&vt_dummy_orig),
+        nullptr,
+        nullptr
+    };
+
+    fc::hook::VTableHook vh;
+    g_vt_test_hook = &vh;
+
+    // EXPECT out-of-range check must fail closed
+    EXPECT_TRUE(!vh.install("bad_range", reinterpret_cast<uintptr_t>(fake_vtable), 1,
+                            reinterpret_cast<void*>(&vt_dummy_detour), 0x10000, 0x1000));
+    EXPECT_TRUE(!vh.is_installed());
+
+    // Valid install
+    EXPECT_TRUE(vh.install("good_slot", reinterpret_cast<uintptr_t>(fake_vtable), 1,
+                           reinterpret_cast<void*>(&vt_dummy_detour)));
+    EXPECT_TRUE(vh.is_installed());
+
+    auto fn = reinterpret_cast<int(__fastcall*)(void*, int)>(fake_vtable[1]);
+    EXPECT_TRUE(fn(nullptr, 5) == 30); // (5 + 10) * 2
+    EXPECT_TRUE(g_vt_detour_calls == 1 && g_vt_orig_calls == 1);
+
+    // Uninstall restores original pointer cleanly
+    vh.uninstall();
+    EXPECT_TRUE(!vh.is_installed());
+    EXPECT_TRUE(fake_vtable[1] == reinterpret_cast<void*>(&vt_dummy_orig));
+    fn = reinterpret_cast<int(__fastcall*)(void*, int)>(fake_vtable[1]);
+    EXPECT_TRUE(fn(nullptr, 5) == 15);
+    g_vt_test_hook = nullptr;
+}
+
+static fc::hook::StubHook* g_stub_test_hook = nullptr;
+static int __fastcall stub_orig_target(int x) { return x + 7; }
+static int __fastcall stub_detour_fn(int x) {
+    fc::hook::StubHook::ScopedCall guard(*g_stub_test_hook);
+    auto orig = g_stub_test_hook->original<int(__fastcall*)(int)>();
+    return orig(x) * 3;
+}
+
+void test_stub_hook() {
+    // Allocate RWX page containing a synthetic `E9 rel32` + 0xCC-padded stub and a nearby target thunk
+    uint8_t* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    EXPECT_TRUE(page != nullptr);
+    std::memset(page, 0xCC, 4096);
+
+    // Put absolute jump to stub_orig_target at page + 0x100
+    uint8_t* target_thunk = page + 0x100;
+    target_thunk[0] = 0xFF;
+    target_thunk[1] = 0x25;
+    std::memset(target_thunk + 2, 0, 4);
+    uint64_t orig_va = reinterpret_cast<uint64_t>(&stub_orig_target);
+    std::memcpy(target_thunk + 6, &orig_va, 8);
+
+    // Put `E9 rel32` stub at page + 0x00 jumping to target_thunk (+0x100)
+    page[0] = 0xE9;
+    int32_t rel = static_cast<int32_t>((page + 0x100) - (page + 5));
+    std::memcpy(page + 1, &rel, 4);
+    FlushInstructionCache(GetCurrentProcess(), page, 4096);
+
+    auto call_stub = reinterpret_cast<int(__fastcall*)(int)>(page);
+    EXPECT_TRUE(call_stub(3) == 10);
+
+    fc::hook::StubHook sh;
+    g_stub_test_hook = &sh;
+    EXPECT_TRUE(sh.install("test_stub", reinterpret_cast<uintptr_t>(page), reinterpret_cast<void*>(&stub_detour_fn)));
+    EXPECT_TRUE(sh.is_installed());
+    EXPECT_TRUE(call_stub(3) == 30); // (3 + 7) * 3
+
+    sh.uninstall();
+    EXPECT_TRUE(!sh.is_installed());
+    EXPECT_TRUE(call_stub(3) == 10); // Original bytes cleanly restored
+    g_stub_test_hook = nullptr;
+
+    VirtualFree(page, 0, MEM_RELEASE);
+}
+
 } // namespace
 
 int main() {
@@ -354,6 +452,8 @@ int main() {
         {"pe_fingerprint", test_pe_fingerprint},
         {"pattern_scanner", test_pattern_scanner},
         {"hook_hub", test_hook_hub},
+        {"vtable_hook", test_vtable_hook},
+        {"stub_hook", test_stub_hook},
         {"ipc_server", test_ipc_server},
         {"synthetic_bf1_rtti_probe", test_synthetic_bf1_rtti_probe}
     };

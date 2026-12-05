@@ -185,7 +185,7 @@ inline bool parse_rpc_request(std::string_view payload, RpcRequest& out) {
     return has_method;
 }
 
-inline bool extract_string_param(std::string_view params_json, std::string_view key_name, std::string& out_val) {
+inline bool extract_raw_param(std::string_view params_json, std::string_view key_name, std::string& out_raw) {
     size_t i = 0;
     detail::skip_ws(params_json, i);
     if (i >= params_json.size() || params_json[i] != '{') return false;
@@ -201,8 +201,8 @@ inline bool extract_string_param(std::string_view params_json, std::string_view 
         std::string val_raw;
         if (!detail::skip_value(params_json, i, val_raw)) return false;
         if (key == key_name) {
-            size_t vi = 0;
-            return detail::parse_string(val_raw, vi, out_val);
+            out_raw = std::move(val_raw);
+            return true;
         }
         detail::skip_ws(params_json, i);
         if (i < params_json.size() && params_json[i] == ',') {
@@ -212,6 +212,31 @@ inline bool extract_string_param(std::string_view params_json, std::string_view 
         }
     }
     return false;
+}
+
+inline bool extract_string_param(std::string_view params_json, std::string_view key_name, std::string& out_val) {
+    std::string raw;
+    if (!extract_raw_param(params_json, key_name, raw)) return false;
+    size_t vi = 0;
+    return detail::parse_string(raw, vi, out_val);
+}
+
+inline bool extract_bool_param(std::string_view params_json, std::string_view key_name, bool& out_val) {
+    std::string raw;
+    if (!extract_raw_param(params_json, key_name, raw)) return false;
+    if (raw == "true")  { out_val = true; return true; }
+    if (raw == "false") { out_val = false; return true; }
+    return false;
+}
+
+inline bool extract_double_param(std::string_view params_json, std::string_view key_name, double& out_val) {
+    std::string raw;
+    if (!extract_raw_param(params_json, key_name, raw)) return false;
+    char* end = nullptr;
+    const double v = std::strtod(raw.c_str(), &end);
+    if (end == raw.c_str() || *end != '\0') return false;
+    out_val = v;
+    return true;
 }
 
 inline std::string make_rpc_ok(std::string_view id_raw, std::string_view result_json) {

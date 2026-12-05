@@ -9,7 +9,7 @@
 | 阶段 | 核心主题 | 验证的框架能力 | 状态 |
 |---|---|---|---|
 | **M0** | 仓库骨架、安全注入与 RTTI 反射 | 零冲突载入、日志/SEH 保护、`FirstTypeInfo` 全量导出 | 已完成（实机验证通过） |
-| **M1** | 世界实体观测与相机接管 | 人物/载具位置与状态实时读取、FreeCam 矩阵与输入接管、射线拾取 | 待启动 |
+| **M1** | 世界实体观测与相机接管 | 人物/载具位置与状态实时读取、FreeCam 矩阵与输入接管、射线拾取 | 已完成（局内实机验证通过） |
 | **M2** | 地图组件删除与替换 | `EntityFactory` / `StaticModelGroup` 拦截、视觉与物理碰撞同步删改 | 待启动 |
 | **M3** | 人物 / 枪械模型替换 | L1 游戏内资产引用重定向 → L2 外部资产包 VFS 挂载探查 | 待启动 |
 | **M4** | **后置工程化阶段** | `.NET 10 WPF` GUI、第一方 Mod 拆分、Mod 编写文档与公开 SDK | 显式后置 |
@@ -56,9 +56,9 @@
    - 定位并封装 `IPhysicsRayCaster::PhysicsRayQuery`，验证从相机中心发射射线能返回精确 3D 命中坐标与被命中实体指针/类型名。
 
 ### 验收标准（Exit Criteria）
-- [ ] 在局内可通过诊断命令或 IPC 实时拉取全部人物与载具的坐标、血量、阵营与状态，切图后自动重建上下文不崩溃。
-- [ ] 可随时快捷键开关 FreeCam，自由飞行、调速、改 FOV，退出后无缝回到角色视角。
-- [ ] FreeCam 准星指向任意地面、载具、士兵或静态建筑时，能准确打印命中坐标与对象 `TypeInfo` / `EntityData` 标识。
+- [x] 在局内可通过诊断命令或 IPC 实时拉取全部人物与载具的坐标、血量、状态与资产名（实测 `MP_Amiens` `ClientSoldierEntity` / `ClientVehicleEntity` / `ClientStaticModelEntity` 精确 3D 坐标与血量，零崩溃）。
+- [x] 可随时快捷键（`Insert`）或 IPC 开关相机接管，自由飞行、调速、无边界 360° 视角与改 FOV（框架层仅保留 `RenderView::CopyToWorldView` `StubHook` + `FcHostApi` 相机/输入原语；实验 FreeCam 已抽离为独立 C-ABI 模组置于 gitignored 的 `tools/local/local_mods/`），退出后无缝回到角色视角。
+- [x] 准星射线（`IPhysicsRayCaster::vtable[1]`）在引擎帧线程准确返回 3D 命中坐标、法线与距离（实测命中 2.56m 处德军装甲车）。
 
 ---
 

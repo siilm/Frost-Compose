@@ -1,6 +1,8 @@
 #pragma once
 
+#include "bf1/camera/camera_controller.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
+#include "bf1/world/world_service.hpp"
 #include "core/hook_hub.hpp"
 #include "core/ipc_server.hpp"
 #include "core/pe_info.hpp"
@@ -11,8 +13,16 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace fc {
+
+struct LoadedMod {
+    std::string     name;
+    std::wstring    path;
+    HMODULE         handle = nullptr;
+    FcModShutdownFn shutdown_fn = nullptr;
+};
 
 class RuntimeHost {
 public:
@@ -24,6 +34,8 @@ public:
     FcResult get_runtime_info(FcRuntimeInfo* out_info);
     FcResult request_async_unload();
 
+    fc::bf1::camera::CameraController& camera_controller() noexcept { return camera_controller_; }
+
 private:
     RuntimeHost() = default;
     ~RuntimeHost() = default;
@@ -34,22 +46,33 @@ private:
     void initialize_worker();
     void shutdown_internal();
     void register_ipc_methods();
+    void init_host_api();
+
+    bool load_mod(const std::wstring& path, std::string& out_name, std::string& out_err);
+    bool unload_mod(const std::string& name, std::string& out_err);
+    void load_local_mods_if_present();
 
     std::wstring resolve_runtime_dir() const;
 
-    HMODULE                     self_module_ = nullptr;
-    std::wstring                runtime_dir_;
-    std::atomic<bool>           initialized_{false};
-    std::atomic<bool>           shutting_down_{false};
-    std::atomic<bool>           unload_requested_{false};
+    HMODULE                          self_module_ = nullptr;
+    std::wstring                     runtime_dir_;
+    std::atomic<bool>                initialized_{false};
+    std::atomic<bool>                shutting_down_{false};
+    std::atomic<bool>                unload_requested_{false};
 
-    mutable std::mutex          state_mu_;
-    fc::pe::ModuleFingerprint   host_fingerprint_;
-    fc::bf1::rtti::TypeInfoCatalog rtti_catalog_;
-    bool                        rtti_probed_ = false;
+    mutable std::mutex               state_mu_;
+    fc::pe::ModuleFingerprint        host_fingerprint_;
+    fc::bf1::rtti::TypeInfoCatalog   rtti_catalog_;
+    bool                             rtti_probed_ = false;
 
-    fc::hook::HookHub           hook_hub_;
-    fc::ipc::PipeServer         ipc_server_;
+    mutable std::mutex               mods_mu_;
+    std::vector<LoadedMod>           loaded_mods_;
+    FcHostApi                        host_api_{};
+
+    fc::hook::HookHub                hook_hub_;
+    fc::ipc::PipeServer              ipc_server_;
+    fc::bf1::world::WorldService     world_service_;
+    fc::bf1::camera::CameraController camera_controller_;
 };
 
 } // namespace fc

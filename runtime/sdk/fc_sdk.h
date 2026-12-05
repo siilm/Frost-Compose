@@ -9,9 +9,9 @@ extern "C" {
 #endif
 
 /*
- * Frost Compose C ABI Boundary (M0 Foundation Stub)
- * Pure C11 compatible; zero C++ STL, zero internal engine headers.
- * Full public mod-authoring API surface is intentionally deferred to M4.
+ * Frost Compose C ABI Boundary (M1 Core Engine Primitives)
+ * Pure C11 compatible; zero C++ STL, zero internal core/bf1 headers.
+ * External/local mods (e.g. tools/local/local_mods) depend ONLY on this header.
  */
 
 #define FC_SDK_ABI_VERSION 1u
@@ -45,14 +45,50 @@ typedef struct FcRuntimeInfo {
     char     version[32];
 } FcRuntimeInfo;
 
+/* Value-type 3D camera pose crossing the C ABI boundary */
+typedef struct FcCameraPose {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    float    pos[3];
+    float    right[3];
+    float    up[3];
+    float    forward[3];
+    float    fov_deg;
+    uint32_t valid;
+} FcCameraPose;
+
+/* Engine-thread per-frame callback (invoked on GameRenderer frame hook). */
+typedef void (*FcFrameCallback)(float dt_seconds, void* user_data);
+
+/* Host service table passed to external/local C-ABI mod DLLs at fc_mod_init(). */
+typedef struct FcHostApi {
+    uint32_t struct_size;
+    uint32_t abi_version;
+
+    void     (*log_info)(const char* mod_name, const char* message);
+
+    /* Camera & reversible input suppression primitives */
+    FcResult (*get_camera_pose)(FcCameraPose* out_pose);
+    FcResult (*set_camera_override)(const FcCameraPose* pose);
+    FcResult (*clear_camera_override)(void);
+    FcResult (*set_input_suppressed)(uint32_t suppressed);
+    uint32_t (*is_camera_override_active)(void);
+
+    /* Engine-thread frame callback registration (returns non-zero callback id, 0 on error) */
+    uint64_t (*register_frame_callback)(FcFrameCallback fn, void* user_data);
+    FcResult (*unregister_frame_callback)(uint64_t callback_id);
+} FcHostApi;
+
 #if defined(_WIN32)
   #if defined(FC_RUNTIME_EXPORTS)
     #define FC_API __declspec(dllexport)
   #else
     #define FC_API __declspec(dllimport)
   #endif
+  #define FC_MOD_EXPORT __declspec(dllexport)
 #else
   #define FC_API
+  #define FC_MOD_EXPORT
 #endif
 
 /* Query runtime status across C ABI (out_info->struct_size must be set by caller). */
@@ -60,6 +96,10 @@ FC_API FcResult fc_runtime_get_info(FcRuntimeInfo* out_info);
 
 /* Request clean asynchronous unload of fc_runtime.dll. */
 FC_API FcResult fc_runtime_request_unload(void);
+
+/* Entry points implemented by external/local C-ABI mod DLLs */
+typedef FcResult (*FcModInitFn)(const FcHostApi* host);
+typedef void     (*FcModShutdownFn)(void);
 
 #ifdef __cplusplus
 }

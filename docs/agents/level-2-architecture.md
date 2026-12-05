@@ -31,13 +31,13 @@ app/            -> [DEFERRED] .NET 10 (net10.0-windows) WPF; communicates ONLY v
 - Scan executable sections of the target module (`bf1.exe`) using IDA-style masked byte patterns (`48 8B 05 ? ? ? ?`).
 - Require **unique match** (match count == 1) by default. Ambiguous matches (count > 1) or misses (count == 0) must fail closed, log the pattern name and count, and disable only the dependent subsystem rather than writing to an invalid address.
 
-### 2.2 Hook Hub (Chained Detours)
-- Engine hooks are owned centrally by `HookHub`, never installed ad-hoc by multiple subsystems on the same target address.
+### 2.2 Hook Hub, VTableHook & StubHook
+- Engine hooks are owned centrally by `HookHub` or typed primitives (`VTableHook`, `StubHook`), never installed ad-hoc by multiple subsystems on the same target address.
 - Installation must perform:
-  1. Address & alignment validation;
-  2. Prologue / expected-byte check (`EXPECT`) when patching inline call sites;
-  3. Atomic registration of priority-ordered callbacks (`int priority`, lower runs earlier).
-- Every hook must support clean uninstallation in reverse order during `DLL_PROCESS_DETACH` / manual unload, waiting for in-flight hook invocations to drain before freeing trampolines.
+  1. Address & alignment validation (plus module-bounds validation for `VTableHook`);
+  2. Prologue / expected-byte check (`EXPECT`) when patching inline call sites or `.link` `E9` stubs (`StubHook`);
+  3. Atomic registration / slot swap (`InterlockedExchangePointer`) with in-flight `ScopedCall` reference counting.
+- Every hook must support clean uninstallation in reverse order during `DLL_PROCESS_DETACH` / manual unload, waiting for in-flight hook invocations to drain before freeing trampolines or unloading external mod DLLs.
 
 ### 2.3 Memory Safety & Logging
 - Wrap untrusted game pointer reads in a dedicated SEH helper (`fc::mem::safe_read<T>`) that validates canonical user-mode x64 address bounds before dereferencing.
@@ -62,9 +62,11 @@ app/            -> [DEFERRED] .NET 10 (net10.0-windows) WPF; communicates ONLY v
    - Resolves `ClientGameContext` -> `ClientLevel` -> `GameWorld` dynamically on each tick; gracefully handles null pointers during menus, map transitions, and round resets.
    - Exposes value-type snapshots (`FcEntitySnapshot`: id, type name, team, health, world transform 4x4, velocity, flags) so consumers never hold raw `Entity*` across frames.
    - Wraps `IPhysicsRayCaster::PhysicsRayQuery` strictly for game-thread callers.
-3. **`camera/` (Camera & Input Override)**
-   - Hooks camera update after game logic computes the default transform and before scene submission.
-   - Input suppression must be scoped and reversible (suppress soldier movement/fire inputs while FreeCam is active; always release on toggle-off, map unload, or focus loss).
+3. **`camera/` (Camera Override, Frame-Tick & Input Suppression Primitives)**
+   - Exposes pure framework primitives ONLY (zero mod-specific keybinds or flight controls): `get_current_camera_pose`, `set_camera_override`, `clear_camera_override`, `set_input_suppressed`, and engine-thread `register_frame_callback`.
+   - Hooks `GameRenderer::vtable[8]` (draining `EngineCommandQueue` & mod frame callbacks) and `RenderView::CopyToWorldView` (`StubHook`) so overrides apply uniformly to both UI/HUD (`GR+0x60`) and 3D World GPU views (`GR+0x7720`).
+   - Input suppression (`WndProc` subclassing) is scoped and reversible (auto-released on level transition, mod unload, or runtime detach).
+   - Experimental/local mods (such as local FreeCam) live outside the tracked framework in gitignored `tools/local/local_mods/` and consume `FcHostApi` exclusively through `runtime/sdk/fc_sdk.h`.
 4. **`factory/` (World Composition / Entity Interception)**
    - Intercepts entity creation (`EntityFactory` / `SubWorldData`) and `StaticModelGroupEntityData` instance loading against declarative match rules (blueprint/type name + spatial bounds).
    - **Physics parity rule**: Deleting a map component must suppress or remove its corresponding Havok collision body/instance as well as its visual mesh; never leave invisible collision walls.
@@ -79,9 +81,10 @@ app/            -> [DEFERRED] .NET 10 (net10.0-windows) WPF; communicates ONLY v
 
 - Pure C11 compatible (`#ifdef __cplusplus extern "C" { #endif`).
 - Every exported table and struct begins with `uint32_t struct_size;` and `uint32_t abi_version;`.
-- All engine objects crossing the boundary use opaque typed handles (`typedef struct FcEntityHandle* FcEntity;`) or plain POD structs—never C++ classes, `std::string`, `std::vector`, or compiler-specific allocator ownership.
+- All engine objects crossing the boundary use opaque typed handles (`typedef struct FcEntityHandle* FcEntity;`) or plain POD structs (`FcRuntimeInfo`, `FcCameraPose`, `FcHostApi`)—never C++ classes, `std::string`, `std::vector`, or compiler-specific allocator ownership.
 - Every function returns an explicit `FcResult` status enum (`FC_OK = 0`, negative error codes).
-- Full public API surface and authoring docs remain **deferred** until `M0`–`M3` engine contracts stabilize.
+- External/local C-ABI mod DLLs export `fc_mod_init(const FcHostApi* host)` and `fc_mod_shutdown(void)`, loaded via `RuntimeHost` (`load_mod` / `unload_mod` / `list_mods`, plus optional auto-discovery from gitignored `tools/local/local_mods/*.dll`). On shutdown, `fc_mod_shutdown()` runs before engine hooks drain and before `FreeLibrary()`.
+- Full public API surface, committed first-party `mods/`, and authoring docs remain **deferred** until `M0`–`M3` engine contracts stabilize.
 
 ---
 
