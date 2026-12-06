@@ -1,8 +1,8 @@
 # Frost Compose — 模组框架设计架构（BF1）
 
-> **状态**：架构设计初稿（实验阶段前地基规范）  
+> **状态**：核心底座（M0–M3 + 桌面控制台）已就绪，现进入统一模组形态与冲突检测架构定型阶段  
 > **目标游戏**：Battlefield 1（《战地 1》，Windows x64，寒霜 3 引擎）  
-> **核心理念**：面向 BF1 的通用组合式（Composable）模组框架，严格保持引擎原生抽象，不背负既有模组的历史包袱。
+> **核心理念**：面向 BF1 的通用组合式（Composable）模组框架，严格保持框架与具体 Mod 的仓库解耦，不背负既有模组的历史包袱。
 
 ---
 
@@ -18,14 +18,11 @@
 3. **地图组件删除与替换**：支持在关卡加载/实体实例化阶段，按声明式规则删除或替换地图组件（含物理碰撞同步处理）。
 4. **人物 / 枪械模型替换**：支持游戏内已有模型资产的声明式重定向（L1），并预留外部编译资产包 / VFS 挂载能力（L2）。
 
-### 1.3 非目标与显式后置项
+### 1.3 非目标与显式仓库边界
 - **不扩展到其他寒霜游戏**：只针对 BF1 优化，不为多游戏抽象付出不必要的复杂度代价。
-- **不与既有模组耦合**：不依赖 `Battlefield-Director` 或 `bf1bot.dll`；不从现有 Mod 代码上“长出来”。
-- **不重复造 Frosty Editor**：不自研 FBX/glTF → Frostbite Mesh/Shader 编译器，外部模型走资产包挂载桥接。
-- **以下工作严格后置至框架地基验证通过后启动**：
-  - 桌面 GUI 设计与施工（`app/`）
-  - 第一方实验 Mod 工程化封装（`mods/`）
-  - 面向外部开发者的 Mod 编写指南与公开 API 手册
+- **不与既有模组耦合**：不依赖 `Battlefield-Director` 或 `bf1bot.dll`；核心框架绝不硬编码特定 Mod ID 作为冲突规则。
+- **不重复造 Frosty Editor**：不自研 FBX/glTF → Frostbite Mesh/Shader 编译器；不将 `.fbmod` 作为框架顶层原生格式，而是定位为未来 Asset Plane L2 可挂载的外部资产载荷之一。
+- **核心仓库与 `mods/` 严格隔离**：`mods/` 目录属于运行期外部模组挂载区，在核心仓库中严格 `.gitignore`，绝不混入具体 Mod 源码或资产；核心 C++/WPF 构建与单测在 `mods/` 为空或不存在时必须 100% 通过。
 
 ---
 
@@ -35,7 +32,7 @@
 - **选择理由**：BF1 为原生 MSVC x64 C++ 寒霜引擎构建，虚表（vtable）、多重继承与 `TypeInfo`/`Entity` 内存布局与 C++ 1:1 对齐；Hook 库（MinHook/SafetyHook）、DX11 与社区逆向成果均为 C/C++，无跨语言 FFI 转写摩擦。
 - **跨语言开放性**：插件接口层 `runtime/sdk/` 暴露**纯 C ABI**，未来上层 Mod 不受限于 C++（可用 C++、Rust、C# NativeAOT 等编写）。
 
-### 2.2 桌面 GUI 与管理工具（后置）：**.NET 10 (LTS, `net10.0-windows` WPF)**
+### 2.2 桌面 GUI 与管理工具：**.NET 10 (LTS, `net10.0-windows` WPF)**
 经对 .NET 生命周期与桌面生态核查（截至 2026 年 12 月）：
 - `.NET 8` 与 `.NET 9` 已于 2026 年 11 月停止支持，不再选用。
 - `.NET 10 (LTS)` 与 `.NET 11 (STS)` 的官方支持截止日期完全一致（均为 **2028 年 11 月 14 日**）。
@@ -55,8 +52,8 @@
 
 ```text
 +-----------------------------------------------------------------------+
-|  [后置] 桌面管理端 (app/ — .NET 10 WPF)                               |
-|  组合清单管理 / 进程引导 / 实时实体与世界检查器                          |
+|  桌面管理端 (app/ — .NET 10 WPF + ModUI.Contracts)                      |
+|  统一清单与冲突求解 / 进程引导 / 实时实体与世界检查器 / 诊断告警         |
 +----------------------------------┬------------------------------------+
                                    │ Named Pipe (JSON-RPC 2.0)
 +----------------------------------▼------------------------------------+
@@ -66,21 +63,22 @@
                                    │ 加载 fc_runtime.dll
 +----------------------------------▼------------------------------------+
 |  Layer 1: 引擎无关内核 (runtime/core/)                                 |
-|  Pattern Scanner | Hook Hub(链式调度) | SEH 崩溃保护/日志 | Plugin Host | IPC |
+|  Pattern Scanner | Hook Hub & Inline Hook | ResourceRegistry & Solver |
+|  SEH 崩溃保护/日志 | Plugin Host(拓扑加载) | IPC(含冲突诊断)            |
 +----------------------------------┬------------------------------------+
                                    │
 +----------------------------------▼------------------------------------+
 |  Layer 2: BF1 寒霜引擎抽象层 (runtime/bf1/)                            |
 |  ├── typeinfo/   FirstTypeInfo 运行时 RTTI 反射与类型索引               |
 |  ├── world/      ClientGameContext / EntityIterator / PhysicsRayQuery |
-|  ├── camera/     RenderView 矩阵接管 / 键鼠输入拦截 / HUD 与时间控制     |
+|  ├── camera/     RenderView 矩阵接管(Lease) / 键鼠输入拦截 / HUD控制    |
 |  ├── factory/    EntityFactory / SubWorldData / StaticModelGroup 拦截  |
-|  └── assets/     L1 资产引用重定向 + L2 VFS/ModData 挂载桥接            |
+|  └── assets/     L1 资产引用重定向 + L2 VFS/ModData/.fbmod 挂载桥接     |
 +----------------------------------┬------------------------------------+
                                    │ 稳定 C ABI (fc_sdk.h)
 +----------------------------------▼------------------------------------+
-|  Layer 3: [后置] 插件与组合层 (mods/ & compose.toml)                    |
-|  FreeCam / 实体监测 / 世界删改 / 模型替换 / 未来第三方 Mod               |
+|  Layer 3: 外部统一模组层 (mods/<id>/ 或 .fcmod，.gitignore 隔离)        |
+|  一份 mod.json 统管 4 类可组合载荷：Code / Rules / Assets / UI          |
 +-----------------------------------------------------------------------+
 ```
 
@@ -130,7 +128,16 @@
 
 ### 4.4 稳定 C ABI 插件边界（`runtime/sdk/`）
 - 对外只暴露 `extern "C"` 纯 C 头文件（`fc_sdk.h`），采用 `struct_size` + `abi_version` 前向兼容约定，不跨 DLL 边界传递 C++ STL 对象（如 `std::string`/`std::vector`）。
-- 具体 Mod 编写规范与完整 API 文档将在地基全部验收通过后单独整理发布。
+- v2 扩展通过末尾追加函数指针方式保持对 v1 Mod 的二进制兼容，提供中央内联 Hook（`hook_inline`）、启动期同步资源认领（`claim_resource`）与 Probe-then-Claim 兼容探测接口。
+
+### 4.5 统一模组形态与四合一冲突检测体系
+> 详细契约、JSON Schema、C ABI 结构与分阶段施工计划见：[`docs/mod-architecture-and-conflicts.md`](./mod-architecture-and-conflicts.md)。
+
+- **统一模组形态**：采用开放目录（`mods/<mod-id>/`，未来分发态即标准 Zip 打包的 `.fcmod`），以单一 `mod.json` 统管 **Code（`runtime_dll`）/ Rules（`rules/` 零代码声明式规则）/ Assets（`assets/` 含未来 `.fbmod` L2 桥接）/ UI（Tier-1 Schema 或 Tier-2 WPF 插件）** 4 类可自由组合的载荷。
+- **四合一 `ResourceClaim` 冲突模型**：将语义能力（`cap:*`）、声明式规则（`rule:*`）、资产/VFS（`vfs:*` / `fbasset:*`）与原生代码 Hook（`hook:*`）统一降维为 `(ResourceKey, AccessMode, OwnerMod, Priority, CompatibleWith)`：
+  - 访问模式细分为 **`observe`（只读） / `layer`（叠加） / `lease`（动态租借） / `replace`（常驻唯一替代）**，从源头避免误杀可共存 Mod（如 `freecam` + `camrecord`）。
+  - 支持做适配的一方单边声明带版本范围的 **`compatible_with`**（`cooperate` 或 `yield`），自动消解已知兼容组合并确定拓扑加载顺序。
+  - **最晚启动期发现 + 策略分层**：物理级硬冲突（无豁免独占 Hook 碰撞、缺硬依赖、黑盒篡改已托管 Hook 字节）在启动期强制拦截并回滚，经 IPC 实时上报桌面端；启动前检测到的语义独占冲突显著提示冲突详情，但**允许用户自行勾选强制启动**。
 
 ---
 
@@ -138,19 +145,21 @@
 
 ```text
 G:\Work\prjs\Frost-Compose\
-├── AGENTS.md                        # Level 1 Agent 纪律、核心约束与文档索引（英文）
+├── AGENTS.md                            # Level 1 Agent 纪律、仓库隔离与文档索引（英文）
 ├── docs/
-│   ├── architecture.md              # 本文档：框架总体设计架构
-│   ├── exploration-roadmap.md       # 探查与分阶段验证 Roadmap
-│   ├── reverse-engineering-notes.md # BF1 寒霜 3 逆向笔记与偏移登记表
+│   ├── architecture.md                  # 本文档：框架总体设计架构
+│   ├── mod-architecture-and-conflicts.md # 统一 Mod 形态、mod.json v2 与四合一冲突检测契约
+│   ├── exploration-roadmap.md           # 探查与分阶段验证 Roadmap
+│   ├── reverse-engineering-notes.md     # BF1 寒霜 3 逆向笔记与偏移登记表
 │   └── agents/
-│       ├── level-2-architecture.md  # Level 2 按需加载的模块契约与规范（英文）
-│       └── level-3-pitfalls.md      # Level 3 深度排坑记录（英文，遇坑按需追加）
-├── launcher/                        # [M0] 独立启动与注入引导器 (C++20)
-├── runtime/                         # [M0~M3] 游戏内核心 DLL (C++20)
-│   ├── core/                        #   Pattern Scanner, Hook Hub, Log/SEH, IPC, Plugin Host
-│   ├── bf1/                         #   typeinfo, world, camera, factory, assets
-│   └── sdk/                         #   纯 C ABI 头文件 (fc_sdk.h)
-├── mods/                            # [后置] 第一方实验 Mod 插件
-└── app/                             # [后置] .NET 10 (LTS) WPF 桌面管理端
+│       ├── level-2-architecture.md      # Level 2 按需加载的模块契约与规范（英文）
+│       └── level-3-pitfalls.md          # Level 3 深度排坑记录（英文，遇坑按需追加）
+├── launcher/                            # 独立启动与注入引导器 (C++20)
+├── runtime/                             # 游戏内核心 DLL (C++20)
+│   ├── core/                            #   Pattern Scanner, Hook Hub, ResourceRegistry, ConflictSolver, Log/SEH, IPC
+│   ├── bf1/                             #   typeinfo, world, camera, factory, assets
+│   └── sdk/                             #   纯 C ABI 头文件 (fc_sdk.h)
+├── app/                                 # .NET 10 (LTS) WPF 桌面管理端与 ModUI.Contracts
+├── tests/                               # 核心 C++ 单元测试与共享求解器测试向量
+└── mods/                                # [外部 / .gitignore 隔离] 本地运行时 Mod 目录（绝不提交到核心仓库）
 ```

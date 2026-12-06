@@ -1,7 +1,7 @@
 # AGENTS.md — Frost Compose (Level 1)
 
 > **Project**: **Frost Compose** — a generic, composable modding framework dedicated to **Battlefield 1 (BF1, Windows x64, Frostbite 3)**.  
-> **Stack**: C++20 (in-game runtime & launcher) + `.NET 10 (LTS, net10.0-windows)` WPF (deferred desktop GUI).
+> **Stack**: C++20 (in-game runtime & launcher) + `.NET 10 (LTS, net10.0-windows)` WPF (desktop console).
 
 ---
 
@@ -12,17 +12,16 @@
    - Never couple to, import from, or assume the presence of `Battlefield-Director`, `bf1bot.dll`, or any third-party mod.
    - Do not hijack `dinput8.dll` as the default injection entry; keep bootstrap/injection independent so Frost Compose coexists cleanly with vanilla BF1 and existing proxy chains.
 
-2. **Deferred Scope Guard (Do Not Jump Ahead)**
-   - Until the foundation milestones (`M0`–`M3`) are verified in-game, **do not** design or implement:
-     - Desktop GUI (`app/` — `.NET 10 WPF`)
-     - First-party mods (`mods/`)
-     - Public mod-authoring documentation & external API reference
-   - Focus strictly on proving the core runtime, engine primitives, and reverse-engineering foundation first.
+2. **Framework vs. Mods Separation (Zero Mod Pollution in Core Repo)**
+   - The core framework repository (`launcher/`, `runtime/`, `app/`, `scripts/`, `tests/`, `docs/`) must remain 100% mod-agnostic.
+   - **`mods/` is strictly `.gitignore`d and must NEVER be committed to the core repository.** Core builds (`scripts/build.ps1`, `app/FrostCompose.App.sln`) and test suites must compile and pass with an empty or absent `mods/` directory.
+   - Never hardcode third-party or first-party mod IDs inside core conflict-resolution or loading logic; model all mod relationships generically through `mod.json` contracts (`capabilities`, `depends`, `conflicts`, `compatible_with`, `load_after`) and runtime `ResourceClaim` APIs.
 
-3. **100% Reversibility & Runtime Safety**
+3. **100% Reversibility, Startup-Latest Conflict Detection & User Autonomy**
    - **Never modify original BF1 game files on disk.** All runtime hooks and VFS overrides must be non-destructive and cleanly reversible on unload/exit.
    - Prefer **AOB pattern scanning** over hardcoded RVAs. Every detour or inline patch must verify expected prologue/bytes before writing and restore original bytes on detach.
    - Guard all raw game-memory traversals with address sanity checks and SEH protection so a stale pointer logs an error rather than crashing `bf1.exe`.
+   - **Startup-Latest Conflict Detection**: Mod conflicts must be surfaced pre-launch (manifest/rules/assets) or at the latest during startup initialization (`fc_mod_init()` / startup barrier). Physical/fatal conflicts (unwaived exclusive native hook collisions, missing hard dependencies, ABI mismatch, external byte tampering) fail closed with automatic rollback; unwaived semantic `replace` conflicts warn prominently pre-launch while **always allowing explicit user-initiated Force Launch**.
 
 4. **Strict Verification & Honesty**
    - **Never invent or guess** memory offsets, vtable indices, AOB signatures, or struct layouts. Mark unverified hypotheses `[TBD]` in `docs/reverse-engineering-notes.md`.
@@ -52,6 +51,7 @@ Follow strict progressive disclosure to keep context lean:
 | [AGENTS.md](./AGENTS.md) | Agents (EN, Level 1) | Mandatory rules, scope boundaries, and index. |
 | [docs/agents/level-2-architecture.md](./docs/agents/level-2-architecture.md) | Agents (EN, Level 2) | Module dependency DAG, C ABI contract, Hook/SEH/IPC contracts, and toolchain rules. Read when creating/refactoring modules. |
 | [docs/agents/level-3-pitfalls.md](./docs/agents/level-3-pitfalls.md) | Agents (EN, Level 3) | High-signal index of deep runtime/RE/build pitfalls. Read when troubleshooting; append sparingly. |
-| [docs/architecture.md](./docs/architecture.md) | Humans & Agents (ZH) | Overall framework architecture, dual-plane design (Runtime + Asset), and `.NET 10` / `C++20` stack rationale. |
-| [docs/exploration-roadmap.md](./docs/exploration-roadmap.md) | Humans & Agents (ZH) | Phased `M0`–`M3` exploration milestones, exit criteria, and `M4` deferred boundary. |
+| [docs/architecture.md](./docs/architecture.md) | Humans & Agents (ZH) | Overall framework architecture, dual-plane design (Runtime + Asset), unified mod morphology, and `.NET 10` / `C++20` stack rationale. |
+| [docs/mod-architecture-and-conflicts.md](./docs/mod-architecture-and-conflicts.md) | Humans & Agents (ZH) | Authoritative contract for Unified Mod Packages (`mod.json` v2), 4-in-1 `ResourceClaim` conflict solver, `fc_sdk.h` v2 startup arbitration, IPC diagnostics, and Phase 1–3 plan. |
+| [docs/exploration-roadmap.md](./docs/exploration-roadmap.md) | Humans & Agents (ZH) | Phased `M0`–`M3` exploration milestones and exit criteria. |
 | [docs/reverse-engineering-notes.md](./docs/reverse-engineering-notes.md) | Humans & Agents (ZH) | Living BF1 Frostbite 3 binary fingerprints, AOB patterns, `TypeInfo`/struct offsets, and RE verification checklist. |

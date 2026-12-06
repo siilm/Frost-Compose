@@ -8,11 +8,11 @@
 
 ```text
 launcher/       -> depends on Windows API only (loads runtime/fc_runtime.dll; never links bf1 internals)
-runtime/core/   -> engine-agnostic kernel (zero BF1 headers, zero Frostbite structs)
+runtime/core/   -> engine-agnostic kernel (zero BF1 headers, zero Frostbite structs; owns HookHub, ResourceRegistry, ConflictSolver)
 runtime/bf1/    -> depends on runtime/core/ (BF1-specific RTTI, world, camera, factory, assets)
 runtime/sdk/    -> pure C11/C ABI headers (fc_sdk.h); zero C++ STL, zero internal core/bf1 headers
-mods/           -> [DEFERRED] depends ONLY on runtime/sdk/
-app/            -> [DEFERRED] .NET 10 (net10.0-windows) WPF; communicates ONLY via Named Pipe IPC & compose manifests
+app/            -> .NET 10 (net10.0-windows) WPF console & ModUI.Contracts; communicates via Named Pipe IPC & mod.json manifests (zero csproj references to mods/)
+mods/           -> [EXTERNAL / GITIGNORED] runtime mod packages (mods/<id>/ or .fcmod zip); depends ONLY on runtime/sdk/ & FrostCompose.ModUI.Contracts; NEVER committed to core repo
 ```
 
 ### Dependency Invariants
@@ -31,12 +31,15 @@ app/            -> [DEFERRED] .NET 10 (net10.0-windows) WPF; communicates ONLY v
 - Scan executable sections of the target module (`bf1.exe`) using IDA-style masked byte patterns (`48 8B 05 ? ? ? ?`).
 - Require **unique match** (match count == 1) by default. Ambiguous matches (count > 1) or misses (count == 0) must fail closed, log the pattern name and count, and disable only the dependent subsystem rather than writing to an invalid address.
 
-### 2.2 Hook Hub, VTableHook & StubHook
-- Engine hooks are owned centrally by `HookHub` or typed primitives (`VTableHook`, `StubHook`), never installed ad-hoc by multiple subsystems on the same target address.
+### 2.2 Hook Hub, Inline Hook Engine, ResourceRegistry & Byte Audit
+- Engine and mod hooks are owned centrally by `HookHub` (`runtime/core/`) or typed primitives (`VTableHook`, `StubHook`), never installed ad-hoc by multiple subsystems on the same target address.
+- The near-address inline hook / trampoline engine lives in `runtime/core/` and is exposed to mods through `FcHostApi::hook_inline` (supporting `EXCLUSIVE` and `SHARED_CHAIN` modes with deterministic priority ordering), eliminating duplicated per-mod hook allocators.
 - Installation must perform:
   1. Address & alignment validation (plus module-bounds validation for `VTableHook`);
   2. Prologue / expected-byte check (`EXPECT`) when patching inline call sites or `.link` `E9` stubs (`StubHook`);
-  3. Atomic registration / slot swap (`InterlockedExchangePointer`) with in-flight `ScopedCall` reference counting.
+  3. Conflict arbitration against `ResourceRegistry` (rejecting unwaived `EXCLUSIVE` collisions with `FC_ERR_CONFLICT` and automatic rollback of the failing mod's claims);
+  4. Atomic registration / slot swap (`InterlockedExchangePointer`) with in-flight `ScopedCall` reference counting.
+- **External Byte Integrity Audit**: After each mod-loading wave (`early` and `runtime`), `fc_runtime` verifies managed hook entry bytes against expected snapshots to detect unmanaged/closed-source modules overwriting managed hooks and immediately surfaces an `ExternalMemoryCollision` diagnostic.
 - Every hook must support clean uninstallation in reverse order during `DLL_PROCESS_DETACH` / manual unload, waiting for in-flight hook invocations to drain before freeing trampolines or unloading external mod DLLs.
 
 ### 2.3 Memory Safety & Logging
@@ -50,6 +53,7 @@ app/            -> [DEFERRED] .NET 10 (net10.0-windows) WPF; communicates ONLY v
   - Pipe I/O runs exclusively on a dedicated background worker thread.
   - Commands that touch Frostbite engine state (`GameWorld`, `EntityIterator`, `PhysicsRayQuery`, `RenderView`) **must** enqueue into a thread-safe command queue drained on a known safe engine tick/render hook, then return serialized snapshots to the I/O thread.
   - Never invoke Havok raycasts or Frostbite virtual methods directly from the IPC worker thread.
+- **Diagnostics IPC Contract**: `fc_runtime` starts the Named Pipe server *before* loading `early` and `runtime` mods and exposes `get_mod_diagnostics` (and enriched `list_mods`) returning per-mod 5-state lifecycle (`active`, `partial`, `yielded`, `conflict_blocked`, `failed`), effective claimed resources, load order, and structured `conflicts[]` so WPF displays startup conflicts immediately during game boot.
 
 ---
 
@@ -81,23 +85,51 @@ app/            -> [DEFERRED] .NET 10 (net10.0-windows) WPF; communicates ONLY v
 
 - Pure C11 compatible (`#ifdef __cplusplus extern "C" { #endif`).
 - Every exported table and struct begins with `uint32_t struct_size;` and `uint32_t abi_version;`.
-- All engine objects crossing the boundary use opaque typed handles (`typedef struct FcEntityHandle* FcEntity;`) or plain POD structs (`FcRuntimeInfo`, `FcCameraPose`, `FcHostApi`)—never C++ classes, `std::string`, `std::vector`, or compiler-specific allocator ownership.
-- Every function returns an explicit `FcResult` status enum (`FC_OK = 0`, negative error codes).
-- External/local C-ABI mod DLLs export `fc_mod_init(const FcHostApi* host)` and `fc_mod_shutdown(void)`, loaded via `RuntimeHost` (`load_mod` / `unload_mod` / `list_mods`, plus optional auto-discovery from gitignored `tools/local/local_mods/*.dll`). On shutdown, `fc_mod_shutdown()` runs before engine hooks drain and before `FreeLibrary()`.
-- Full public API surface, committed first-party `mods/`, and authoring docs remain **deferred** until `M0`–`M3` engine contracts stabilize.
+- **Backward-Compatible Evolution**: New `FcHostApi` members are appended strictly at the end of the struct; callers check `abi_version` / `struct_size` before invoking v2+ slots so v1 mod DLLs remain ABI-safe.
+- All engine objects crossing the boundary use opaque typed handles (`typedef struct FcEntityHandle* FcEntity;`) or plain POD structs (`FcRuntimeInfo`, `FcCameraPose`, `FcHostApi`, `FcConflictInfo`)—never C++ classes, `std::string`, `std::vector`, or compiler-specific allocator ownership.
+- Every function returns an explicit `FcResult` status enum (`FC_OK = 0`, negative error codes, including `FC_ERR_CONFLICT = -9`).
+- External/local C-ABI mod DLLs export `fc_mod_init(const FcHostApi* host)` and `fc_mod_shutdown(void)`, loaded via `RuntimeHost` in **deterministic topological order** (never filesystem alphabetical order). On shutdown, `fc_mod_shutdown()` runs in reverse load order before engine hooks drain and before `FreeLibrary()`.
+- **Startup Synchronous Claim & Probe-then-Claim Contract (v2)**:
+  - Mods must claim all logical resources / hooks synchronously inside `fc_mod_init()` via `claim_resource` / `hook_inline` (even if a late native hook attaches once a delayed DLL like `JavaScriptCore.dll` loads, its logical resource key must be claimed during `fc_mod_init()`).
+  - Mods adapting to another mod may probe via `is_mod_enabled` / `is_resource_claimed` during `fc_mod_init()`, claim only non-conflicting resources, and report `partial` state explicitly via `set_mod_runtime_state`.
 
 ---
 
-## 5. Toolchain & Build Conventions
+## 5. Unified Mod Morphology & Conflict Detection Contract
+
+> Full Chinese specification & schemas: [`docs/mod-architecture-and-conflicts.md`](../mod-architecture-and-conflicts.md).
+
+1. **Unified Package Morphology (`mods/<mod-id>/` & `.fcmod` zip)**
+   - A single `mod.json` (v2, backward-compatible with v1) governs up to 4 composable payloads:
+     1. **Code** (`runtime_dll`): C-ABI native DLL using `fc_sdk.h`.
+     2. **Rules** (`rules/`): Zero-code declarative JSON rules consumed directly by `WorldComposer` and `AssetComposer`.
+     3. **Assets** (`assets/`): Local asset overlays and future Asset Plane L2 VFS / `.fbmod` external payloads (`.fbmod` is **never** adopted as Frost Compose's top-level native format).
+     4. **UI** (`config_schema` Tier-1 or `ui_assembly` Tier-2): Declarative or `.NET 10` WPF config plugin.
+2. **Four-in-One `ResourceClaim` Conflict Model**
+   - Every conflict source—semantic capabilities (`cap:*`), auto-extracted declarative rules (`rule:*`), asset/VFS/`.fbmod` paths (`vfs:*` / `fbasset:*`), and native runtime hooks (`hook:*`)—lowers into one tuple: `(ResourceKey, AccessMode, OwnerMod, Priority, CompatibleWith)`.
+   - **Access Modes** prevent false positives:
+     - `observe` (read-only): never conflicts.
+     - `layer` / `lease` (priority-chained or dynamic focus-stack rental, e.g., `freecam` + `camrecord` camera usage): never hard-blocked.
+     - `replace` (resident global replacement, e.g., offline host stack): triggers default conflict unless waived.
+   - **Single-Sided `compatible_with` Waiver**: An adapting mod declares `{ "mod", "version", "on": [...], "load_after", "mode": "cooperate" | "yield" }` without modifying the target mod; version mismatch expires the waiver automatically.
+3. **5-State Mod Lifecycle & Enforcement Policy**
+   - States: `Active`, `Partial`, `Yielded` (pre-launch resolved `yield` skips loading the yielded DLL cleanly), `ConflictBlocked`, `Failed`.
+   - **Physical/Fatal conflicts** (unwaived `EXCLUSIVE` native hook collision, missing hard `depends`, ABI mismatch, external byte tampering) fail closed at startup with automatic rollback.
+   - **Semantic `replace` conflicts** (unwaived) are highlighted prominently pre-launch while **always permitting explicit user-initiated Force Launch**.
+   - **SSOT**: Static resolution rules are identical across C# (WPF) and C++ (`fc_runtime`), verified by shared JSON test vectors.
+
+---
+
+## 6. Toolchain & Build Conventions
 
 - **Runtime & Launcher**: C++20, Windows x64, Unicode (`UNICODE` / `_UNICODE`).
   - Target binary (`bf1.exe`) uses **MSVC x64 ABI**. When building with MinGW-w64 UCRT64 (`g++`), be explicit about calling conventions (`__fastcall` / standard Win64 ABI), struct packing (`#pragma pack` / `static_assert(sizeof(...))` & `offsetof(...)`), and **never** rely on compiler-specific C++ name mangling or MSVC-only RTTI layouts when interfacing with `bf1.exe`—use explicit vtable index wrappers and raw offset accessors.
   - Keep third-party dependencies minimal and vendored/pinned (e.g., MinHook or SafetyHook; optional lightweight JSON parser).
-- **Desktop GUI (Deferred, M4)**: `.NET 10 (LTS)` targeting `net10.0-windows` with WPF native Fluent styling. Do not use EOL `.NET 8`/`.NET 9` or WebUI shells.
+- **Desktop GUI**: `.NET 10 (LTS)` targeting `net10.0-windows` with WPF native Fluent styling (`TreatWarningsAsErrors=true`, zero third-party NuGet). Do not use EOL `.NET 8`/`.NET 9` or WebUI shells.
 
 ---
 
-## 6. Change & Documentation Synchronization Rules
+## 7. Change & Documentation Synchronization Rules
 
 - Any newly discovered AOB pattern, binary fingerprint, or verified struct offset must be recorded in `docs/reverse-engineering-notes.md` in the same change set.
 - Any structural change to module boundaries, IPC protocol, or `fc_sdk.h` ABI must update this file (`docs/agents/level-2-architecture.md`) and `docs/architecture.md`.
