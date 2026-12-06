@@ -239,33 +239,7 @@ public sealed class ModRegistryService
             });
         }
 
-        // 3. Standalone local experimental DLLs under tools/local/local_mods/
-        string localDir = Path.Combine(_repoRoot, "tools", "local", "local_mods");
-        if (Directory.Exists(localDir))
-        {
-            foreach (string dll in Directory.EnumerateFiles(localDir, "*.dll", SearchOption.TopDirectoryOnly)
-                         .OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
-            {
-                string name = Path.GetFileName(dll);
-                if (claimedDllNames.Contains(name)) continue;
-                claimedDllNames.Add(name);
-                result.Add(new ModPackageItem
-                {
-                    Id = Path.GetFileNameWithoutExtension(name),
-                    Name = name,
-                    Version = "local",
-                    ModDirectory = localDir,
-                    RuntimeDllPath = dll,
-                    RuntimeDllName = name,
-                    LoadStage = "runtime",
-                    IsManifestPackage = false,
-                    IsEnabled = false,
-                    IsLoaded = false
-                });
-            }
-        }
-
-        // 4. Generic 4-in-1 ResourceClaim conflict & topological resolution (zero hardcoded mod IDs)
+        // 3. Generic 4-in-1 ResourceClaim conflict & topological resolution (zero hardcoded mod IDs)
         var resolution = ModConflictSolver.Solve(solverInputs, forceLaunch);
         var resolvedById = resolution.Mods.ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
         var conflictModIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

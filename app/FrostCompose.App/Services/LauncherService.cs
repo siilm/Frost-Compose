@@ -70,7 +70,6 @@ public sealed class LauncherService
         var found = new List<LoadedModDto>();
         var dirs = new[]
         {
-            (Path.Combine(RepoRoot, "tools", "local", "local_mods"), "Local"),
             (Path.Combine(RepoRoot, "mods"), "Mods")
         };
 

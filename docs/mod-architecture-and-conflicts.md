@@ -136,6 +136,7 @@ ResourceClaim = (ResourceKey, AccessMode, OwnerModId, Priority, CompatibleWith[]
 
 | 标准能力名 | 典型推荐模式 | 说明 |
 | :--- | :--- | :--- |
+| `bf1.bootstrap.relaunch` | `replace` | 模组在早期启动阶段自行重拉子进程并接管 Origin/LSX 引导（框架自动让出内置 LSX 引导与瞬态父进程 IPC） |
 | `bf1.offline_host` | `replace` | 离线建房、LSX/Origin 引导、局域网/本地开房主控栈 |
 | `bf1.sparta.locale` | `replace` / `layer` | Sparta 前端语言环境与字体覆写 |
 | `bf1.sparta.server_browser` | `replace` / `layer` | Sparta 服务器浏览器目录与过滤器接管 |

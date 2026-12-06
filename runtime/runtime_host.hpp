@@ -64,13 +64,12 @@ private:
                   const std::string& manifest_mod_id = "", FcResult* out_init_rc = nullptr);
     bool unload_mod(const std::string& name, std::string& out_err);
     fc::conflict::ResolutionResult build_merged_diagnostics_snapshot();
-    bool is_mod_enabled_in_manifest(const std::string& target_id, bool default_enabled) const;
+    bool has_active_capability(std::string_view cap_key);
     void ensure_offline_lsx_bootstrap();
     void restore_offline_lsx_iat();
     void ensure_mod_resolution_plan();
     void load_manifest_mods_for_stage(const std::string& target_stage);
     void load_manifest_rules_if_present();
-    void load_local_mods_if_present();
 
     std::wstring resolve_runtime_dir() const;
 

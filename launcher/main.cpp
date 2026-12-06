@@ -1,3 +1,5 @@
+#include "core/conflict_solver.hpp"
+
 #include <windows.h>
 #include <tlhelp32.h>
 #include <bcrypt.h>
@@ -11,6 +13,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -310,30 +313,79 @@ int cmd_eject(DWORD pid, const std::wstring& dll_name, const std::wstring& pipe_
     return 1;
 }
 
-bool is_manifest_mod_enabled(const std::wstring& runtime_dll_path, const char* target_id, bool default_enabled) {
+fc::conflict::ResolutionResult resolve_mods_prelaunch(const std::wstring& runtime_dll_path, bool force_launch) {
     std::error_code ec;
     std::filesystem::path rt = std::filesystem::weakly_canonical(std::filesystem::path(runtime_dll_path), ec);
     if (ec) rt = std::filesystem::path(runtime_dll_path);
-    const std::filesystem::path enabled_file = rt.parent_path() / L".." / L"mods" / L"enabled_mods.json";
-    std::ifstream ifs(enabled_file, std::ios::binary);
-    if (!ifs) {
-        return default_enabled;
-    }
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    const std::string raw = ss.str();
+    const std::filesystem::path mods_dir = rt.parent_path() / L".." / L"mods";
 
-    size_t pos = 0;
-    while (pos < raw.size()) {
-        const size_t q1 = raw.find('"', pos);
-        if (q1 == std::string::npos) break;
-        const size_t q2 = raw.find('"', q1 + 1);
-        if (q2 == std::string::npos) break;
-        const std::string tok = raw.substr(q1 + 1, q2 - q1 - 1);
-        if (_stricmp(tok.c_str(), target_id) == 0) {
-            return true;
+    auto read_text = [](const std::filesystem::path& path, std::string& out) -> bool {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) return false;
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        out = ss.str();
+        return true;
+    };
+
+    bool has_enabled_list = false;
+    std::unordered_set<std::string> enabled_ids;
+    std::string enabled_raw;
+    if (std::filesystem::exists(mods_dir, ec) && read_text(mods_dir / L"enabled_mods.json", enabled_raw)) {
+        has_enabled_list = true;
+        size_t pos = 0;
+        while (pos < enabled_raw.size()) {
+            const size_t q1 = enabled_raw.find('"', pos);
+            if (q1 == std::string::npos) break;
+            const size_t q2 = enabled_raw.find('"', q1 + 1);
+            if (q2 == std::string::npos) break;
+            std::string tok = enabled_raw.substr(q1 + 1, q2 - q1 - 1);
+            if (!tok.empty() && tok != "enabled") {
+                enabled_ids.insert(fc::conflict::to_lower_ascii(tok));
+            }
+            pos = q2 + 1;
         }
-        pos = q2 + 1;
+    }
+
+    std::vector<fc::conflict::ModManifest> manifests;
+    if (std::filesystem::exists(mods_dir, ec) && std::filesystem::is_directory(mods_dir, ec)) {
+        std::vector<std::filesystem::path> dirs;
+        for (const auto& entry : std::filesystem::directory_iterator(mods_dir, ec)) {
+            if (entry.is_directory(ec)) dirs.push_back(entry.path());
+        }
+        std::sort(dirs.begin(), dirs.end());
+
+        for (const auto& dir : dirs) {
+            std::string raw;
+            if (!read_text(dir / L"mod.json", raw)) continue;
+            fc::conflict::ModManifest m{};
+            if (!fc::conflict::parse_mod_manifest_json(raw, m)) continue;
+            if (m.id.empty()) m.id = wide_to_utf8(dir.filename().wstring());
+            const std::string low_id = fc::conflict::to_lower_ascii(m.id);
+            m.enabled = has_enabled_list ? (enabled_ids.count(low_id) > 0) : m.enabled_by_default;
+            for (const auto& rel_rule : m.rules) {
+                if (rel_rule.empty()) continue;
+                std::string r_raw;
+                if (read_text(dir / utf8_to_wide(rel_rule), r_raw)) {
+                    fc::conflict::extract_rule_claims_from_json(r_raw, m.capabilities);
+                }
+            }
+            manifests.push_back(std::move(m));
+        }
+    }
+
+    return fc::conflict::solve_mod_graph(manifests, force_launch);
+}
+
+bool plan_has_active_capability(const fc::conflict::ResolutionResult& plan, std::string_view cap_key) {
+    const std::string norm = fc::conflict::normalize_resource_key(cap_key);
+    for (const auto& m : plan.mods) {
+        if (m.state != fc::conflict::LifecycleState::Active && m.state != fc::conflict::LifecycleState::Partial) {
+            continue;
+        }
+        for (const auto& c : m.claimed_resources) {
+            if (fc::conflict::to_lower_ascii(c) == norm) return true;
+        }
     }
     return false;
 }
@@ -377,28 +429,7 @@ void wait_for_ipc_ready(const std::wstring& pipe_name, DWORD max_wait_ms) {
     }
 }
 
-bool is_basemod_unlock_all_enabled(const std::wstring& runtime_dll_path) {
-    std::error_code ec;
-    std::filesystem::path rt = std::filesystem::weakly_canonical(std::filesystem::path(runtime_dll_path), ec);
-    if (ec) rt = std::filesystem::path(runtime_dll_path);
-    const std::filesystem::path cfg_file = rt.parent_path() / L".." / L"mods" / L"fcbase_offline-basic" / L"config.json";
-    std::ifstream ifs(cfg_file, std::ios::binary);
-    if (!ifs) {
-        return true; // default true when config.json not created yet
-    }
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    const std::string raw = ss.str();
-    const size_t key_pos = raw.find("\"unlock_all\"");
-    if (key_pos == std::string::npos) return true;
-    const size_t colon = raw.find(':', key_pos + 12);
-    if (colon == std::string::npos) return true;
-    const size_t val = raw.find_first_not_of(" \t\r\n", colon + 1);
-    if (val == std::string::npos) return true;
-    return raw.compare(val, 5, "false") != 0;
-}
-
-std::wstring build_offline_bf1_default_args(const std::wstring& existing_args, bool unlock_all) {
+std::wstring build_offline_bf1_default_args(const std::wstring& existing_args) {
     auto has_arg = [&](const wchar_t* flag) -> bool {
         if (existing_args.empty()) return false;
         std::wstring low_ex = existing_args;
@@ -427,9 +458,6 @@ std::wstring build_offline_bf1_default_args(const std::wstring& existing_args, b
     add_if_missing(L"-Game.MaxSpectatorCount", L"-Game.MaxSpectatorCount 0");
     add_if_missing(L"-Network.MaxClientCount", L"-Network.MaxClientCount 255");
     add_if_missing(L"-SyncedBFSettings.IsRanked", L"-SyncedBFSettings.IsRanked true");
-    if (unlock_all) {
-        add_if_missing(L"-SyncedBFSettings.AllUnlocksUnlocked", L"-SyncedBFSettings.AllUnlocksUnlocked true");
-    }
     return out;
 }
 
@@ -440,13 +468,35 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
         return 1;
     }
 
+    // Pre-launch deterministic conflict & dependency verification (SSOT with WPF and fc_runtime)
+    const auto plan = resolve_mods_prelaunch(dll_path, force_launch);
+    if (plan.has_fatal_errors()) {
+        for (const auto& d : plan.diagnostics) {
+            if (d.severity == fc::conflict::Severity::Fatal) {
+                std::cerr << "[ERROR] Fatal mod dependency/order error (" << d.kind << "): " << d.message << "\n";
+            }
+        }
+        return 2;
+    }
+    if (plan.has_semantic_conflicts() && !force_launch) {
+        for (const auto& d : plan.diagnostics) {
+            if (d.severity == fc::conflict::Severity::Conflict) {
+                std::cerr << "[ERROR] Mod exclusive conflict (" << d.kind << " on " << d.resource << "): " << d.message << "\n";
+            }
+        }
+        std::cerr << "[ERROR] Launch blocked due to unwaived semantic conflicts. Pass --force-launch to override.\n";
+        return 3;
+    }
+    if (plan.has_semantic_conflicts() && force_launch) {
+        std::cout << "[WARN] Force-launching despite unwaived semantic mod conflicts (--force-launch).\n";
+    }
+
     SetEnvironmentVariableW(L"FC_FORCE_LAUNCH", force_launch ? L"1" : L"0");
 
     const std::wstring exe_name = p.filename().wstring();
     const bool is_bf1_offline = iequals_w(exe_name, L"BF1OFFLINE.exe");
-    const bool bf1_robot_enabled = is_bf1_offline && is_manifest_mod_enabled(dll_path, "bf1-robot", false);
-    const bool basemod_enabled = is_bf1_offline && is_manifest_mod_enabled(dll_path, "fcbase_offline-basic", true);
-    if (is_bf1_offline && !bf1_robot_enabled) {
+    const bool has_relaunch_bootstrap = is_bf1_offline && plan_has_active_capability(plan, "bf1.bootstrap.relaunch");
+    if (is_bf1_offline && !has_relaunch_bootstrap) {
         ensure_offline_origin_env_defaults();
     }
 
@@ -454,9 +504,8 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
     if (!extra_args.empty()) {
         cmdline += L" " + extra_args;
     }
-    if (is_bf1_offline && !bf1_robot_enabled) {
-        const bool unlock_all = basemod_enabled && is_basemod_unlock_all_enabled(dll_path);
-        const std::wstring offline_args = build_offline_bf1_default_args(extra_args, unlock_all);
+    if (is_bf1_offline && !has_relaunch_bootstrap) {
+        const std::wstring offline_args = build_offline_bf1_default_args(extra_args);
         if (!offline_args.empty()) {
             cmdline += L" " + offline_args;
         }
@@ -497,13 +546,13 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
         return rc;
     }
 
-    if (!bf1_robot_enabled) {
+    if (!has_relaunch_bootstrap) {
         wait_for_ipc_ready(kDefaultPipe, 1500);
         return 0;
     }
 
-    // BF1OFFLINE.exe + bf1bot.dll relaunches a child process with inherited Origin/RTP environment
-    // variables and exits the parent bootstrapper process. Follow and attach to the child process.
+    // Self-relaunching bootstrap mods (cap:bf1.bootstrap.relaunch) spawn a child process with
+    // inherited environment variables and exit the transient parent. Follow and attach to the child.
     for (int i = 0; i < 160; ++i) {
         const DWORD child_pid = find_child_process_by_parent(pid, exe_name);
         if (child_pid != 0) {

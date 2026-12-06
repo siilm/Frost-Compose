@@ -9,9 +9,9 @@ extern "C" {
 #endif
 
 /*
- * Frost Compose C ABI Boundary (M1 Core Engine Primitives)
+ * Frost Compose C ABI Boundary (Core Engine Primitives & Startup Arbitration)
  * Pure C11 compatible; zero C++ STL, zero internal core/bf1 headers.
- * External/local mods (e.g. tools/local/local_mods) depend ONLY on this header.
+ * Unified Frost Compose mods (mods/<mod-id>/ or .fcmod) depend ONLY on this header.
  */
 
 #define FC_SDK_ABI_VERSION_1 1u

@@ -454,20 +454,20 @@ void RuntimeHost::initialize_worker() {
     }
 
     const bool is_bf1_offline = (to_lower_ascii(fp_copy.module_name) == "bf1offline.exe");
-    const bool bf1_robot_enabled = is_bf1_offline && is_mod_enabled_in_manifest("bf1-robot", false);
+    const bool has_relaunch_bootstrap = is_bf1_offline && has_active_capability("bf1.bootstrap.relaunch");
 
-    // If BF1OFFLINE.exe was launched fresh with bf1-robot enabled and has not yet spawned its
-    // bootstrapped child process, let bf1-robot spawn the child immediately WITHOUT opening IPC
-    // in this transient parent process (avoids false IPC connect->disconnect in desktop console).
-    if (bf1_robot_enabled && !is_bf1_bootstrapped_env() && GetModuleHandleW(L"bf1bot.dll") == nullptr) {
+    // If BF1OFFLINE.exe was launched fresh with a self-relaunching bootstrap mod enabled and has not
+    // yet spawned its bootstrapped child process, let the early mod spawn the child immediately WITHOUT
+    // opening IPC in this transient parent process (avoids false IPC connect->disconnect in desktop console).
+    if (has_relaunch_bootstrap && !is_bf1_bootstrapped_env() && GetModuleHandleW(L"bf1bot.dll") == nullptr) {
         fc::log::info("runtime", "transient bootstrapper parent detected; handing off child relaunch to early mod");
         load_manifest_mods_for_stage("early");
         return;
     }
 
-    // If BF1OFFLINE.exe is launched with bf1-robot disabled, initialize built-in offline Origin/LSX
+    // If no self-relaunching bootstrap mod is active, initialize built-in offline Origin/LSX
     // bootstrap immediately so EA dbdata.dll does not crash at OriginSDK::Initialize.
-    if (is_bf1_offline && !bf1_robot_enabled && GetModuleHandleW(L"bf1bot.dll") == nullptr) {
+    if (is_bf1_offline && !has_relaunch_bootstrap && GetModuleHandleW(L"bf1bot.dll") == nullptr) {
         ensure_offline_lsx_bootstrap();
     }
 
@@ -540,7 +540,6 @@ void RuntimeHost::initialize_worker() {
                 this);
             load_manifest_rules_if_present();
             load_manifest_mods_for_stage("runtime");
-            load_local_mods_if_present();
         }
     }
 }
@@ -745,30 +744,18 @@ bool RuntimeHost::unload_mod(const std::string& name, std::string& out_err) {
     return true;
 }
 
-bool RuntimeHost::is_mod_enabled_in_manifest(const std::string& target_id, bool default_enabled) const {
-    std::error_code ec;
-    const std::filesystem::path mods_dir = std::filesystem::path(runtime_dir_) / L".." / L"mods";
-    const std::filesystem::path enabled_file = mods_dir / L"enabled_mods.json";
-    std::ifstream ifs(enabled_file, std::ios::binary);
-    if (!ifs) {
-        return default_enabled;
-    }
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    const std::string raw = ss.str();
-    const std::string needle = to_lower_ascii(target_id);
-
-    size_t pos = 0;
-    while (pos < raw.size()) {
-        const size_t q1 = raw.find('"', pos);
-        if (q1 == std::string::npos) break;
-        const size_t q2 = raw.find('"', q1 + 1);
-        if (q2 == std::string::npos) break;
-        std::string tok = to_lower_ascii(raw.substr(q1 + 1, q2 - q1 - 1));
-        if (tok == needle) {
-            return true;
+bool RuntimeHost::has_active_capability(std::string_view cap_key) {
+    ensure_mod_resolution_plan();
+    const std::string norm = fc::conflict::normalize_resource_key(cap_key);
+    std::lock_guard<std::mutex> lk(mods_mu_);
+    for (const auto& m : mod_resolution_.mods) {
+        if (m.state != fc::conflict::LifecycleState::Active &&
+            m.state != fc::conflict::LifecycleState::Partial) {
+            continue;
         }
-        pos = q2 + 1;
+        for (const auto& c : m.claimed_resources) {
+            if (to_lower_ascii(c) == norm) return true;
+        }
     }
     return false;
 }
@@ -887,7 +874,7 @@ void RuntimeHost::ensure_offline_lsx_bootstrap() {
     const int rc = lsx_init();
     if (rc == 0) {
         g_lsx_redirect_ready.store(true, std::memory_order_release);
-        fc::log::info("runtime", "offline Origin/LSX bootstrap active (bf1-robot disabled; pure FC offline mode)", {
+        fc::log::info("runtime", "offline Origin/LSX bootstrap active (pure FC offline mode)", {
             {"ws2_hooked", lsx_connect_target_ != 0 ? "true" : "false"}
         });
     } else {
@@ -1275,36 +1262,6 @@ fc::conflict::ResolutionResult RuntimeHost::build_merged_diagnostics_snapshot() 
     const auto rt_diags = resource_registry_.runtime_diagnostics();
     snap.diagnostics.insert(snap.diagnostics.end(), rt_diags.begin(), rt_diags.end());
     return snap;
-}
-
-void RuntimeHost::load_local_mods_if_present() {
-    std::error_code ec;
-    const std::filesystem::path local_dir =
-        std::filesystem::path(runtime_dir_) / L".." / L"tools" / L"local" / L"local_mods";
-    if (!std::filesystem::exists(local_dir, ec) || !std::filesystem::is_directory(local_dir, ec)) {
-        return;
-    }
-
-    std::vector<std::filesystem::path> dlls;
-    for (const auto& entry : std::filesystem::directory_iterator(local_dir, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        const std::string ext = to_lower_ascii(fc::pe::wide_to_utf8(entry.path().extension().wstring()));
-        if (ext == ".dll") {
-            dlls.push_back(entry.path());
-        }
-    }
-    std::sort(dlls.begin(), dlls.end());
-
-    for (const auto& dll : dlls) {
-        std::string loaded_name;
-        std::string err;
-        if (!load_mod(dll.wstring(), loaded_name, err)) {
-            fc::log::warn("modhost", "failed to auto-load local mod", {
-                {"path", fc::pe::wide_to_utf8(dll.wstring())},
-                {"error", err}
-            });
-        }
-    }
 }
 
 void RuntimeHost::register_ipc_methods() {

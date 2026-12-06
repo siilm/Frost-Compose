@@ -121,7 +121,8 @@ Invoke-Tool $Gxx (@("-shared", "-m64") + $CoreObjs + $Bf1Objs + $RuntimeObjs + $
 Write-Host "[5/6] Building build\fc_launcher.exe..."
 $LauncherSrc = Join-Path $RepoRoot "launcher\main.cpp"
 $LauncherExe = Join-Path $BuildDir "fc_launcher.exe"
-Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $LauncherSrc) + $StaticLinkFlags + @("-lbcrypt", "-o", $LauncherExe))
+$ConflictSolverObj = Join-Path $ObjDir "runtime_core_conflict_solver.cpp.o"
+Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $LauncherSrc, $ConflictSolverObj) + $StaticLinkFlags + @("-lbcrypt", "-o", $LauncherExe))
 
 Write-Host "[6/6] Building test binaries..."
 $TestExe = Join-Path $BuildDir "fc_core_tests.exe"
