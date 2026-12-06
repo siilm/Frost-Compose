@@ -211,7 +211,7 @@
                                            FontSize="12.5"
                                            LineHeight="20"
                                            TextWrapping="Wrap">
-                                    <Run Text="Frost Compose；本框架以 "/>
+                                    <Run Text="Frost Compose框架以 "/>
                                     <Hyperlink NavigateUri="https://space.bilibili.com/519603070"
                                                RequestNavigate="Hyperlink_RequestNavigate"
                                                Foreground="{DynamicResource AccentBrush}"
