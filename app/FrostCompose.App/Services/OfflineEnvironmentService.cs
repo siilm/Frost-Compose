@@ -120,6 +120,15 @@ public sealed class LauncherSettings
 
     [JsonPropertyName("launch_early_inject")]
     public bool LaunchEarlyInject { get; set; } = true;
+
+    [JsonPropertyName("theme")]
+    public string Theme { get; set; } = "Dark";
+
+    [JsonPropertyName("accent_color")]
+    public string AccentColor { get; set; } = "#60CDFF";
+
+    [JsonPropertyName("oobe_completed")]
+    public bool OobeCompleted { get; set; }
 }
 
 public sealed record EnvOperationResult(bool Ok, string Message, IReadOnlyList<string>? Warnings = null)

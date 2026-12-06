@@ -43,34 +43,36 @@ public sealed class SchemaConfigProvider : IModConfigProvider
         {
             var card = new Border
             {
-                Background = new SolidColorBrush(Color.FromRgb(0x17, 0x1C, 0x26)),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0x28, 0x30, 0x40)),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(16),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(18, 16, 18, 12),
                 Margin = new Thickness(0, 0, 0, 12)
             };
+            BindThemeBrush(card, Border.BackgroundProperty, "SurfaceCardBrush", Color.FromRgb(0x1F, 0x25, 0x32));
+            BindThemeBrush(card, Border.BorderBrushProperty, "StrokeSubtleBrush", Color.FromRgb(0x2D, 0x36, 0x48));
 
             var secPanel = new StackPanel();
-            secPanel.Children.Add(new TextBlock
+            var secTitle = new TextBlock
             {
                 Text = sec.Title,
-                FontSize = 15,
+                FontSize = 14.5,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = new SolidColorBrush(Color.FromRgb(0xF1, 0xF5, 0xF9)),
-                Margin = new Thickness(0, 0, 0, string.IsNullOrWhiteSpace(sec.Description) ? 10 : 4)
-            });
+                Margin = new Thickness(0, 0, 0, string.IsNullOrWhiteSpace(sec.Description) ? 12 : 4)
+            };
+            BindThemeBrush(secTitle, TextBlock.ForegroundProperty, "TextPrimaryBrush", Color.FromRgb(0xF0, 0xF5, 0xFA));
+            secPanel.Children.Add(secTitle);
 
             if (!string.IsNullOrWhiteSpace(sec.Description))
             {
-                secPanel.Children.Add(new TextBlock
+                var secDesc = new TextBlock
                 {
                     Text = sec.Description,
                     FontSize = 12,
-                    Foreground = new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8)),
                     TextWrapping = TextWrapping.Wrap,
-                    Margin = new Thickness(0, 0, 0, 10)
-                });
+                    Margin = new Thickness(0, 0, 0, 12)
+                };
+                BindThemeBrush(secDesc, TextBlock.ForegroundProperty, "TextSecondaryBrush", Color.FromRgb(0x9A, 0xA9, 0xC0));
+                secPanel.Children.Add(secDesc);
             }
 
             foreach (var field in sec.Fields)
@@ -89,6 +91,8 @@ public sealed class SchemaConfigProvider : IModConfigProvider
         return new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Background = Brushes.Transparent,
             Content = rootStack
         };
     }
@@ -135,10 +139,10 @@ public sealed class SchemaConfigProvider : IModConfigProvider
         {
             Text = string.IsNullOrWhiteSpace(f.Label) ? f.Key : f.Label,
             FontSize = 13,
-            Foreground = new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0)),
             VerticalAlignment = VerticalAlignment.Center,
             ToolTip = string.IsNullOrWhiteSpace(f.Tooltip) ? null : f.Tooltip
         };
+        BindThemeBrush(label, TextBlock.ForegroundProperty, "TextPrimaryBrush", Color.FromRgb(0xE2, 0xE8, 0xF0));
         Grid.SetColumn(label, 0);
         grid.Children.Add(label);
 
@@ -151,8 +155,13 @@ public sealed class SchemaConfigProvider : IModConfigProvider
             {
                 IsChecked = ReadBool(initial, false),
                 VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Left,
                 ToolTip = string.IsNullOrWhiteSpace(f.Tooltip) ? null : f.Tooltip
             };
+            if (Application.Current?.TryFindResource("FluentToggleSwitch") is Style toggleStyle)
+            {
+                cb.Style = toggleStyle;
+            }
             _getters[f.Key] = () => cb.IsChecked == true;
             _setters[f.Key] = e => cb.IsChecked = ReadBool(e, false);
             editor = cb;
@@ -171,10 +180,10 @@ public sealed class SchemaConfigProvider : IModConfigProvider
                 Width = 84,
                 TextAlignment = TextAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Center,
-                FontFamily = new FontFamily("Consolas"),
-                Foreground = new SolidColorBrush(Color.FromRgb(0x38, 0xBD, 0xF8)),
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
                 Margin = new Thickness(10, 0, 0, 0)
             };
+            BindThemeBrush(valueText, TextBlock.ForegroundProperty, "AccentBrush", Color.FromRgb(0x72, 0xCE, 0xFF));
             DockPanel.SetDock(valueText, Dock.Right);
 
             var slider = new Slider
@@ -213,7 +222,8 @@ public sealed class SchemaConfigProvider : IModConfigProvider
             {
                 ItemsSource = f.Choices,
                 SelectedItem = ReadString(initial, f.Choices[0]),
-                MinWidth = 180
+                MinWidth = 180,
+                HorizontalAlignment = HorizontalAlignment.Stretch
             };
             if (combo.SelectedIndex < 0) combo.SelectedIndex = 0;
             _getters[f.Key] = () => combo.SelectedItem?.ToString() ?? f.Choices[0];
@@ -231,6 +241,10 @@ public sealed class SchemaConfigProvider : IModConfigProvider
                 Text = ReadString(initial, ""),
                 VerticalAlignment = VerticalAlignment.Center
             };
+            if (Application.Current?.TryFindResource("FluentTextBox") is Style tbStyle)
+            {
+                tb.Style = tbStyle;
+            }
             _getters[f.Key] = () => tb.Text;
             _setters[f.Key] = e => tb.Text = ReadString(e, "");
             editor = tb;
@@ -239,6 +253,18 @@ public sealed class SchemaConfigProvider : IModConfigProvider
         Grid.SetColumn(editor, 1);
         grid.Children.Add(editor);
         return grid;
+    }
+
+    private static void BindThemeBrush(FrameworkElement el, DependencyProperty prop, string resourceKey, Color fallback)
+    {
+        if (Application.Current is not null)
+        {
+            el.SetResourceReference(prop, resourceKey);
+        }
+        else
+        {
+            el.SetValue(prop, new SolidColorBrush(fallback));
+        }
     }
 
     private static Dictionary<string, JsonElement> LoadExistingValues(string path)

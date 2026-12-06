@@ -476,6 +476,16 @@ await RunTestAsync("RulesAutoExtraction_And_FcmodArchiveInstall", () =>
             "Expected auto-extracted rule:* semantic conflict allowing force launch");
         Assert(plan.Diagnostics.Count(d => d.Kind == "semantic_replace_conflict") == 2,
             $"Expected 2 rule collisions (world+weapon), got {plan.Diagnostics.Count(d => d.Kind == "semantic_replace_conflict")}");
+
+        // Verify UninstallMod safety & cleanup
+        var badUninstall = reg.UninstallMod("..\\escape");
+        Assert(!badUninstall.Ok, "UninstallMod must reject path traversal");
+        reg.SaveEnabledModIds(["rule-mod-a", "rule-mod-b"]);
+        var uRes = reg.UninstallMod("rule-mod-b");
+        Assert(uRes.Ok, $"UninstallMod failed: {uRes.Error}");
+        var (afterMods, afterPlan) = reg.DiscoverAllModsWithResolution([], forceLaunch: false);
+        Assert(afterMods.Count == 1 && afterMods[0].Id == "rule-mod-a", "Only rule-mod-a should remain after uninstall");
+        Assert(afterPlan.CanLaunchNormally, "Conflict must disappear after uninstalling rule-mod-b");
     }
     finally
     {
@@ -506,6 +516,23 @@ await RunTestAsync("Portable LauncherService path resolution", () =>
             $"Unexpected portable runtime path: {svc.RuntimeDllPath}");
         Assert(svc.RuntimeLogPath.EndsWith(Path.Combine("logs", "fc_runtime.log"), StringComparison.OrdinalIgnoreCase),
             $"Unexpected portable log path: {svc.RuntimeLogPath}");
+
+        // Verify fast O(1) tail reader & ClearRuntimeLog on a large log file
+        Directory.CreateDirectory(Path.Combine(tmpRoot, "logs"));
+        using (var sw = new StreamWriter(svc.RuntimeLogPath, false, Encoding.UTF8))
+        {
+            for (int i = 1; i <= 6000; i++)
+            {
+                sw.WriteLine($"[INFO] line-{i:D5} padding-payload-0123456789abcdef0123456789abcdef");
+            }
+        }
+        var snap = svc.ReadRuntimeLogTailFast(maxLines: 50, maxTailBytes: 16 * 1024);
+        Assert(snap.Exists && snap.WasTruncated && snap.Lines.Count == 50,
+            $"Expected truncated 50-line tail, got count={snap.Lines.Count}, trunc={snap.WasTruncated}");
+        Assert(snap.Lines[^1].Contains("line-06000"), $"Expected final line 6000, got {snap.Lines[^1]}");
+
+        var clr = svc.ClearRuntimeLog();
+        Assert(clr.Ok && svc.GetRuntimeLogFileSize() == 0, $"ClearRuntimeLog failed: {clr.Message}");
     }
     finally
     {
@@ -650,6 +677,76 @@ await RunTestAsync("OfflineEnvironmentService Vanilla <-> Offline lifecycle & EA
         File.WriteAllText(Path.Combine(steamBf1, "dinput8.dll"), "legacy");
         var qRes = env.QuarantineForeignFiles(steamBf1);
         Assert(qRes.Ok && !File.Exists(Path.Combine(steamBf1, "dinput8.dll")), "Quarantine must move foreign dinput8.dll out");
+
+        // Verify OOBE + Theme + Accent settings persistence & ThemeService color helpers
+        env.SaveSettings(new LauncherSettings
+        {
+            GameDirectory = steamBf1,
+            Theme = "System",
+            AccentColor = "#3B82F6",
+            OobeCompleted = true
+        });
+        var loadedSettings = env.LoadSettings();
+        Assert(loadedSettings.OobeCompleted && loadedSettings.Theme == "System" && loadedSettings.AccentColor == "#3B82F6",
+            "OOBE/Theme/Accent settings must persist cleanly");
+        Assert(ThemeService.ParsePreference("system") == AppThemePreference.System, "ParsePreference(system)");
+        Assert(ThemeService.NormalizeHex("3b82f6") == "#3B82F6", "NormalizeHex valid");
+        Assert(ThemeService.NormalizeHex("invalid") == ThemeService.DefaultAccentHex, "NormalizeHex fallback");
+
+        // Verify ModUiThemeAdapter remaps hardcoded dark brushes to DynamicResource tokens while preserving vivid buttons
+        Exception? staEx = null;
+        var sta = new Thread(() =>
+        {
+            try
+            {
+                var card = new System.Windows.Controls.Border
+                {
+                    Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x17, 0x1C, 0x26)),
+                    BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x28, 0x30, 0x40))
+                };
+                var header = new System.Windows.Controls.TextBlock
+                {
+                    Text = "Title",
+                    Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x38, 0xBD, 0xF8))
+                };
+                var body = new System.Windows.Controls.TextBlock
+                {
+                    Text = "Body",
+                    Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xF1, 0xF5, 0xF9))
+                };
+                var vividBtn = new System.Windows.Controls.Button
+                {
+                    Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x25, 0x63, 0xEB)),
+                    Foreground = System.Windows.Media.Brushes.White
+                };
+                var stack = new System.Windows.Controls.StackPanel();
+                stack.Children.Add(header);
+                stack.Children.Add(body);
+                stack.Children.Add(vividBtn);
+                card.Child = stack;
+
+                ModUiThemeAdapter.Adapt(card);
+
+                Assert(card.ReadLocalValue(System.Windows.Controls.Border.BackgroundProperty) is not System.Windows.Media.SolidColorBrush,
+                    "Dark card background should be bound to DynamicResource");
+                Assert(header.ReadLocalValue(System.Windows.Controls.TextBlock.ForegroundProperty) is not System.Windows.Media.SolidColorBrush,
+                    "Cyan header foreground should be bound to AccentBrush DynamicResource");
+                Assert(body.ReadLocalValue(System.Windows.Controls.TextBlock.ForegroundProperty) is not System.Windows.Media.SolidColorBrush,
+                    "Light text foreground should be bound to TextPrimaryBrush DynamicResource");
+                Assert(vividBtn.ReadLocalValue(System.Windows.Controls.Control.BackgroundProperty) is System.Windows.Media.SolidColorBrush,
+                    "Vivid accent button background must be preserved");
+                Assert(vividBtn.ReadLocalValue(System.Windows.Controls.Control.ForegroundProperty) is System.Windows.Media.SolidColorBrush,
+                    "Vivid accent button white foreground must be preserved");
+            }
+            catch (Exception ex)
+            {
+                staEx = ex;
+            }
+        });
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+        sta.Join();
+        if (staEx is not null) throw staEx;
     }
     finally
     {
