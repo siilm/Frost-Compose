@@ -1,6 +1,7 @@
 #include "bf1/assets/asset_composer.hpp"
 #include "bf1/factory/world_composer.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
+#include "core/conflict_solver.hpp"
 #include "core/hook_hub.hpp"
 #include "core/ipc_server.hpp"
 #include "core/json_mini.hpp"
@@ -527,6 +528,115 @@ void test_asset_composer_rules() {
     EXPECT_TRUE(composer.list_rules().empty());
 }
 
+void test_conflict_solver_shared_vectors() {
+    using namespace fc::conflict;
+
+    // Locate tests/conflict_solver_vectors.json from CWD or parent directory
+    std::filesystem::path vec_path = std::filesystem::path("tests") / "conflict_solver_vectors.json";
+    if (!std::filesystem::exists(vec_path)) {
+        vec_path = std::filesystem::path("..") / "tests" / "conflict_solver_vectors.json";
+    }
+    EXPECT_TRUE(std::filesystem::exists(vec_path));
+
+    std::ifstream ifs(vec_path, std::ios::binary);
+    EXPECT_TRUE(ifs.good());
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string raw = ss.str();
+
+    std::string vectors_arr;
+    EXPECT_TRUE(fc::json::extract_raw_param(raw, "vectors", vectors_arr));
+
+    auto split_array = [](std::string_view arr) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        size_t i = 0;
+        fc::json::detail::skip_ws(arr, i);
+        if (i >= arr.size() || arr[i] != '[') return out;
+        ++i;
+        while (i < arr.size()) {
+            fc::json::detail::skip_ws(arr, i);
+            if (i < arr.size() && arr[i] == ']') break;
+            std::string elem;
+            if (!fc::json::detail::skip_value(arr, i, elem)) break;
+            out.push_back(std::move(elem));
+            fc::json::detail::skip_ws(arr, i);
+            if (i < arr.size() && arr[i] == ',') ++i;
+            else break;
+        }
+        return out;
+    };
+
+    const auto vec_objs = split_array(vectors_arr);
+    EXPECT_TRUE(vec_objs.size() == 10u);
+
+    for (const auto& vobj : vec_objs) {
+        std::string vname;
+        EXPECT_TRUE(fc::json::extract_string_param(vobj, "name", vname));
+
+        bool force_launch = false;
+        fc::json::extract_bool_param(vobj, "force_launch", force_launch);
+
+        std::string mods_arr;
+        EXPECT_TRUE(fc::json::extract_raw_param(vobj, "mods", mods_arr));
+        std::vector<ModManifest> manifests;
+        for (const auto& mraw : split_array(mods_arr)) {
+            ModManifest m{};
+            EXPECT_TRUE(parse_mod_manifest_json(mraw, m));
+            manifests.push_back(std::move(m));
+        }
+
+        const auto res = solve_mod_graph(manifests, force_launch);
+
+        std::string exp_obj;
+        EXPECT_TRUE(fc::json::extract_raw_param(vobj, "expect", exp_obj));
+
+        bool exp_fatal = false, exp_sem = false, exp_norm = false, exp_force = false;
+        EXPECT_TRUE(fc::json::extract_bool_param(exp_obj, "has_fatal_errors", exp_fatal));
+        EXPECT_TRUE(fc::json::extract_bool_param(exp_obj, "has_semantic_conflicts", exp_sem));
+        EXPECT_TRUE(fc::json::extract_bool_param(exp_obj, "can_launch_normally", exp_norm));
+        EXPECT_TRUE(fc::json::extract_bool_param(exp_obj, "can_force_launch", exp_force));
+
+        EXPECT_TRUE(res.has_fatal_errors() == exp_fatal);
+        EXPECT_TRUE(res.has_semantic_conflicts() == exp_sem);
+        EXPECT_TRUE(res.can_launch_normally() == exp_norm);
+        EXPECT_TRUE(res.can_force_launch() == exp_force);
+
+        std::string exp_order_arr;
+        EXPECT_TRUE(fc::json::extract_raw_param(exp_obj, "load_order", exp_order_arr));
+        const auto exp_order_raw = split_array(exp_order_arr);
+        EXPECT_TRUE(res.load_order.size() == exp_order_raw.size());
+        for (size_t k = 0; k < exp_order_raw.size() && k < res.load_order.size(); ++k) {
+            std::string id;
+            size_t p = 0;
+            EXPECT_TRUE(fc::json::detail::parse_string(exp_order_raw[k], p, id));
+            EXPECT_TRUE(res.load_order[k] == id);
+        }
+
+        std::string exp_states_obj;
+        EXPECT_TRUE(fc::json::extract_raw_param(exp_obj, "states", exp_states_obj));
+        for (const auto& m : res.mods) {
+            std::string exp_st;
+            if (fc::json::extract_string_param(exp_states_obj, m.id, exp_st)) {
+                EXPECT_TRUE(std::string(lifecycle_state_to_string(m.state)) == exp_st);
+            }
+        }
+
+        std::string exp_kinds_arr;
+        EXPECT_TRUE(fc::json::extract_raw_param(exp_obj, "diagnostic_kinds", exp_kinds_arr));
+        const auto exp_kinds_raw = split_array(exp_kinds_arr);
+        EXPECT_TRUE(res.diagnostics.size() == exp_kinds_raw.size());
+        for (size_t k = 0; k < exp_kinds_raw.size() && k < res.diagnostics.size(); ++k) {
+            std::string kind;
+            size_t p = 0;
+            EXPECT_TRUE(fc::json::detail::parse_string(exp_kinds_raw[k], p, kind));
+            EXPECT_TRUE(res.diagnostics[k].kind == kind);
+        }
+
+        const std::string diag_json = format_diagnostics_json(res, "runtime");
+        EXPECT_TRUE(diag_json.find("\"stage_completed\":\"runtime\"") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -542,7 +652,8 @@ int main() {
         {"ipc_server", test_ipc_server},
         {"synthetic_bf1_rtti_probe", test_synthetic_bf1_rtti_probe},
         {"world_composer_rules", test_world_composer_rules},
-        {"asset_composer_rules", test_asset_composer_rules}
+        {"asset_composer_rules", test_asset_composer_rules},
+        {"conflict_solver_shared_vectors", test_conflict_solver_shared_vectors}
     };
 
     for (const auto& c : cases) {

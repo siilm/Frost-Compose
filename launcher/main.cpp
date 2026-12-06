@@ -433,12 +433,14 @@ std::wstring build_offline_bf1_default_args(const std::wstring& existing_args, b
     return out;
 }
 
-int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, const std::wstring& dll_path, DWORD delay_ms, bool early) {
+int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, const std::wstring& dll_path, DWORD delay_ms, bool early, bool force_launch) {
     std::filesystem::path p(exe_path);
     if (!std::filesystem::exists(p)) {
         std::cerr << "[ERROR] Target executable not found: " << wide_to_utf8(exe_path) << "\n";
         return 1;
     }
+
+    SetEnvironmentVariableW(L"FC_FORCE_LAUNCH", force_launch ? L"1" : L"0");
 
     const std::wstring exe_name = p.filename().wstring();
     const bool is_bf1_offline = iequals_w(exe_name, L"BF1OFFLINE.exe");
@@ -661,6 +663,7 @@ int main(int argc, char** argv) {
         std::wstring dll_path = default_runtime_dll_path();
         DWORD delay_ms = 2000;
         bool early = false;
+        bool force_launch = false;
 
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
@@ -674,13 +677,15 @@ int main(int argc, char** argv) {
                 delay_ms = static_cast<DWORD>(std::stoul(argv[++i]));
             } else if (a == "--early") {
                 early = true;
+            } else if (a == "--force-launch") {
+                force_launch = true;
             }
         }
         if (exe_path.empty()) {
             std::cerr << "[ERROR] Specify --exe\n";
             return 1;
         }
-        return cmd_launch(exe_path, extra_args, dll_path, delay_ms, early);
+        return cmd_launch(exe_path, extra_args, dll_path, delay_ms, early, force_launch);
     }
 
     if (cmd == "eject") {

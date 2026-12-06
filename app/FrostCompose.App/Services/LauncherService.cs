@@ -148,11 +148,12 @@ public sealed class LauncherService
         return "";
     }
 
-    public Task<LauncherExecResult> LaunchAndInjectAsync(string exePath, string args = "", int delayMs = 4000, bool earlyInject = true, CancellationToken ct = default)
+    public Task<LauncherExecResult> LaunchAndInjectAsync(string exePath, string args = "", int delayMs = 4000, bool earlyInject = true, bool forceLaunch = false, CancellationToken ct = default)
     {
         string extra = string.IsNullOrWhiteSpace(args) ? "" : $" --args \"{args}\"";
         string earlyFlag = earlyInject ? " --early" : $" --delay-ms {delayMs}";
-        return RunLauncherAsync($"launch --exe \"{exePath}\"{extra} --dll \"{RuntimeDllPath}\"{earlyFlag}", ct);
+        string forceFlag = forceLaunch ? " --force-launch" : "";
+        return RunLauncherAsync($"launch --exe \"{exePath}\"{extra} --dll \"{RuntimeDllPath}\"{earlyFlag}{forceFlag}", ct);
     }
 
     public string ReadRuntimeLogTail(int maxLines = 120)

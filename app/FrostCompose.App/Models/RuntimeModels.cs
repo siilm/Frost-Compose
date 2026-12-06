@@ -272,3 +272,36 @@ public sealed class WorldListMeshesResponseDto
 }
 
 public sealed record ActivityLogEntry(string Timestamp, string Level, string Message);
+
+public sealed class RuntimeModDiagnosticEntryDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("stage")] public string Stage { get; set; } = "";
+    [JsonPropertyName("priority")] public int Priority { get; set; }
+    [JsonPropertyName("load_order")] public int LoadOrder { get; set; } = -1;
+    [JsonPropertyName("state")] public string State { get; set; } = "";
+    [JsonPropertyName("yielded_to")] public string YieldedTo { get; set; } = "";
+    [JsonPropertyName("reason")] public string Reason { get; set; } = "";
+    [JsonPropertyName("claimed_resources")] public List<string> ClaimedResources { get; set; } = [];
+}
+
+public sealed class RuntimeConflictEntryDto
+{
+    [JsonPropertyName("severity")] public string Severity { get; set; } = "";
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+    [JsonPropertyName("mod_a")] public string ModA { get; set; } = "";
+    [JsonPropertyName("mod_b")] public string ModB { get; set; } = "";
+    [JsonPropertyName("resource")] public string Resource { get; set; } = "";
+    [JsonPropertyName("action_taken")] public string ActionTaken { get; set; } = "";
+    [JsonPropertyName("message")] public string Message { get; set; } = "";
+}
+
+public sealed class ModDiagnosticsResponseDto
+{
+    [JsonPropertyName("stage_completed")] public string StageCompleted { get; set; } = "none";
+    [JsonPropertyName("force_launched")] public bool ForceLaunched { get; set; }
+    [JsonPropertyName("has_fatal_errors")] public bool HasFatalErrors { get; set; }
+    [JsonPropertyName("has_semantic_conflicts")] public bool HasSemanticConflicts { get; set; }
+    [JsonPropertyName("mods")] public List<RuntimeModDiagnosticEntryDto> Mods { get; set; } = [];
+    [JsonPropertyName("conflicts")] public List<RuntimeConflictEntryDto> Conflicts { get; set; } = [];
+}

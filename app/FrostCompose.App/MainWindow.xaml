@@ -202,9 +202,39 @@
                                     <TextBox Grid.Column="3" Text="{Binding LaunchDelayMs, UpdateSourceTrigger=PropertyChanged}"/>
                                 </Grid>
                                 <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
-                                    <CheckBox Content="早期注入（--early，推荐：供 bf1-robot 等启动期模组在引擎初始化前载入）"
-                                              IsChecked="{Binding LaunchEarlyInject}" VerticalAlignment="Center"/>
+                                    <CheckBox Content="早期注入（--early，推荐：供早期模组在引擎初始化前载入）"
+                                              IsChecked="{Binding LaunchEarlyInject}" VerticalAlignment="Center" Margin="0,0,18,0"/>
+                                    <CheckBox Content="忽略语义独占冲突并强制启动（--force-launch）"
+                                              IsChecked="{Binding AllowForceLaunchOnConflict}" Foreground="#FCD34D" VerticalAlignment="Center">
+                                        <CheckBox.Style>
+                                            <Style TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding HasModSemanticConflicts}" Value="True">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </CheckBox.Style>
+                                    </CheckBox>
                                 </StackPanel>
+                                <!-- Pre-launch conflict / dependency diagnostic banner -->
+                                <Border Background="#2A1616" BorderBrush="{StaticResource AccentWarn}" BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,0,0,10">
+                                    <Border.Style>
+                                        <Style TargetType="Border">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding HasModDiagnosticBanner}" Value="True">
+                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Border.Style>
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding ModConflictBannerTitle}" FontSize="12.5" FontWeight="SemiBold" Foreground="#FDE68A" TextWrapping="Wrap"/>
+                                        <TextBlock Text="{Binding ModConflictBannerDetail}" FontSize="11.5" Foreground="#FCA5A5" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                                    </StackPanel>
+                                </Border>
                                 <StackPanel Orientation="Horizontal">
                                     <Button Content="启动并注入（Launch &amp; Inject）" Style="{StaticResource PrimaryButton}" Command="{Binding LaunchAndInjectCommand}" Margin="0,0,10,0"/>
                                     <Button Content="注入到已运行进程（Attach）" Style="{StaticResource SubtleButton}" Command="{Binding AttachCommand}" Margin="0,0,10,0"/>
@@ -239,10 +269,11 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
 
-                    <TextBlock Grid.Row="0" Text="模组管理（C-ABI Plugins &amp; Local Mods）" FontSize="20" FontWeight="Bold" Margin="0,0,0,12"/>
+                    <TextBlock Grid.Row="0" Text="模组管理（Unified Mod Packages &amp; Conflict Diagnostics）" FontSize="20" FontWeight="Bold" Margin="0,0,0,12"/>
 
                     <!-- Legacy dinput8.dll conflict warning banner -->
                     <Border Grid.Row="1" Background="#2A1F0D" BorderBrush="{StaticResource AccentWarn}" BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,10">
@@ -259,13 +290,45 @@
                         <DockPanel>
                             <Button DockPanel.Dock="Right" Content="一键停用旧版 dinput8.dll" Style="{StaticResource PrimaryButton}" Command="{Binding DisableLegacyDinput8Command}" Margin="12,0,0,0" VerticalAlignment="Center"/>
                             <StackPanel VerticalAlignment="Center">
-                                <TextBlock Text="检测到游戏目录仍残留旧版 dinput8.dll 代理，会绕过 Frost Compose 强制加载离线人机（禁用模组也无法阻止）" FontSize="12.5" FontWeight="SemiBold" Foreground="#FDE68A" TextWrapping="Wrap"/>
+                                <TextBlock Text="检测到游戏目录仍残留旧版 dinput8.dll 代理，会绕过 Frost Compose 强制加载第三方代理（禁用模组也无法阻止）" FontSize="12.5" FontWeight="SemiBold" Foreground="#FDE68A" TextWrapping="Wrap"/>
                                 <TextBlock Text="{Binding LegacyDinput8Path}" FontSize="11" FontFamily="Consolas" Foreground="#FCD34D" Margin="0,2,0,0"/>
                             </StackPanel>
                         </DockPanel>
                     </Border>
 
-                    <Border Grid.Row="2" Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                    <!-- Mod dependency & semantic conflict banner -->
+                    <Border Grid.Row="2" Background="#2A1616" BorderBrush="{StaticResource AccentWarn}" BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,10">
+                        <Border.Style>
+                            <Style TargetType="Border">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding HasModDiagnosticBanner}" Value="True">
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
+                        <DockPanel>
+                            <CheckBox DockPanel.Dock="Right" Content="忽略独占冲突并强制启动" IsChecked="{Binding AllowForceLaunchOnConflict}" Foreground="#FCD34D" VerticalAlignment="Center" Margin="12,0,0,0">
+                                <CheckBox.Style>
+                                    <Style TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding HasModSemanticConflicts}" Value="True">
+                                                <Setter Property="Visibility" Value="Visible"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </CheckBox.Style>
+                            </CheckBox>
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="{Binding ModConflictBannerTitle}" FontSize="12.5" FontWeight="SemiBold" Foreground="#FDE68A" TextWrapping="Wrap"/>
+                                <TextBlock Text="{Binding ModConflictBannerDetail}" FontSize="11.5" Foreground="#FCA5A5" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <Border Grid.Row="3" Style="{StaticResource CardBorder}" Margin="0,0,0,12">
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
@@ -280,7 +343,7 @@
                         </Grid>
                     </Border>
 
-                    <Border Grid.Row="3" Style="{StaticResource CardBorder}">
+                    <Border Grid.Row="4" Style="{StaticResource CardBorder}">
                         <DockPanel>
                             <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
                                 <TextBlock Text="已安装模组包（mods/*/mod.json）与运行中 DLL" Style="{StaticResource SectionTitle}" Margin="0"/>

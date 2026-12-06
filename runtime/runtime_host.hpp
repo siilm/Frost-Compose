@@ -5,6 +5,7 @@
 #include "bf1/factory/world_composer.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
 #include "bf1/world/world_service.hpp"
+#include "core/conflict_solver.hpp"
 #include "core/hook_hub.hpp"
 #include "core/ipc_server.hpp"
 #include "core/pe_info.hpp"
@@ -15,6 +16,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace fc {
@@ -58,6 +60,7 @@ private:
     bool is_mod_enabled_in_manifest(const std::string& target_id, bool default_enabled) const;
     void ensure_offline_lsx_bootstrap();
     void restore_offline_lsx_iat();
+    void ensure_mod_resolution_plan();
     void load_manifest_mods_for_stage(const std::string& target_stage);
     void load_local_mods_if_present();
 
@@ -79,9 +82,13 @@ private:
     fc::bf1::rtti::TypeInfoCatalog   rtti_catalog_;
     bool                             rtti_probed_ = false;
 
-    mutable std::mutex               mods_mu_;
-    std::vector<LoadedMod>           loaded_mods_;
-    FcHostApi                        host_api_{};
+    mutable std::mutex                             mods_mu_;
+    std::vector<LoadedMod>                         loaded_mods_;
+    fc::conflict::ResolutionResult                 mod_resolution_;
+    std::unordered_map<std::string, std::wstring>  manifest_dll_paths_;
+    bool                                           mod_plan_resolved_ = false;
+    std::string                                    mod_stage_completed_ = "none";
+    FcHostApi                                      host_api_{};
 
     fc::hook::HookHub                 hook_hub_;
     fc::ipc::PipeServer               ipc_server_;

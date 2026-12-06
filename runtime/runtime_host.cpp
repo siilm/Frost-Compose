@@ -807,12 +807,16 @@ void RuntimeHost::restore_offline_lsx_iat() {
     }
 }
 
-void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) {
+void RuntimeHost::ensure_mod_resolution_plan() {
+    {
+        std::lock_guard<std::mutex> lk(mods_mu_);
+        if (mod_plan_resolved_) return;
+    }
+
     std::error_code ec;
     const std::filesystem::path mods_dir = std::filesystem::path(runtime_dir_) / L".." / L"mods";
-    if (!std::filesystem::exists(mods_dir, ec) || !std::filesystem::is_directory(mods_dir, ec)) {
-        return;
-    }
+    std::vector<fc::conflict::ModManifest> manifests;
+    std::unordered_map<std::string, std::wstring> dll_paths;
 
     auto read_text_file = [](const std::filesystem::path& p, std::string& out) -> bool {
         std::ifstream ifs(p, std::ios::binary);
@@ -823,11 +827,10 @@ void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) 
         return true;
     };
 
-    // Parse mods/enabled_mods.json if present (array of mod id strings: ["bf1-robot", ...])
     bool has_enabled_list = false;
     std::unordered_set<std::string> enabled_ids;
     std::string enabled_raw;
-    if (read_text_file(mods_dir / L"enabled_mods.json", enabled_raw)) {
+    if (std::filesystem::exists(mods_dir, ec) && read_text_file(mods_dir / L"enabled_mods.json", enabled_raw)) {
         has_enabled_list = true;
         size_t pos = 0;
         while (pos < enabled_raw.size()) {
@@ -843,60 +846,144 @@ void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) 
         }
     }
 
-    std::vector<std::filesystem::path> mod_dirs;
-    for (const auto& entry : std::filesystem::directory_iterator(mods_dir, ec)) {
-        if (entry.is_directory(ec)) {
-            mod_dirs.push_back(entry.path());
+    if (std::filesystem::exists(mods_dir, ec) && std::filesystem::is_directory(mods_dir, ec)) {
+        std::vector<std::filesystem::path> mod_dirs;
+        for (const auto& entry : std::filesystem::directory_iterator(mods_dir, ec)) {
+            if (entry.is_directory(ec)) {
+                mod_dirs.push_back(entry.path());
+            }
+        }
+        std::sort(mod_dirs.begin(), mod_dirs.end());
+
+        for (const auto& dir : mod_dirs) {
+            std::string manifest_raw;
+            if (!read_text_file(dir / L"mod.json", manifest_raw)) {
+                continue;
+            }
+            fc::conflict::ModManifest m{};
+            if (!fc::conflict::parse_mod_manifest_json(manifest_raw, m)) {
+                fc::log::warn("modhost", "skipping malformed mod.json", {
+                    {"dir", fc::pe::wide_to_utf8(dir.wstring())}
+                });
+                continue;
+            }
+            if (m.id.empty()) {
+                m.id = fc::pe::wide_to_utf8(dir.filename().wstring());
+            }
+            const std::string low_id = to_lower_ascii(m.id);
+            m.enabled = has_enabled_list ? (enabled_ids.count(low_id) > 0) : m.enabled_by_default;
+            if (!m.runtime_dll.empty()) {
+                dll_paths[low_id] = (dir / fc::pe::utf8_to_wide(m.runtime_dll)).wstring();
+            }
+            manifests.push_back(std::move(m));
         }
     }
-    std::sort(mod_dirs.begin(), mod_dirs.end());
 
-    const std::string stage_low = to_lower_ascii(target_stage);
-    for (const auto& dir : mod_dirs) {
-        std::string manifest_raw;
-        if (!read_text_file(dir / L"mod.json", manifest_raw)) {
-            continue;
-        }
-        std::string mod_id;
-        std::string runtime_dll;
-        std::string load_stage = "runtime";
-        bool enabled_by_default = false;
-        fc::json::extract_string_param(manifest_raw, "id", mod_id);
-        fc::json::extract_string_param(manifest_raw, "runtime_dll", runtime_dll);
-        fc::json::extract_string_param(manifest_raw, "load_stage", load_stage);
-        fc::json::extract_bool_param(manifest_raw, "enabled_by_default", enabled_by_default);
+    bool force_launch = false;
+    wchar_t fl_buf[16]{};
+    if (GetEnvironmentVariableW(L"FC_FORCE_LAUNCH", fl_buf, static_cast<DWORD>(std::size(fl_buf))) > 0) {
+        force_launch = (fl_buf[0] == L'1' || fl_buf[0] == L't' || fl_buf[0] == L'T');
+    }
 
-        if (mod_id.empty()) {
-            mod_id = fc::pe::wide_to_utf8(dir.filename().wstring());
-        }
-        if (runtime_dll.empty() || to_lower_ascii(load_stage) != stage_low) {
-            continue;
-        }
+    auto plan = fc::conflict::solve_mod_graph(manifests, force_launch);
+    fc::log::info("modhost", "resolved unified mod dependency & conflict plan", {
+        {"mods_discovered", std::to_string(plan.mods.size())},
+        {"load_order_count", std::to_string(plan.load_order.size())},
+        {"fatal_errors", plan.has_fatal_errors() ? "true" : "false"},
+        {"semantic_conflicts", plan.has_semantic_conflicts() ? "true" : "false"},
+        {"force_launch", force_launch ? "true" : "false"}
+    });
 
-        const bool is_enabled = has_enabled_list
-            ? (enabled_ids.find(to_lower_ascii(mod_id)) != enabled_ids.end())
-            : enabled_by_default;
-        if (!is_enabled) {
-            continue;
-        }
-
-        const std::filesystem::path dll_path = dir / fc::pe::utf8_to_wide(runtime_dll);
-        std::string loaded_name;
-        std::string err;
-        if (!load_mod(dll_path.wstring(), loaded_name, err)) {
-            fc::log::warn("modhost", "failed to load manifest mod", {
-                {"id", mod_id},
-                {"stage", stage_low},
-                {"path", fc::pe::wide_to_utf8(dll_path.wstring())},
-                {"error", err}
+    for (const auto& d : plan.diagnostics) {
+        if (d.severity == fc::conflict::Severity::Fatal || d.severity == fc::conflict::Severity::Conflict) {
+            fc::log::warn("modhost", "mod conflict diagnostic", {
+                {"severity", fc::conflict::severity_to_string(d.severity)},
+                {"kind", d.kind},
+                {"mod_a", d.mod_a},
+                {"mod_b", d.mod_b},
+                {"resource", d.resource},
+                {"action", d.action_taken},
+                {"msg", d.message}
             });
         } else {
-            fc::log::info("modhost", "loaded manifest mod", {
-                {"id", mod_id},
+            fc::log::info("modhost", "mod resolution note", {
+                {"kind", d.kind},
+                {"mod_a", d.mod_a},
+                {"mod_b", d.mod_b},
+                {"resource", d.resource},
+                {"action", d.action_taken}
+            });
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(mods_mu_);
+    mod_resolution_ = std::move(plan);
+    manifest_dll_paths_ = std::move(dll_paths);
+    mod_plan_resolved_ = true;
+}
+
+void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) {
+    ensure_mod_resolution_plan();
+
+    const std::string stage_low = to_lower_ascii(target_stage);
+
+    struct LoadJob {
+        std::string  id;
+        std::wstring dll_path;
+        int32_t      load_order = -1;
+    };
+    std::vector<LoadJob> jobs;
+    {
+        std::lock_guard<std::mutex> lk(mods_mu_);
+        for (const auto& id : mod_resolution_.load_order) {
+            const std::string low_id = to_lower_ascii(id);
+            const auto* st = static_cast<const fc::conflict::ResolvedModState*>(nullptr);
+            for (const auto& m : mod_resolution_.mods) {
+                if (to_lower_ascii(m.id) == low_id) {
+                    st = &m;
+                    break;
+                }
+            }
+            if (!st || st->state != fc::conflict::LifecycleState::Active) continue;
+            if (to_lower_ascii(st->load_stage) != stage_low) continue;
+            auto pit = manifest_dll_paths_.find(low_id);
+            if (pit == manifest_dll_paths_.end() || pit->second.empty()) continue;
+            jobs.push_back(LoadJob{st->id, pit->second, st->load_order});
+        }
+    }
+
+    for (const auto& job : jobs) {
+        std::string loaded_name;
+        std::string err;
+        if (!load_mod(job.dll_path, loaded_name, err)) {
+            fc::log::warn("modhost", "failed to load manifest mod", {
+                {"id", job.id},
                 {"stage", stage_low},
+                {"order", std::to_string(job.load_order)},
+                {"path", fc::pe::wide_to_utf8(job.dll_path)},
+                {"error", err}
+            });
+            std::lock_guard<std::mutex> lk(mods_mu_);
+            for (auto& m : mod_resolution_.mods) {
+                if (to_lower_ascii(m.id) == to_lower_ascii(job.id)) {
+                    m.state = fc::conflict::LifecycleState::Failed;
+                    m.reason = err;
+                    break;
+                }
+            }
+        } else {
+            fc::log::info("modhost", "loaded manifest mod (topological order)", {
+                {"id", job.id},
+                {"stage", stage_low},
+                {"order", std::to_string(job.load_order)},
                 {"name", loaded_name}
             });
         }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mods_mu_);
+        mod_stage_completed_ = stage_low;
     }
 }
 
@@ -934,6 +1021,13 @@ void RuntimeHost::register_ipc_methods() {
     ipc_server_.register_method("ping", [](const std::string&, std::string& out_res, std::string&) {
         out_res = "{\"pong\":true,\"version\":" + fc::json::quote(kRuntimeVersion) +
                   ",\"pid\":" + std::to_string(GetCurrentProcessId()) + "}";
+        return true;
+    });
+
+    ipc_server_.register_method("get_mod_diagnostics", [this](const std::string&, std::string& out_res, std::string&) {
+        ensure_mod_resolution_plan();
+        std::lock_guard<std::mutex> lk(mods_mu_);
+        out_res = fc::conflict::format_diagnostics_json(mod_resolution_, mod_stage_completed_);
         return true;
     });
 

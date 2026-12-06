@@ -197,22 +197,39 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
 
         File.WriteAllText(Path.Combine(tmpMods, "fcbase_offline-basic", "mod.json"), """
         {
+          "schema_version": 2,
           "id": "fcbase_offline-basic",
           "name": "Offline Basic",
           "version": "1.0.0",
           "runtime_dll": "fc_mod_offline_basic.dll",
           "load_stage": "early",
-          "enabled_by_default": true
+          "enabled_by_default": true,
+          "capabilities": [
+            { "name": "bf1.offline_host", "mode": "replace" }
+          ],
+          "compatible_with": [
+            {
+              "mod": "bf1-robot",
+              "version": ">=1.0.0",
+              "on": ["cap:bf1.offline_host"],
+              "mode": "yield",
+              "note": "yielded to bf1-robot"
+            }
+          ]
         }
         """);
         File.WriteAllText(Path.Combine(tmpMods, "bf1-robot", "mod.json"), """
         {
+          "schema_version": 2,
           "id": "bf1-robot",
           "name": "BF1 Robot",
           "version": "1.0.0",
           "runtime_dll": "fc_mod_bf1_robot.dll",
           "load_stage": "early",
-          "enabled_by_default": false
+          "enabled_by_default": false,
+          "capabilities": [
+            { "name": "bf1.offline_host", "mode": "replace" }
+          ]
         }
         """);
         File.WriteAllText(Path.Combine(tmpMods, "sample-schema-mod", "mod.json"), """
@@ -252,12 +269,75 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
         tmpReg.SaveEnabledModIds(["fcbase_offline-basic", "bf1-robot"]);
         var d2 = tmpReg.DiscoverAllMods([]);
         var b2 = d2.First(m => m.Id == "fcbase_offline-basic");
-        Assert(b2.IsAutoYielded && b2.StatusBadge == "已自动退让 (bf1-robot)",
+        Assert(b2.IsAutoYielded && b2.StatusBadge.Contains("已退让"),
             $"Expected yield badge, got '{b2.StatusBadge}'");
     }
     finally
     {
         if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
+    }
+    return Task.CompletedTask;
+});
+
+await RunTestAsync("ConflictSolver_SharedSsotVectorsParity", () =>
+{
+    string root = LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory);
+    string vecPath = Path.Combine(root, "tests", "conflict_solver_vectors.json");
+    Assert(File.Exists(vecPath), $"Shared test vectors not found: {vecPath}");
+
+    using var doc = JsonDocument.Parse(File.ReadAllText(vecPath));
+    var vectors = doc.RootElement.GetProperty("vectors");
+    Assert(vectors.GetArrayLength() == 10, $"Expected 10 shared vectors, got {vectors.GetArrayLength()}");
+
+    var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+
+    foreach (var vec in vectors.EnumerateArray())
+    {
+        string name = vec.GetProperty("name").GetString() ?? "";
+        bool forceLaunch = vec.TryGetProperty("force_launch", out var fl) && fl.GetBoolean();
+
+        var inputs = new List<SolverModInput>();
+        foreach (var mEl in vec.GetProperty("mods").EnumerateArray())
+        {
+            var manifest = JsonSerializer.Deserialize<ModManifestDto>(mEl.GetRawText(), jsonOpts)!;
+            bool enabled = mEl.TryGetProperty("enabled", out var en) && en.GetBoolean();
+            inputs.Add(SolverModInput.FromManifest(manifest, enabled));
+        }
+
+        var res = ModConflictSolver.Solve(inputs, forceLaunch);
+        var exp = vec.GetProperty("expect");
+
+        Assert(res.HasFatalErrors == exp.GetProperty("has_fatal_errors").GetBoolean(), $"[{name}] has_fatal_errors mismatch");
+        Assert(res.HasSemanticConflicts == exp.GetProperty("has_semantic_conflicts").GetBoolean(), $"[{name}] has_semantic_conflicts mismatch");
+        Assert(res.CanLaunchNormally == exp.GetProperty("can_launch_normally").GetBoolean(), $"[{name}] can_launch_normally mismatch");
+        Assert(res.CanForceLaunch == exp.GetProperty("can_force_launch").GetBoolean(), $"[{name}] can_force_launch mismatch");
+
+        var expOrder = exp.GetProperty("load_order").EnumerateArray().Select(x => x.GetString()!).ToList();
+        Assert(res.LoadOrder.SequenceEqual(expOrder, StringComparer.Ordinal),
+            $"[{name}] load_order mismatch: got [{string.Join(",", res.LoadOrder)}], expected [{string.Join(",", expOrder)}]");
+
+        var expStates = exp.GetProperty("states");
+        foreach (var m in res.Mods)
+        {
+            if (expStates.TryGetProperty(m.Id, out var stEl))
+            {
+                string actualSt = m.State switch
+                {
+                    ModLifecycleState.Disabled => "disabled",
+                    ModLifecycleState.Active => "active",
+                    ModLifecycleState.Partial => "partial",
+                    ModLifecycleState.Yielded => "yielded",
+                    ModLifecycleState.ConflictBlocked => "conflict_blocked",
+                    _ => "failed"
+                };
+                Assert(actualSt == stEl.GetString(), $"[{name}] state mismatch for {m.Id}: got {actualSt}, expected {stEl.GetString()}");
+            }
+        }
+
+        var expKinds = exp.GetProperty("diagnostic_kinds").EnumerateArray().Select(x => x.GetString()!).ToList();
+        var actualKinds = res.Diagnostics.Select(d => d.Kind).ToList();
+        Assert(actualKinds.SequenceEqual(expKinds, StringComparer.Ordinal),
+            $"[{name}] diagnostic_kinds mismatch: got [{string.Join(",", actualKinds)}], expected [{string.Join(",", expKinds)}]");
     }
     return Task.CompletedTask;
 });

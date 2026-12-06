@@ -241,6 +241,50 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private string _legacyDinput8Path = "";
     public string LegacyDinput8Path { get => _legacyDinput8Path; set => SetProperty(ref _legacyDinput8Path, value); }
 
+    // ---- Conflict & Diagnostic State ----
+    public ObservableCollection<ConflictDiagnostic> ConflictDiagnostics { get; } = [];
+
+    private bool _hasModFatalErrors;
+    public bool HasModFatalErrors
+    {
+        get => _hasModFatalErrors;
+        set
+        {
+            if (SetProperty(ref _hasModFatalErrors, value))
+            {
+                OnPropertyChanged(nameof(HasModDiagnosticBanner));
+            }
+        }
+    }
+
+    private bool _hasModSemanticConflicts;
+    public bool HasModSemanticConflicts
+    {
+        get => _hasModSemanticConflicts;
+        set
+        {
+            if (SetProperty(ref _hasModSemanticConflicts, value))
+            {
+                OnPropertyChanged(nameof(HasModDiagnosticBanner));
+            }
+        }
+    }
+
+    public bool HasModDiagnosticBanner => HasModFatalErrors || HasModSemanticConflicts;
+
+    private string _modConflictBannerTitle = "";
+    public string ModConflictBannerTitle { get => _modConflictBannerTitle; set => SetProperty(ref _modConflictBannerTitle, value); }
+
+    private string _modConflictBannerDetail = "";
+    public string ModConflictBannerDetail { get => _modConflictBannerDetail; set => SetProperty(ref _modConflictBannerDetail, value); }
+
+    private bool _allowForceLaunchOnConflict;
+    public bool AllowForceLaunchOnConflict
+    {
+        get => _allowForceLaunchOnConflict;
+        set => SetProperty(ref _allowForceLaunchOnConflict, value);
+    }
+
     // ---- World Composer ----
     public ObservableCollection<NearbyObjectDto> NearbyObjects { get; } = [];
     public ObservableCollection<WorldRuleDto> WorldRules { get; } = [];
@@ -624,14 +668,34 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             AddLog("ERR", "请先选择有效的离线版 BF1OFFLINE.exe 路径");
             return;
         }
-        var bf1RobotMod = Mods.FirstOrDefault(m => string.Equals(m.Id, "bf1-robot", StringComparison.OrdinalIgnoreCase));
-        string botState = bf1RobotMod is { IsEnabled: true } ? "已启用 bf1-robot 离线人机模组" : "纯 Frost Compose 原生离线模式（未加载人机模组）";
+
+        // Pre-launch deterministic conflict & dependency verification
+        var (_, plan) = _modRegistry.DiscoverAllModsWithResolution([], AllowForceLaunchOnConflict);
+        ApplyResolutionDiagnostics(plan);
+
+        if (plan.HasFatalErrors)
+        {
+            string firstFatal = plan.Diagnostics.FirstOrDefault(d => d.Severity == ConflictSeverity.Fatal)?.Message ?? "存在缺失硬依赖或循环依赖";
+            AddLog("ERR", $"启动已阻止（致命依赖错误）: {firstFatal}");
+            return;
+        }
+
+        if (plan.HasSemanticConflicts && !AllowForceLaunchOnConflict)
+        {
+            string firstConflict = plan.Diagnostics.FirstOrDefault(d => d.Severity == ConflictSeverity.Conflict)?.Message ?? "检测到语义独占冲突";
+            AddLog("WARN", $"检测到模组独占冲突: {firstConflict}。请禁用冲突方，或勾选「忽略独占冲突并强制启动」后再启动。");
+            return;
+        }
+
         string modeDesc = LaunchEarlyInject ? "早期注入 --early" : $"延迟 {LaunchDelayMs}ms";
-        AddLog("INFO", $"正在启动并注入: {GameExePath} ({modeDesc}, {botState})");
+        string forceDesc = (plan.HasSemanticConflicts && AllowForceLaunchOnConflict) ? ", 已强制启动" : "";
+        string orderSummary = plan.LoadOrder.Count > 0 ? $"拓扑激活 {plan.LoadOrder.Count} 个模组: {string.Join(" -> ", plan.LoadOrder)}" : "无启用的清单元件模组";
+        AddLog("INFO", $"正在启动并注入: {GameExePath} ({modeDesc}{forceDesc}; {orderSummary})");
         _launchInFlight = true;
         try
         {
-            var res = await _launcher.LaunchAndInjectAsync(GameExePath, LaunchArgs, LaunchDelayMs, LaunchEarlyInject);
+            var res = await _launcher.LaunchAndInjectAsync(
+                GameExePath, LaunchArgs, LaunchDelayMs, LaunchEarlyInject, AllowForceLaunchOnConflict);
             string lastLine = res.Output
                 .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
                 .LastOrDefault() ?? FirstLine(res.Output);
@@ -728,18 +792,54 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    private void ApplyResolutionDiagnostics(ModResolutionResult plan, ModDiagnosticsResponseDto? runtimeDiag = null)
+    {
+        ConflictDiagnostics.Clear();
+        foreach (var d in plan.Diagnostics)
+        {
+            ConflictDiagnostics.Add(d);
+        }
+
+        bool fatal = plan.HasFatalErrors || (runtimeDiag?.HasFatalErrors == true);
+        bool sem = plan.HasSemanticConflicts || (runtimeDiag?.HasSemanticConflicts == true);
+        HasModFatalErrors = fatal;
+        HasModSemanticConflicts = sem;
+
+        if (fatal)
+        {
+            int cnt = plan.Diagnostics.Count(d => d.Severity == ConflictSeverity.Fatal);
+            ModConflictBannerTitle = $"⛔ 检测到 {cnt} 项致命依赖/循环错误（必须修复后才能启动）";
+            ModConflictBannerDetail = string.Join(" | ",
+                plan.Diagnostics.Where(d => d.Severity == ConflictSeverity.Fatal).Take(3).Select(d => d.Message));
+        }
+        else if (sem)
+        {
+            int cnt = plan.Diagnostics.Count(d => d.Severity == ConflictSeverity.Conflict);
+            ModConflictBannerTitle = $"⚠ 检测到 {cnt} 项模组语义独占冲突（建议禁用冲突方，或勾选「忽略独占冲突并强制启动」）";
+            ModConflictBannerDetail = string.Join(" | ",
+                plan.Diagnostics.Where(d => d.Severity == ConflictSeverity.Conflict).Take(3).Select(d => d.Message));
+        }
+        else
+        {
+            ModConflictBannerTitle = "";
+            ModConflictBannerDetail = "";
+        }
+    }
+
     private void RefreshLocalModListOnly()
     {
         CheckLegacyDinput8();
-        var items = _modRegistry.DiscoverAllMods([]);
+        var (items, plan) = _modRegistry.DiscoverAllModsWithResolution([], AllowForceLaunchOnConflict);
         Mods.Clear();
         foreach (var item in items) Mods.Add(item);
+        ApplyResolutionDiagnostics(plan);
     }
 
     private async Task RefreshModsAsync()
     {
         CheckLegacyDinput8();
         var runtimeLoaded = new List<LoadedModDto>();
+        ModDiagnosticsResponseDto? runtimeDiag = null;
         if (IsIpcConnected)
         {
             var res = await _ipc.CallAsync<ListModsResponseDto>("list_mods");
@@ -747,12 +847,39 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             {
                 runtimeLoaded = res.Value.Mods;
             }
+            var diagRes = await _ipc.CallAsync<ModDiagnosticsResponseDto>("get_mod_diagnostics");
+            if (diagRes.Ok && diagRes.Value is not null)
+            {
+                runtimeDiag = diagRes.Value;
+            }
         }
 
         string? prevId = SelectedMod?.Id;
-        var items = _modRegistry.DiscoverAllMods(runtimeLoaded);
+        var (items, plan) = _modRegistry.DiscoverAllModsWithResolution(runtimeLoaded, AllowForceLaunchOnConflict);
+
+        if (runtimeDiag is not null)
+        {
+            var rtById = runtimeDiag.Mods.ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
+            foreach (var item in items)
+            {
+                if (!item.IsManifestPackage || !rtById.TryGetValue(item.Id, out var rtm)) continue;
+                item.LifecycleState = rtm.State.ToLowerInvariant() switch
+                {
+                    "active" => ModLifecycleState.Active,
+                    "partial" => ModLifecycleState.Partial,
+                    "yielded" => ModLifecycleState.Yielded,
+                    "conflict_blocked" => ModLifecycleState.ConflictBlocked,
+                    "failed" => ModLifecycleState.Failed,
+                    _ => item.LifecycleState
+                };
+                if (!string.IsNullOrWhiteSpace(rtm.YieldedTo)) item.YieldedToModId = rtm.YieldedTo;
+                if (!string.IsNullOrWhiteSpace(rtm.Reason)) item.DiagnosticSummary = rtm.Reason;
+            }
+        }
+
         Mods.Clear();
         foreach (var item in items) Mods.Add(item);
+        ApplyResolutionDiagnostics(plan, runtimeDiag);
 
         if (!string.IsNullOrEmpty(prevId))
         {

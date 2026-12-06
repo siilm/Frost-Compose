@@ -1,0 +1,374 @@
+{
+  "vectors": [
+    {
+      "name": "freecam_camrecord_observe_lease_no_false_positive",
+      "force_launch": false,
+      "mods": [
+        {
+          "id": "example-freecam",
+          "version": "1.0.0",
+          "priority": 10,
+          "enabled": true,
+          "capabilities": [
+            { "name": "bf1.camera", "mode": "lease" },
+            { "name": "bf1.input", "mode": "lease" }
+          ]
+        },
+        {
+          "id": "example-camrecord",
+          "version": "1.0.0",
+          "priority": 20,
+          "enabled": true,
+          "capabilities": [
+            { "name": "bf1.camera", "mode": "observe" },
+            { "name": "bf1.camera", "mode": "lease" }
+          ]
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": false,
+        "has_semantic_conflicts": false,
+        "can_launch_normally": true,
+        "can_force_launch": true,
+        "load_order": ["example-freecam", "example-camrecord"],
+        "states": {
+          "example-freecam": "active",
+          "example-camrecord": "active"
+        },
+        "diagnostic_kinds": ["shared_resource"]
+      }
+    },
+    {
+      "name": "unwaived_replace_conflict_allows_force_launch",
+      "force_launch": false,
+      "mods": [
+        {
+          "id": "host-alpha",
+          "version": "1.0.0",
+          "priority": 0,
+          "enabled": true,
+          "capabilities": [{ "name": "bf1.offline_host", "mode": "replace" }]
+        },
+        {
+          "id": "host-beta",
+          "version": "1.0.0",
+          "priority": 0,
+          "enabled": true,
+          "capabilities": [{ "name": "bf1.offline_host", "mode": "replace" }]
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": false,
+        "has_semantic_conflicts": true,
+        "can_launch_normally": false,
+        "can_force_launch": true,
+        "load_order": ["host-alpha", "host-beta"],
+        "states": {
+          "host-alpha": "active",
+          "host-beta": "active"
+        },
+        "diagnostic_kinds": ["semantic_replace_conflict"]
+      }
+    },
+    {
+      "name": "single_sided_compatible_with_cooperate_and_load_after",
+      "force_launch": false,
+      "mods": [
+        {
+          "id": "mod-a",
+          "version": "1.0.0",
+          "priority": 0,
+          "enabled": true,
+          "capabilities": [{ "name": "bf1.offline_host", "mode": "replace" }],
+          "compatible_with": [
+            {
+              "mod": "mod-b",
+              "version": ">=1.0.0 <2.0.0",
+              "on": ["cap:bf1.offline_host"],
+              "load_after": true,
+              "mode": "cooperate"
+            }
+          ]
+        },
+        {
+          "id": "mod-b",
+          "version": "1.4.2",
+          "priority": 10,
+          "enabled": true,
+          "capabilities": [{ "name": "bf1.offline_host", "mode": "replace" }]
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": false,
+        "has_semantic_conflicts": false,
+        "can_launch_normally": true,
+        "can_force_launch": true,
+        "load_order": ["mod-b", "mod-a"],
+        "states": {
+          "mod-a": "active",
+          "mod-b": "active"
+        },
+        "diagnostic_kinds": ["cooperating"]
+      }
+    },
+    {
+      "name": "expired_semver_waiver_reverts_to_conflict",
+      "force_launch": false,
+      "mods": [
+        {
+          "id": "mod-a",
+          "version": "1.0.0",
+          "enabled": true,
+          "capabilities": [{ "name": "bf1.offline_host", "mode": "replace" }],
+          "compatible_with": [
+            {
+              "mod": "mod-b",
+              "version": ">=1.0.0 <2.0.0",
+              "on": ["bf1.offline_host"],
+              "mode": "cooperate"
+            }
+          ]
+        },
+        {
+          "id": "mod-b",
+          "version": "2.0.0",
+          "enabled": true,
+          "capabilities": [{ "name": "bf1.offline_host", "mode": "replace" }]
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": false,
+        "has_semantic_conflicts": true,
+        "can_launch_normally": false,
+        "can_force_launch": true,
+        "load_order": ["mod-a", "mod-b"],
+        "states": {
+          "mod-a": "active",
+          "mod-b": "active"
+        },
+        "diagnostic_kinds": ["semantic_replace_conflict"]
+      }
+    },
+    {
+      "name": "yield_waiver_skips_yielded_mod_cleanly",
+      "force_launch": false,
+      "mods": [
+        {
+          "id": "base-offline",
+          "version": "1.0.0",
+          "enabled": true,
+          "capabilities": [
+            { "name": "bf1.offline_host", "mode": "replace" },
+            { "name": "bf1.sparta.bridge", "mode": "layer" }
+          ],
+          "compatible_with": [
+            {
+              "mod": "director-host",
+              "version": ">=1.0.0",
+              "on": ["cap:bf1.offline_host"],
+              "mode": "yield",
+              "note": "yielded to director-host"
+            }
+          ]
+        },
+        {
+          "id": "director-host",
+          "version": "1.2.0",
+          "enabled": true,
+          "capabilities": [{ "name": "bf1.offline_host", "mode": "replace" }]
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": false,
+        "has_semantic_conflicts": false,
+        "can_launch_normally": true,
+        "can_force_launch": true,
+        "load_order": ["director-host"],
+        "states": {
+          "base-offline": "yielded",
+          "director-host": "active"
+        },
+        "diagnostic_kinds": ["yielded"]
+      }
+    },
+    {
+      "name": "mutual_yield_tie_break_keeps_lower_priority",
+      "force_launch": false,
+      "mods": [
+        {
+          "id": "alpha",
+          "version": "1.0.0",
+          "priority": 10,
+          "enabled": true,
+          "capabilities": [{ "name": "bf1.offline_host", "mode": "replace" }],
+          "compatible_with": [{ "mod": "beta", "on": ["*"], "mode": "yield" }]
+        },
+        {
+          "id": "beta",
+          "version": "1.0.0",
+          "priority": 5,
+          "enabled": true,
+          "capabilities": [{ "name": "bf1.offline_host", "mode": "replace" }],
+          "compatible_with": [{ "mod": "alpha", "on": ["*"], "mode": "yield" }]
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": false,
+        "has_semantic_conflicts": false,
+        "can_launch_normally": true,
+        "can_force_launch": true,
+        "load_order": ["beta"],
+        "states": {
+          "alpha": "yielded",
+          "beta": "active"
+        },
+        "diagnostic_kinds": ["yielded"]
+      }
+    },
+    {
+      "name": "missing_hard_dependency_is_fatal_and_transitive",
+      "force_launch": true,
+      "mods": [
+        {
+          "id": "addon-mid",
+          "version": "1.0.0",
+          "enabled": true,
+          "depends": [{ "mod": "missing-core", "version": ">=1.0.0" }]
+        },
+        {
+          "id": "addon-top",
+          "version": "1.0.0",
+          "enabled": true,
+          "depends": [{ "mod": "addon-mid", "version": ">=1.0.0" }]
+        },
+        {
+          "id": "independent-ok",
+          "version": "1.0.0",
+          "enabled": true
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": true,
+        "has_semantic_conflicts": false,
+        "can_launch_normally": false,
+        "can_force_launch": false,
+        "load_order": ["independent-ok"],
+        "states": {
+          "addon-mid": "conflict_blocked",
+          "addon-top": "conflict_blocked",
+          "independent-ok": "active"
+        },
+        "diagnostic_kinds": ["missing_dependency", "missing_dependency"]
+      }
+    },
+    {
+      "name": "cyclic_load_after_is_fatal",
+      "force_launch": false,
+      "mods": [
+        {
+          "id": "cycle-a",
+          "version": "1.0.0",
+          "enabled": true,
+          "load_after": ["cycle-b"]
+        },
+        {
+          "id": "cycle-b",
+          "version": "1.0.0",
+          "enabled": true,
+          "load_after": ["cycle-a"]
+        },
+        {
+          "id": "clean-c",
+          "version": "1.0.0",
+          "enabled": true
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": true,
+        "has_semantic_conflicts": false,
+        "can_launch_normally": false,
+        "can_force_launch": false,
+        "load_order": ["clean-c"],
+        "states": {
+          "cycle-a": "failed",
+          "cycle-b": "failed",
+          "clean-c": "active"
+        },
+        "diagnostic_kinds": ["cyclic_dependency", "cyclic_dependency"]
+      }
+    },
+    {
+      "name": "vfs_and_fbasset_collision_detected_prelaunch",
+      "force_launch": false,
+      "mods": [
+        {
+          "id": "skin-pack-1",
+          "version": "1.0.0",
+          "enabled": true,
+          "assets": [
+            { "path": "assets/m1911.fbmod", "kind": "fbmod", "target": "Weapons/M1911/M1911_Mesh" }
+          ]
+        },
+        {
+          "id": "skin-pack-2",
+          "version": "1.0.0",
+          "enabled": true,
+          "assets": [
+            { "path": "assets/m1911_gold.fbmod", "kind": "fbmod", "target": "Weapons/M1911/M1911_Mesh" }
+          ]
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": false,
+        "has_semantic_conflicts": true,
+        "can_launch_normally": false,
+        "can_force_launch": true,
+        "load_order": ["skin-pack-1", "skin-pack-2"],
+        "states": {
+          "skin-pack-1": "active",
+          "skin-pack-2": "active"
+        },
+        "diagnostic_kinds": ["semantic_replace_conflict"]
+      }
+    },
+    {
+      "name": "explicit_conflict_and_deterministic_topological_priority",
+      "force_launch": true,
+      "mods": [
+        {
+          "id": "z-first",
+          "version": "1.0.0",
+          "priority": -10,
+          "enabled": true
+        },
+        {
+          "id": "a-after-z",
+          "version": "1.0.0",
+          "priority": -50,
+          "enabled": true,
+          "load_after": ["z-first"],
+          "conflicts": [{ "mod": "m-middle", "version": "*", "reason": "incompatible ui patch" }]
+        },
+        {
+          "id": "m-middle",
+          "version": "1.0.0",
+          "priority": 0,
+          "enabled": true
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": false,
+        "has_semantic_conflicts": true,
+        "can_launch_normally": false,
+        "can_force_launch": true,
+        "load_order": ["z-first", "a-after-z", "m-middle"],
+        "states": {
+          "z-first": "active",
+          "a-after-z": "active",
+          "m-middle": "active"
+        },
+        "diagnostic_kinds": ["explicit_conflict"]
+      }
+    }
+  ]
+}

@@ -24,6 +24,10 @@ public sealed class ModPackageItem
     public bool IsLoaded { get; set; }
     public bool IsAutoYielded { get; set; }
     public string YieldedToModId { get; set; } = "";
+    public ModLifecycleState LifecycleState { get; set; } = ModLifecycleState.Disabled;
+    public int LoadOrder { get; set; } = -1;
+    public bool HasSemanticConflict { get; set; }
+    public string DiagnosticSummary { get; set; } = "";
     public ModManifestDto? Manifest { get; set; }
 
     public bool HasConfigUi =>
@@ -37,13 +41,20 @@ public sealed class ModPackageItem
             ? "自定义 UI"
             : (Manifest.ConfigSchema is { Count: > 0 } ? "Schema" : "无");
 
-    public string StatusBadge => IsAutoYielded
-        ? $"已自动退让 ({YieldedToModId})"
-        : (IsLoaded
-            ? "● 运行中"
-            : (IsManifestPackage
-                ? (IsEnabled ? "已启用 (启动加载)" : "未启用")
-                : "本地实验 DLL"));
+    public string StatusBadge => LifecycleState switch
+    {
+        ModLifecycleState.Yielded => string.IsNullOrWhiteSpace(YieldedToModId) ? "已退让" : $"已退让 ({YieldedToModId})",
+        ModLifecycleState.ConflictBlocked => "⛔ 依赖/冲突阻断",
+        ModLifecycleState.Failed => "✖ 加载失败",
+        ModLifecycleState.Partial => IsLoaded ? "◐ 兼容运行" : "◐ 兼容模式",
+        _ => HasSemanticConflict
+            ? (IsLoaded ? "⚠ 运行中 (独占冲突)" : "⚠ 独占冲突")
+            : (IsLoaded
+                ? "● 运行中"
+                : (IsManifestPackage
+                    ? (IsEnabled ? (LoadOrder >= 0 ? $"已启用 (#{LoadOrder + 1})" : "已启用 (启动加载)") : "未启用")
+                    : "本地实验 DLL"))
+    };
 }
 
 internal sealed class ModUiPluginLoadContext : AssemblyLoadContext
@@ -123,6 +134,11 @@ public sealed class ModRegistryService
     }
 
     public List<ModPackageItem> DiscoverAllMods(IReadOnlyCollection<LoadedModDto> runtimeLoadedMods)
+        => DiscoverAllModsWithResolution(runtimeLoadedMods, forceLaunch: false).Mods;
+
+    public (List<ModPackageItem> Mods, ModResolutionResult Resolution) DiscoverAllModsWithResolution(
+        IReadOnlyCollection<LoadedModDto> runtimeLoadedMods,
+        bool forceLaunch = false)
     {
         var result = new List<ModPackageItem>();
         var loadedByName = new Dictionary<string, LoadedModDto>(StringComparer.OrdinalIgnoreCase);
@@ -133,6 +149,7 @@ public sealed class ModRegistryService
 
         var enabledSet = ReadEnabledModIds(out bool hasEnabledFile);
         var claimedDllNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var solverInputs = new List<SolverModInput>();
 
         // 1. Structured mod packages under mods/<mod-id>/mod.json
         if (Directory.Exists(_modsDir))
@@ -159,6 +176,7 @@ public sealed class ModRegistryService
                     if (!string.IsNullOrEmpty(dllName)) claimedDllNames.Add(dllName);
 
                     bool isEnabled = hasEnabledFile ? enabledSet.Contains(id) : manifest.EnabledByDefault;
+                    solverInputs.Add(SolverModInput.FromManifest(manifest, isEnabled));
 
                     result.Add(new ModPackageItem
                     {
@@ -227,23 +245,30 @@ public sealed class ModRegistryService
             }
         }
 
-        // Whitelist auto-yield display: fcbase_offline-basic automatically yields when bf1-robot is enabled or loaded
-        bool bf1RobotActive = result.Any(m =>
-            string.Equals(m.Id, "bf1-robot", StringComparison.OrdinalIgnoreCase) &&
-            (m.IsEnabled || m.IsLoaded));
-        if (bf1RobotActive)
+        // 4. Generic 4-in-1 ResourceClaim conflict & topological resolution (zero hardcoded mod IDs)
+        var resolution = ModConflictSolver.Solve(solverInputs, forceLaunch);
+        var resolvedById = resolution.Mods.ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
+        var conflictModIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var d in resolution.Diagnostics.Where(d => d.Severity == ConflictSeverity.Conflict))
         {
-            foreach (var m in result.Where(m => string.Equals(m.Id, "fcbase_offline-basic", StringComparison.OrdinalIgnoreCase)))
-            {
-                if (m.IsEnabled || m.IsLoaded)
-                {
-                    m.IsAutoYielded = true;
-                    m.YieldedToModId = "bf1-robot";
-                }
-            }
+            if (!string.IsNullOrWhiteSpace(d.ModA)) conflictModIds.Add(d.ModA);
+            if (!string.IsNullOrWhiteSpace(d.ModB)) conflictModIds.Add(d.ModB);
         }
 
-        return result;
+        foreach (var item in result)
+        {
+            if (!item.IsManifestPackage) continue;
+            if (!resolvedById.TryGetValue(item.Id, out var st)) continue;
+
+            item.LifecycleState = st.State;
+            item.LoadOrder = st.LoadOrder;
+            item.IsAutoYielded = (st.State == ModLifecycleState.Yielded);
+            item.YieldedToModId = st.YieldedTo;
+            item.HasSemanticConflict = conflictModIds.Contains(item.Id);
+            item.DiagnosticSummary = st.Reason;
+        }
+
+        return (result, resolution);
     }
 
     public (bool Ok, IModConfigProvider? Provider, string Error) CreateConfigProvider(ModPackageItem mod)
