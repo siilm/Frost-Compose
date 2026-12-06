@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.1.0)'
+        required: true
+        default: '0.1.0'
+      draft:
+        description: 'Create as draft release'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Frost Compose Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $raw = "${{ inputs.version }}".Trim()
+          } else {
+            $raw = "${{ github.ref_name }}".Trim()
+          }
+          $clean = if ($raw.StartsWith("v", [System.StringComparison]::OrdinalIgnoreCase)) { $raw.Substring(1) } else { $raw }
+          if ([string]::IsNullOrWhiteSpace($clean)) { throw "Invalid version string" }
+          $tag = "v$clean"
+          $isPre = if ($clean -match '-') { "true" } else { "false" }
+          "version=$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release version=$clean tag=$tag prerelease=$isPre"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64 Toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          path-type: minimal
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Verify Core Isolation & Mod SDK Parity
+        shell: pwsh
+        run: |
+          ./scripts/verify_ci_gates.ps1
+
+      - name: Build Native Runtime & Launcher (v${{ steps.meta.outputs.version }})
+        shell: pwsh
+        run: |
+          ./scripts/build.ps1 -Config Release -Clean -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Build WPF App & Run Tests (v${{ steps.meta.outputs.version }})
+        shell: pwsh
+        run: |
+          ./scripts/build_app.ps1 -Configuration Release -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Package Standard, Full Self-Contained & ModSDK Archives
+        shell: pwsh
+        run: |
+          ./scripts/package_release.ps1 -Configuration Release -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Generate Release Notes
+        shell: pwsh
+        run: |
+          $v = "${{ steps.meta.outputs.version }}"
+          $notes = @(
+            "## Frost Compose v$v",
+            "",
+            "面向 **Battlefield 1 (Windows x64 / Frostbite 3)** 的通用、非破坏性、可组合模组框架与桌面启动控制台。",
+            "",
+            "### 发布包说明",
+            "- **``Frost Compose_$v.zip``**：常规轻量便携版（需已安装 [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0)）。",
+            "- **``Frost Compose_$v-full.zip``**：免运行时完整版（内含 .NET 10 x64 运行时，解压即用）。",
+            "- **``FrostCompose-ModSDK-$v.zip``**：模组开发者文档与配套 API（``fc_sdk.h`` C11 ABI v2、``FrostCompose.ModUI.Contracts``）。",
+            "- **``SHA256SUMS.txt``**：所有发布压缩包的 SHA-256 校验值。",
+            "",
+            "### 使用提示",
+            "1. 解压后运行 ``FrostCompose.exe``，首次启动将进入 **OOBE 引导向导**，可按需配置深浅主题并导入外部 ``fcdatapack`` 离线数据包。",
+            "2. 可通过控制台「安装 ``.fcmod``...」或拖放安装外部模组包，不修改游戏原始磁盘文件，也不依赖 ``dinput8.dll`` 代理劫持。"
+          ) -join "`n"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText("dist\release_notes.md", $notes, $utf8NoBom)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Frost Compose ${{ steps.meta.outputs.tag }}
+          body_path: dist/release_notes.md
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          files: |
+            dist/release/*

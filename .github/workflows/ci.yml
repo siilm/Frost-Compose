@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build & Verify (Win64 / UCRT64 + .NET 10)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64 Toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          path-type: minimal
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Verify Core Isolation & Mod SDK Parity
+        shell: pwsh
+        run: |
+          ./scripts/verify_ci_gates.ps1
+
+      - name: Build Native Runtime, Launcher & Run C++ Tests
+        shell: pwsh
+        run: |
+          ./scripts/build.ps1 -Config Release -Clean
+
+      - name: Build WPF App & Run .NET Tests
+        shell: pwsh
+        run: |
+          ./scripts/build_app.ps1 -Configuration Release
+
+      - name: Smoke Test Portable Packaging
+        shell: pwsh
+        run: |
+          ./scripts/package_portable.ps1 -Configuration Release
+
+      - name: Upload CI Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FrostCompose-Portable-CI
+          path: dist/FrostCompose-Portable.zip
+          retention-days: 7

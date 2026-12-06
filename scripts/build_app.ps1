@@ -1,6 +1,7 @@
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
+    [string]$Version = "",
     [switch]$SkipTests
 )
 
@@ -15,7 +16,11 @@ if (-not (Test-Path $SlnPath)) {
 }
 
 Write-Host "[build_app] Building FrostCompose.App.sln ($Configuration|x64)..." -ForegroundColor Cyan
-dotnet build $SlnPath -c $Configuration -p:Platform=x64 --nologo
+$dotnetArgs = @("build", $SlnPath, "-c", $Configuration, "-p:Platform=x64", "--nologo")
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    $dotnetArgs += "-p:Version=$Version"
+}
+& dotnet @dotnetArgs
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet build failed with exit code $LASTEXITCODE"
 }

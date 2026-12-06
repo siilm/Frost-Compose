@@ -3,7 +3,9 @@ param(
     [string]$Configuration = "Release",
     [string]$OutDir = "",
     [string]$OutZip = "",
-    [string[]]$BundleMods = @()
+    [string[]]$BundleMods = @(),
+    [switch]$SelfContained,
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,10 +21,41 @@ if ([string]::IsNullOrWhiteSpace($OutZip)) {
     $OutZip = Join-Path $RepoRoot "dist\FrostCompose-Portable.zip"
 }
 
-$AppBinDir  = Join-Path $RepoRoot "app\FrostCompose.App\bin\x64\$Configuration\net10.0-windows"
 $LauncherEx = Join-Path $RepoRoot "build\fc_launcher.exe"
 $RuntimeDll = Join-Path $RepoRoot "build\fc_runtime.dll"
+$PublishTmp = $null
 
+if ($SelfContained) {
+    $AppProj = Join-Path $RepoRoot "app\FrostCompose.App\FrostCompose.App.csproj"
+    if (-not (Test-Path $AppProj)) {
+        throw "App project not found: $AppProj"
+    }
+    $PublishTmp = Join-Path $env:TEMP ("fc_publish_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+    Write-Host "[package_portable] Publishing self-contained win-x64 app..." -ForegroundColor Cyan
+    $pubArgs = @(
+        "publish", $AppProj,
+        "-c", $Configuration,
+        "-r", "win-x64",
+        "--self-contained", "true",
+        "-p:Platform=x64",
+        "-p:PublishTrimmed=false",
+        "-p:PublishSingleFile=false",
+        "-o", $PublishTmp,
+        "--nologo"
+    )
+    if (-not [string]::IsNullOrWhiteSpace($Version)) {
+        $pubArgs += "-p:Version=$Version"
+    }
+    & dotnet @pubArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "dotnet publish (self-contained) failed with exit code $LASTEXITCODE"
+    }
+    $AppBinDir = $PublishTmp
+} else {
+    $AppBinDir = Join-Path $RepoRoot "app\FrostCompose.App\bin\x64\$Configuration\net10.0-windows"
+}
+
+try {
 foreach ($req in @($LauncherEx, $RuntimeDll, (Join-Path $AppBinDir "FrostCompose.exe"))) {
     if (-not (Test-Path $req)) {
         throw "Required build artifact missing: $req (run scripts/build.ps1 and scripts/build_app.ps1 first)"
@@ -45,9 +78,15 @@ foreach ($d in @($OutDir, $BinDir, $ModsDir, $DatapackDir, $BackupsDir, $StateDi
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
 
-# 1. Copy WPF desktop app files (exclude PDB debug symbols for clean release)
-Get-ChildItem -Path $AppBinDir -File | Where-Object { $_.Extension -ne ".pdb" } | ForEach-Object {
-    Copy-Item -Path $_.FullName -Destination (Join-Path $OutDir $_.Name) -Force
+# 1. Copy WPF desktop app files recursively (exclude PDB debug symbols)
+Get-ChildItem -Path $AppBinDir -Recurse -File | Where-Object { $_.Extension -ne ".pdb" } | ForEach-Object {
+    $rel = $_.FullName.Substring($AppBinDir.Length).TrimStart('\', '/')
+    $dest = Join-Path $OutDir $rel
+    $destParent = Split-Path -Parent $dest
+    if (-not (Test-Path $destParent)) {
+        New-Item -ItemType Directory -Force -Path $destParent | Out-Null
+    }
+    Copy-Item -Path $_.FullName -Destination $dest -Force
 }
 
 # 2. Copy native C++ launcher & runtime into bin/
@@ -118,3 +157,8 @@ if (-not (Test-Path $zipParent)) { New-Item -ItemType Directory -Force -Path $zi
 $zipInfo = Get-Item $OutZip
 Write-Host ("[package_portable] Done! Portable dir: {0}" -f $OutDir) -ForegroundColor Green
 Write-Host ("[package_portable] Done! Portable zip: {0} ({1:N2} MB)" -f $OutZip, ($zipInfo.Length / 1MB)) -ForegroundColor Green
+} finally {
+    if ($null -ne $PublishTmp -and (Test-Path $PublishTmp)) {
+        Remove-Item -Path $PublishTmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

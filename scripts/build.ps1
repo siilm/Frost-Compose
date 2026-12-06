@@ -1,6 +1,8 @@
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Config = "Release",
+    [string]$MsysBin = "",
+    [string]$Version = "",
     [switch]$Clean,
     [switch]$SkipTests
 )
@@ -11,17 +13,37 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $BuildDir = Join-Path $RepoRoot "build"
 $ObjDir   = Join-Path $BuildDir "obj"
 
-$MsysBin = "C:\msys64\ucrt64\bin"
-$Gxx     = Join-Path $MsysBin "g++.exe"
-$Gcc     = Join-Path $MsysBin "gcc.exe"
-$Objdump = Join-Path $MsysBin "objdump.exe"
-
-if (-not (Test-Path $Gxx)) {
-    throw "MSYS2 UCRT64 g++ not found at: $Gxx"
+if ([string]::IsNullOrWhiteSpace($MsysBin)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:FC_MSYS_BIN)) {
+        $MsysBin = $env:FC_MSYS_BIN
+    } elseif (Test-Path "C:\msys64\ucrt64\bin\g++.exe") {
+        $MsysBin = "C:\msys64\ucrt64\bin"
+    } else {
+        $gxxCmd = Get-Command "g++.exe" -ErrorAction SilentlyContinue
+        if ($null -ne $gxxCmd) {
+            $MsysBin = Split-Path -Parent $gxxCmd.Source
+        }
+    }
 }
 
-if ($Clean -and (Test-Path $BuildDir)) {
-    Remove-Item -Recurse -Force $BuildDir
+$Gxx     = if ([string]::IsNullOrWhiteSpace($MsysBin)) { "" } else { Join-Path $MsysBin "g++.exe" }
+$Gcc     = if ([string]::IsNullOrWhiteSpace($MsysBin)) { "" } else { Join-Path $MsysBin "gcc.exe" }
+$Objdump = if ([string]::IsNullOrWhiteSpace($MsysBin)) { "" } else { Join-Path $MsysBin "objdump.exe" }
+
+if ([string]::IsNullOrWhiteSpace($Gxx) -or -not (Test-Path $Gxx)) {
+    throw "MSYS2 UCRT64 g++ not found. Set -MsysBin, `$env:FC_MSYS_BIN, or ensure g++.exe is on PATH."
+}
+
+if ($Clean) {
+    if (Test-Path $ObjDir) {
+        Remove-Item -Recurse -Force $ObjDir
+    }
+    foreach ($art in @("fc_runtime.dll", "fc_launcher.exe", "fc_core_tests.exe", "fc_dummy_host.exe")) {
+        $p = Join-Path $BuildDir $art
+        if (Test-Path $p) {
+            Remove-Item -Force $p
+        }
+    }
 }
 
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
@@ -107,12 +129,16 @@ $RuntimeSources = @(
     "runtime\runtime_host.cpp",
     "runtime\dllmain.cpp"
 )
+$RuntimeDefines = @("-DFC_RUNTIME_EXPORTS", "-I$RepoRoot\runtime")
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    $RuntimeDefines += "-DFC_RUNTIME_VERSION_RAW=$Version"
+}
 $RuntimeObjs = @()
 foreach ($src in $RuntimeSources) {
     $fullSrc = Join-Path $RepoRoot $src
     $objName = ($src -replace '[\\/]', '_') + ".o"
     $fullObj = Join-Path $ObjDir $objName
-    Invoke-Tool $Gxx ($CommonCxxFlags + @("-DFC_RUNTIME_EXPORTS", "-I$RepoRoot\runtime", "-c", $fullSrc, "-o", $fullObj))
+    Invoke-Tool $Gxx ($CommonCxxFlags + $RuntimeDefines + @("-c", $fullSrc, "-o", $fullObj))
     $RuntimeObjs += $fullObj
 }
 $RuntimeDll = Join-Path $BuildDir "fc_runtime.dll"

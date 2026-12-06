@@ -18,7 +18,13 @@
 namespace fc {
 
 namespace {
-constexpr const char* kRuntimeVersion = "0.3.0-m3";
+#define FC_STR_IMPL(x) #x
+#define FC_STR(x) FC_STR_IMPL(x)
+#ifdef FC_RUNTIME_VERSION_RAW
+constexpr const char* kRuntimeVersion = FC_STR(FC_RUNTIME_VERSION_RAW);
+#else
+constexpr const char* kRuntimeVersion = "0.1.0";
+#endif
 
 std::string fmt_vec3(const float v[3]) {
     char buf[96]{};
