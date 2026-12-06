@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO;
+using System.IO.Compression;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
@@ -390,6 +391,96 @@ await RunTestAsync("ModDiagnosticsDto_RuntimeConflictDeserialization", () =>
     Assert(dto!.StageCompleted == "early" && dto.ForceLaunched && dto.HasFatalErrors, "flags mismatch");
     Assert(dto.Mods.Count == 2 && dto.Mods[1].State == "conflict_blocked", "mod states mismatch");
     Assert(dto.Conflicts.Count == 1 && dto.Conflicts[0].Kind == "hook_exclusive_collision", "conflicts mismatch");
+    return Task.CompletedTask;
+});
+
+await RunTestAsync("RulesAutoExtraction_And_FcmodArchiveInstall", () =>
+{
+    string tmpRoot = Path.Combine(Path.GetTempPath(), "fc_fcmod_test_" + Guid.NewGuid().ToString("N")[..8]);
+    try
+    {
+        Directory.CreateDirectory(tmpRoot);
+        var reg = new ModRegistryService(tmpRoot);
+
+        // Build two synthetic .fcmod (Zip) packages with overlapping declarative rules/*.json
+        string pkgA = Path.Combine(tmpRoot, "rule-mod-a.fcmod");
+        using (var za = ZipFile.Open(pkgA, ZipArchiveMode.Create))
+        {
+            using (var sw = new StreamWriter(za.CreateEntry("mod.json").Open()))
+            {
+                sw.Write("""
+                {
+                  "schema_version": 2,
+                  "id": "rule-mod-a",
+                  "name": "Rule Mod A",
+                  "version": "1.0.0",
+                  "enabled_by_default": true,
+                  "rules": ["rules/main.json"]
+                }
+                """);
+            }
+            using (var sw = new StreamWriter(za.CreateEntry("rules/main.json").Open()))
+            {
+                sw.Write("""
+                {
+                  "world_rules": [
+                    { "action": "delete", "entity_class": "ClientStaticModelEntity", "match_asset": "wallplanks_01" }
+                  ],
+                  "asset_rules": [
+                    { "kind": "replace_weapon", "match": "M1911", "view": "both", "target": "peacekeeper_mesh" }
+                  ]
+                }
+                """);
+            }
+        }
+
+        string pkgB = Path.Combine(tmpRoot, "rule-mod-b.fcmod");
+        using (var zb = ZipFile.Open(pkgB, ZipArchiveMode.Create))
+        {
+            using (var sw = new StreamWriter(zb.CreateEntry("mod.json").Open()))
+            {
+                sw.Write("""
+                {
+                  "schema_version": 2,
+                  "id": "rule-mod-b",
+                  "name": "Rule Mod B",
+                  "version": "1.0.0",
+                  "enabled_by_default": true,
+                  "rules": ["rules/main.json"]
+                }
+                """);
+            }
+            using (var sw = new StreamWriter(zb.CreateEntry("rules/main.json").Open()))
+            {
+                sw.Write("""
+                {
+                  "world_rules": [
+                    { "action": "move", "entity_class": "ClientStaticModelEntity", "match_asset": "wallplanks_01" }
+                  ],
+                  "asset_rules": [
+                    { "kind": "replace_weapon", "match": "M1911", "view": "both", "target": "kolibri_mesh" }
+                  ]
+                }
+                """);
+            }
+        }
+
+        var rA = reg.InstallFcmodArchive(pkgA);
+        Assert(rA.Ok && rA.ModId == "rule-mod-a", $"Install A failed: {rA.Error}");
+        var rB = reg.InstallFcmodArchive(pkgB);
+        Assert(rB.Ok && rB.ModId == "rule-mod-b", $"Install B failed: {rB.Error}");
+
+        var (mods, plan) = reg.DiscoverAllModsWithResolution([], forceLaunch: false);
+        Assert(mods.Count == 2, $"Expected 2 installed mods, got {mods.Count}");
+        Assert(!plan.HasFatalErrors && plan.HasSemanticConflicts && plan.CanForceLaunch,
+            "Expected auto-extracted rule:* semantic conflict allowing force launch");
+        Assert(plan.Diagnostics.Count(d => d.Kind == "semantic_replace_conflict") == 2,
+            $"Expected 2 rule collisions (world+weapon), got {plan.Diagnostics.Count(d => d.Kind == "semantic_replace_conflict")}");
+    }
+    finally
+    {
+        if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
+    }
     return Task.CompletedTask;
 });
 

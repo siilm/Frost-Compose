@@ -3,7 +3,7 @@
 > **状态**：已确认架构契约（施工前基准规范）  
 > **适用范围**：`app/`（.NET 10 WPF 控制台 & `ModUI.Contracts`）、`launcher/`、`runtime/core/`、`runtime/sdk/fc_sdk.h` 及所有外部 Mod 包（`mods/`，核心仓库 `.gitignore` 隔离）。  
 > **核心目标**：
-> 1. 统一代码型、声明式规则型、资产型（含未来 `.fbmod` L2 载荷）与混合型 Mod 的包形态；
+> 1. 统一代码型、声明式规则型、原生资产覆写型与混合型 Mod 的纯 Frost Compose 原生包形态（目录 / `.fcmod`）；
 > 2. 避免粗粒度“独占标签”造成的误判（不扼杀模组多样性，尊重显式兼容适配）；
 > 3. **已知冲突启动前暴露，未知/未声明冲突最晚在游戏启动初始化阶段确定性捕获**；
 > 4. 严格区分物理级硬冲突（强制拦截回滚）与语义级独占冲突（清晰提示，**允许用户自行选择强制启动**）。
@@ -12,20 +12,20 @@
 
 ## 1. 统一 Mod 包形态（Directory / `.fcmod`）
 
-### 1.1 为什么不采用 `.fbmod` 作为顶层原生格式？
-- Frosty `.fbmod` 是针对寒霜二进制差量（`EBX`/`RES`/`Chunk`）设计的私有序列化格式，**无法承载 C++ 运行时 Hook、动态实体逻辑、Sparta 前端桥接与可读声明式规则**。
-- Frost Compose 采用 **开放文件夹形态（`mods/<mod-id>/`）** 作为开发与安装态标准（未来分发态即为同目录结构的标准 Zip，扩展名 `.fcmod`），而将 **`.fbmod` 定位为 `assets/` 载荷下可挂载的外部资产包之一**（由 Asset Plane L2 桥接消费，不重复造 Frosty Editor）。
+### 1.1 纯 Frost Compose 原生包设计（不兼容 `.fbmod`）
+- Frost Compose **明确不兼容 Frosty `.fbmod`**，避免引入第三方工具链的私有二进制差量格式、版本碎片化与 `ModData`/`.cas` 重打包包袱；未来如有跨格式迁移需求，仅通过外部离线转换脚本转为原生 `.fcmod`。
+- Frost Compose 唯一标准包形态为：**开放目录（`mods/<mod-id>/`）** 与同构标准 Zip 归档（**`.fcmod`**，根目录即 `mod.json`），WPF 控制台内置原生 `.fcmod` 安装器（纯 .NET 标准库 `ZipFile`，自动防路径穿越并校验 `mod.json`）。
 
 ### 1.2 标准目录布局与 4 类可组合载荷
 任何 Frost Compose Mod 均可自由包含以下 1~4 类载荷，由根目录唯一的 `mod.json` 统管：
 
 ```text
-mods/<mod-id>/
+mods/<mod-id>/  (打包为标准 Zip 即 <mod-id>.fcmod)
 ├── mod.json              # [必需] 唯一自描述清单（元数据、依赖/冲突/兼容豁免、能力声明、载荷索引、Tier-1 Schema）
 ├── config.json           # [可选] 用户持久化配置（Tier-1 Schema 或自定义配置）
 ├── runtime/ (或 *.dll)   # [载荷 1: Code]   C-ABI 原生插件 DLL（仅依赖 runtime/sdk/fc_sdk.h）
 ├── rules/                # [载荷 2: Rules]  零代码声明式规则 JSON（自动装载到 WorldComposer / AssetComposer）
-├── assets/               # [载荷 3: Assets] 静态覆写资源（本地 JSON/字体，及未来 L2 挂载的 .fbmod / VFS 资产包）
+├── assets/               # [载荷 3: Assets] Frost Compose 原生静态/VFS 覆写资源（如本地化 JSON、字体、原生覆盖资产）
 └── ui/                   # [载荷 4: UI]     可选 Tier-2 .NET 10 WPF 配置面板 DLL（实现 IModConfigProvider）
 ```
 
@@ -49,7 +49,7 @@ mods/<mod-id>/
 | `enabled_by_default` | `bool` | 否（默认 `false`） | 首次无 `enabled_mods.json` 时的默认启用状态。 |
 | `runtime_dll` | `string` | 否 | Code 载荷相对路径（纯 Rules/Assets Mod 可留空）。 |
 | `rules` | `string[]` | 否 | Rules 载荷相对路径列表（如 `["rules/world.json", "rules/assets.json"]`）。 |
-| `assets` | `AssetEntry[]` | 否 | Assets 载荷声明（路径、类型 `overlay` / `fbmod`、目标虚拟路径/清单索引）。 |
+| `assets` | `AssetEntry[]` | 否 | Assets 原生覆写载荷声明：`{ "path": "assets/...", "kind": "overlay", "target": "sparta/zh_cn" }`（自动生成 `vfs:<target>` 冲突键）。 |
 | `capabilities` | `CapabilityClaim[]` | 否 | 语义能力声明：`{ "name": "bf1.xxx", "mode": "observe" \| "layer" \| "lease" \| "replace", "note": "..." }`。 |
 | `depends` | `ModConstraint[]` | 否 | 硬依赖：`{ "mod": "<id>", "version": ">=1.0.0", "reason": "..." }`；缺失或不满足即判定为 **Fatal**。 |
 | `conflicts` | `ModConstraint[]` | 否 | 显式已知硬冲突：`{ "mod": "<id>", "version": "*", "reason": "..." }`（除非被更高优先级的兼容补丁豁免）。 |
@@ -117,7 +117,7 @@ mods/<mod-id>/
 
 ## 3. 四合一 `ResourceClaim` 统一冲突模型
 
-无论冲突来源于**语义能力、声明式规则、资产/VFS（含未来 `.fbmod`），还是原生代码 Hook**，框架内部全部降维为同一种原语：
+无论冲突来源于**语义能力、声明式规则、原生覆盖资产，还是原生代码 Hook**，框架内部全部降维为同一种原语：
 
 ```text
 ResourceClaim = (ResourceKey, AccessMode, OwnerModId, Priority, CompatibleWith[])
@@ -128,9 +128,9 @@ ResourceClaim = (ResourceKey, AccessMode, OwnerModId, Priority, CompatibleWith[]
 | 前缀 | 来源 | 生成方式 | 示例 |
 | :--- | :--- | :--- | :--- |
 | `cap:` | `mod.json` 的 `capabilities` | 作者声明 | `cap:bf1.offline_host`, `cap:bf1.camera`, `cap:bf1.sparta.locale` |
-| `rule:` | `rules/*.json`（World/Asset 规则） | **框架自动解析提取**（作者零手工标注） | `rule:asset:weapon/M1911`, `rule:world:MP_Amiens/StaticModel/...` |
-| `vfs:` / `fbasset:` | `assets/` 与未来 L2 `.fbmod` | **框架自动扫描清单提取** | `vfs:sparta/zh_cn`, `fbasset:Weapons/M1911/M1911_Blueprint` |
-| `hook:` | `fc_sdk.h` v2 `hook_inline` / `claim_resource` | **启动期同步注册** | `hook:bf1.exe+0x89C5BA0`, `hook:sparta:localeState` |
+| `rule:` | `rules/*.json`（World/Asset 规则） | **框架自动解析提取**（作者零手工标注） | `rule:asset:weapon:m1911:both`, `rule:world:clientstaticmodelentity:wallplanks_01` |
+| `vfs:` | `assets/`（原生覆盖载荷） | **框架自动扫描清单提取** | `vfs:sparta/zh_cn`, `vfs:ui/fonts/cjk` |
+| `hook:` | `fc_sdk.h` v2 `hook_inline` / `claim_resource` | **启动期同步注册** | `hook:bf1.exe+0x89c5ba0`, `hook:sparta:localestate` |
 
 ### 3.2 内置标准能力命名空间（推荐字典）
 
@@ -317,4 +317,4 @@ FcResult (*set_mod_runtime_state)(const char* mod_id, uint32_t state, const char
 | :--- | :--- | :--- |
 | **Phase 1：统一清单与启动前闭环** | 1. 扩展 `ModManifestDto`（v2 字段）；<br>2. 在 C# (`FrostCompose.App`) 与 C++ (`runtime/core/conflict_solver`) 实现同构静态求解器 + 拓扑排序加载；<br>3. 落地 5 态 UI 展示与「语义独占冲突允许强制启动」交互；<br>4. 共享 JSON 测试向量同时驱动 C#/C++ 单测。 | - `freecam` + `camrecord`（`observe`/`lease`）零误报；<br>- 单边 `compatible_with (cooperate / yield)` 正确消解并排序；<br>- 无豁免 `replace` 冲突启动前高亮提示，且支持用户强制启动；<br>- `Yielded` Mod 由 `fc_runtime` 跳过加载，UI 明确标示；<br>- 全部 C++/C# 测试在无 `mods/` 环境下 100% 通过。 |
 | **Phase 2：启动期运行时仲裁与 `fc_sdk.h` v2** | 1. 将近址内联 Hook 引擎下沉到 `runtime/core/` 并接入 `HookHub`；<br>2. 实现 `ResourceRegistry`（含失败自动回滚与 Probe-then-Claim）；<br>3. 扩展 `fc_sdk.h` v2 与 IPC `get_mod_diagnostics`；<br>4. WPF 启动期实时展示运行期冲突告警。 | - 两个未写静态声明的测试 Mod 在启动期碰撞同一 `EXCLUSIVE` Hook 或资源时，后者同步返回 `FC_ERR_CONFLICT` 并自动回滚；<br>- 两个 `SHARED_CHAIN` Hook 按拓扑+优先级稳定链式执行，卸载干净还原；<br>- 旧 v1 Mod 保持二进制兼容。 |
-| **Phase 3：声明式 `rules/` 自动装载 + 黑盒审计 + `.fbmod` 预留** | 1. 启动时自动扫描加载 `rules/*.json` 到 `WorldComposer`/`AssetComposer`，并自动提取 `rule:*` 冲突键；<br>2. 实现 `early`/`runtime` 阶段后的外部字节完整性审计；<br>3. 明确 Asset Plane L2 挂载 `assets/*.fbmod` 清单提取接口。 | - 两个零代码 `rules/` Mod 修改同一武器/地图对象时，启动前自动报出 `rule:*` 冲突；<br>- 模拟外部未注册写内存覆写托管 Hook 入口时，启动审计立刻捕获并经 IPC 上报。 |
+| **Phase 3：声明式 `rules/` 自动装载 + `.fcmod` 原生包安装器** | 1. 启动时按拓扑顺序自动装载 `rules/*.json` 到 `WorldComposer`/`AssetComposer`，并由 C#/C++ 同构自动提取 `rule:*` 冲突键；<br>2. 彻底清理 `.fbmod` 残留，统一纯 `overlay` + `vfs:*`；<br>3. WPF 控制台内置标准 `.fcmod`（Zip）安装器，并产出首个正式 `.fcmod` 包（`fc-freecam`）。 | - 两个零代码 `rules/` Mod 修改同一武器/地图对象时，启动前自动报出 `rule:*` 冲突；<br>- 声明式规则在游戏启动后自动注入 `WorldComposer`/`AssetComposer`；<br>- `.fcmod` 可经 WPF 一键校验安装并通过全部单测。 |

@@ -69,6 +69,7 @@ private:
     void restore_offline_lsx_iat();
     void ensure_mod_resolution_plan();
     void load_manifest_mods_for_stage(const std::string& target_stage);
+    void load_manifest_rules_if_present();
     void load_local_mods_if_present();
 
     std::wstring resolve_runtime_dir() const;
@@ -91,9 +92,10 @@ private:
 
     mutable std::mutex                             mods_mu_;
     std::vector<LoadedMod>                         loaded_mods_;
-    fc::conflict::ResolutionResult                 mod_resolution_;
-    std::unordered_map<std::string, std::wstring>  manifest_dll_paths_;
-    bool                                           mod_plan_resolved_ = false;
+    fc::conflict::ResolutionResult                                   mod_resolution_;
+    std::unordered_map<std::string, std::wstring>                    manifest_dll_paths_;
+    std::unordered_map<std::string, std::vector<std::wstring>>       manifest_rule_paths_;
+    bool                                                             mod_plan_resolved_ = false;
     std::string                                    mod_stage_completed_ = "none";
     FcHostApi                                      host_api_{};
 

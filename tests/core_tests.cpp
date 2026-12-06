@@ -802,6 +802,55 @@ void test_resource_registry_arbitration_and_rollback() {
     EXPECT_TRUE(hooks.active_hook_count() == 0);
 }
 
+void test_declarative_rules_extraction_and_conflict() {
+    using namespace fc::conflict;
+
+    const char* rule_json_a = R"({
+        "world_rules": [
+            { "action": "delete", "entity_class": "ClientStaticModelEntity", "match_asset": "wallplanks_01" }
+        ],
+        "asset_rules": [
+            { "kind": "replace_weapon", "match": "M1911", "view": "both", "target": "peacekeeper_mesh" },
+            { "kind": "add_soldier_part", "target": "ger_medic_gear" }
+        ]
+    })";
+    const char* rule_json_b = R"({
+        "world_rules": [
+            { "action": "move", "entity_class": "ClientStaticModelEntity", "match_asset": "wallplanks_01" }
+        ],
+        "asset_rules": [
+            { "kind": "replace_weapon", "match": "M1911", "view": "both", "target": "kolibri_mesh" },
+            { "kind": "add_soldier_part", "target": "ger_medic_gear" }
+        ]
+    })";
+
+    ModManifest a{};
+    a.id = "rule-mod-a";
+    a.enabled = true;
+    EXPECT_TRUE(extract_rule_claims_from_json(rule_json_a, a.capabilities));
+    EXPECT_TRUE(a.capabilities.size() == 3u);
+
+    ModManifest b{};
+    b.id = "rule-mod-b";
+    b.enabled = true;
+    EXPECT_TRUE(extract_rule_claims_from_json(rule_json_b, b.capabilities));
+    EXPECT_TRUE(b.capabilities.size() == 3u);
+
+    const auto res = solve_mod_graph({a, b}, false);
+    EXPECT_TRUE(!res.has_fatal_errors());
+    EXPECT_TRUE(res.has_semantic_conflicts());
+    EXPECT_TRUE(res.can_force_launch());
+
+    int replace_conflicts = 0;
+    int shared_adds = 0;
+    for (const auto& d : res.diagnostics) {
+        if (d.kind == "semantic_replace_conflict") ++replace_conflicts;
+        if (d.kind == "shared_resource" && d.resource == "rule:asset:soldier_part_add:ger_medic_gear") ++shared_adds;
+    }
+    EXPECT_TRUE(replace_conflicts == 2); // weapon + world rule collisions
+    EXPECT_TRUE(shared_adds == 1);       // additive soldier part coexists cleanly
+}
+
 } // namespace
 
 int main() {
@@ -820,7 +869,8 @@ int main() {
         {"asset_composer_rules", test_asset_composer_rules},
         {"conflict_solver_shared_vectors", test_conflict_solver_shared_vectors},
         {"inline_hook_chaining_and_audit", test_inline_hook_chaining_and_audit},
-        {"resource_registry_arbitration_and_rollback", test_resource_registry_arbitration_and_rollback}
+        {"resource_registry_arbitration_and_rollback", test_resource_registry_arbitration_and_rollback},
+        {"declarative_rules_extraction_and_conflict", test_declarative_rules_extraction_and_conflict}
     };
 
     for (const auto& c : cases) {

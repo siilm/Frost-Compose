@@ -57,6 +57,19 @@ public partial class MainWindow : Window
         _vm.OpenSelectedModConfigWindow(this);
     }
 
+    private void InstallFcmod_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog
+        {
+            Title = "选择 Frost Compose 模组包 (.fcmod)",
+            Filter = "Frost Compose 模组包 (*.fcmod;*.zip)|*.fcmod;*.zip|所有文件 (*.*)|*.*"
+        };
+        if (dlg.ShowDialog(this) == true)
+        {
+            _vm.InstallFcmodPackage(dlg.FileName);
+        }
+    }
+
     private void ModsGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
         if (_vm.SelectedMod is { HasConfigUi: true })

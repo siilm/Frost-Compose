@@ -19,7 +19,7 @@ public sealed class ModManifestDto
     /// <summary>Unified Package Payload 2: Optional relative paths to declarative World/Asset rule JSON files.</summary>
     [JsonPropertyName("rules")] public List<string>? Rules { get; set; }
 
-    /// <summary>Unified Package Payload 3: Optional static asset / VFS / future .fbmod payload entries.</summary>
+    /// <summary>Unified Package Payload 3: Optional Frost Compose native asset overlay entries.</summary>
     [JsonPropertyName("assets")] public List<AssetEntryDto>? Assets { get; set; }
 
     /// <summary>v2 Conflict Contract: Semantic capability claims (observe / layer / lease / replace).</summary>
@@ -79,7 +79,7 @@ public sealed class CompatWaiverDto
 public sealed class AssetEntryDto
 {
     [JsonPropertyName("path")] public string Path { get; set; } = "";
-    /// <summary>Supported: "overlay", "fbmod".</summary>
+    /// <summary>Supported: "overlay" (maps to vfs:&lt;target&gt;).</summary>
     [JsonPropertyName("kind")] public string Kind { get; set; } = "overlay";
     [JsonPropertyName("target")] public string Target { get; set; } = "";
 }

@@ -103,10 +103,10 @@ mods/           -> [EXTERNAL / GITIGNORED] runtime mod packages (mods/<id>/ or .
    - A single `mod.json` (v2, backward-compatible with v1) governs up to 4 composable payloads:
      1. **Code** (`runtime_dll`): C-ABI native DLL using `fc_sdk.h`.
      2. **Rules** (`rules/`): Zero-code declarative JSON rules consumed directly by `WorldComposer` and `AssetComposer`.
-     3. **Assets** (`assets/`): Local asset overlays and future Asset Plane L2 VFS / `.fbmod` external payloads (`.fbmod` is **never** adopted as Frost Compose's top-level native format).
+     3. **Assets** (`assets/`): Frost Compose native static asset overlays and future native VFS overlays (Frost Compose is strictly `.fcmod`-native and does **not** support Frosty `.fbmod` formats in core).
      4. **UI** (`config_schema` Tier-1 or `ui_assembly` Tier-2): Declarative or `.NET 10` WPF config plugin.
 2. **Four-in-One `ResourceClaim` Conflict Model**
-   - Every conflict source—semantic capabilities (`cap:*`), auto-extracted declarative rules (`rule:*`), asset/VFS/`.fbmod` paths (`vfs:*` / `fbasset:*`), and native runtime hooks (`hook:*`)—lowers into one tuple: `(ResourceKey, AccessMode, OwnerMod, Priority, CompatibleWith)`.
+   - Every conflict source—semantic capabilities (`cap:*`), auto-extracted declarative rules (`rule:*`), native asset overlay paths (`vfs:*`), and native runtime hooks (`hook:*`)—lowers into one tuple: `(ResourceKey, AccessMode, OwnerMod, Priority, CompatibleWith)`.
    - **Access Modes** prevent false positives:
      - `observe` (read-only): never conflicts.
      - `layer` / `lease` (priority-chained or dynamic focus-stack rental, e.g., `freecam` + `camrecord` camera usage): never hard-blocked.

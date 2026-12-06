@@ -298,23 +298,23 @@
       }
     },
     {
-      "name": "vfs_and_fbasset_collision_detected_prelaunch",
+      "name": "vfs_asset_overlay_collision_detected_prelaunch",
       "force_launch": false,
       "mods": [
         {
-          "id": "skin-pack-1",
+          "id": "locale-pack-1",
           "version": "1.0.0",
           "enabled": true,
           "assets": [
-            { "path": "assets/m1911.fbmod", "kind": "fbmod", "target": "Weapons/M1911/M1911_Mesh" }
+            { "path": "assets/zh_cn_a.json", "kind": "overlay", "target": "sparta/locale/zh_cn" }
           ]
         },
         {
-          "id": "skin-pack-2",
+          "id": "locale-pack-2",
           "version": "1.0.0",
           "enabled": true,
           "assets": [
-            { "path": "assets/m1911_gold.fbmod", "kind": "fbmod", "target": "Weapons/M1911/M1911_Mesh" }
+            { "path": "assets/zh_cn_b.json", "kind": "overlay", "target": "sparta/locale/zh_cn" }
           ]
         }
       ],
@@ -323,10 +323,10 @@
         "has_semantic_conflicts": true,
         "can_launch_normally": false,
         "can_force_launch": true,
-        "load_order": ["skin-pack-1", "skin-pack-2"],
+        "load_order": ["locale-pack-1", "locale-pack-2"],
         "states": {
-          "skin-pack-1": "active",
-          "skin-pack-2": "active"
+          "locale-pack-1": "active",
+          "locale-pack-2": "active"
         },
         "diagnostic_kinds": ["semantic_replace_conflict"]
       }

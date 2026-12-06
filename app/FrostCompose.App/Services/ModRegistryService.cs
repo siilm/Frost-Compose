@@ -1,4 +1,5 @@
 using System.IO;
+using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Text.Json;
@@ -176,7 +177,26 @@ public sealed class ModRegistryService
                     if (!string.IsNullOrEmpty(dllName)) claimedDllNames.Add(dllName);
 
                     bool isEnabled = hasEnabledFile ? enabledSet.Contains(id) : manifest.EnabledByDefault;
-                    solverInputs.Add(SolverModInput.FromManifest(manifest, isEnabled));
+                    var solverInput = SolverModInput.FromManifest(manifest, isEnabled);
+                    if (manifest.Rules is { Count: > 0 })
+                    {
+                        var augmentedCaps = new List<CapabilityClaimDto>(solverInput.Capabilities);
+                        foreach (string relRule in manifest.Rules)
+                        {
+                            if (string.IsNullOrWhiteSpace(relRule)) continue;
+                            string rulePath = Path.GetFullPath(Path.Combine(dir, relRule));
+                            if (File.Exists(rulePath))
+                            {
+                                try
+                                {
+                                    augmentedCaps.AddRange(ModConflictSolver.ExtractRuleClaimsFromJson(File.ReadAllText(rulePath)));
+                                }
+                                catch { /* ignore unreadable rule file */ }
+                            }
+                        }
+                        solverInput.Capabilities = augmentedCaps;
+                    }
+                    solverInputs.Add(solverInput);
 
                     result.Add(new ModPackageItem
                     {
@@ -269,6 +289,109 @@ public sealed class ModRegistryService
         }
 
         return (result, resolution);
+    }
+
+    /// <summary>
+    /// Install a Frost Compose native .fcmod archive (standard Zip containing mod.json) into mods/&lt;id&gt;/.
+    /// Preserves an existing user config.json on upgrade and guards against Zip-Slip path traversal.
+    /// </summary>
+    public (bool Ok, string ModId, string InstalledDir, string Error) InstallFcmodArchive(string fcmodPath)
+    {
+        if (string.IsNullOrWhiteSpace(fcmodPath) || !File.Exists(fcmodPath))
+        {
+            return (false, "", "", $"未找到 .fcmod 包文件: {fcmodPath}");
+        }
+
+        try
+        {
+            using var archive = ZipFile.OpenRead(fcmodPath);
+
+            // Locate mod.json at archive root or single top-level directory
+            ZipArchiveEntry? manifestEntry = archive.Entries.FirstOrDefault(e =>
+                string.Equals(e.FullName.Replace('\\', '/').TrimStart('/'), "mod.json", StringComparison.OrdinalIgnoreCase));
+            string stripPrefix = "";
+            if (manifestEntry is null)
+            {
+                manifestEntry = archive.Entries.FirstOrDefault(e =>
+                {
+                    string norm = e.FullName.Replace('\\', '/').TrimStart('/');
+                    int slash = norm.IndexOf('/');
+                    return slash > 0 && string.Equals(norm[(slash + 1)..], "mod.json", StringComparison.OrdinalIgnoreCase);
+                });
+                if (manifestEntry is not null)
+                {
+                    string norm = manifestEntry.FullName.Replace('\\', '/').TrimStart('/');
+                    stripPrefix = norm[..(norm.IndexOf('/') + 1)];
+                }
+            }
+
+            if (manifestEntry is null)
+            {
+                return (false, "", "", "无效的 .fcmod 包：压缩包根目录缺少 mod.json");
+            }
+
+            ModManifestDto? manifest;
+            using (var reader = new StreamReader(manifestEntry.Open()))
+            {
+                manifest = JsonSerializer.Deserialize<ModManifestDto>(reader.ReadToEnd(), JsonOpts);
+            }
+            if (manifest is null || string.IsNullOrWhiteSpace(manifest.Id))
+            {
+                return (false, "", "", "无效的 .fcmod 包：mod.json 缺少有效的 id 字段");
+            }
+
+            string modId = manifest.Id.Trim();
+            if (modId.Contains("..") || modId.IndexOfAny(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) >= 0)
+            {
+                return (false, "", "", $"非法的模组 ID: {modId}");
+            }
+
+            Directory.CreateDirectory(_modsDir);
+            string targetDir = Path.GetFullPath(Path.Combine(_modsDir, modId));
+            string targetDirWithSep = targetDir.EndsWith(Path.DirectorySeparatorChar)
+                ? targetDir
+                : targetDir + Path.DirectorySeparatorChar;
+            Directory.CreateDirectory(targetDir);
+
+            // Validate every entry against Zip-Slip before writing anything
+            var planned = new List<(ZipArchiveEntry Entry, string DestPath, string RelNorm)>();
+            foreach (var entry in archive.Entries)
+            {
+                string norm = entry.FullName.Replace('\\', '/').TrimStart('/');
+                if (!string.IsNullOrEmpty(stripPrefix))
+                {
+                    if (!norm.StartsWith(stripPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                    norm = norm[stripPrefix.Length..];
+                }
+                if (string.IsNullOrWhiteSpace(norm) || norm.EndsWith('/')) continue;
+
+                string dest = Path.GetFullPath(Path.Combine(targetDir, norm.Replace('/', Path.DirectorySeparatorChar)));
+                if (!dest.StartsWith(targetDirWithSep, StringComparison.OrdinalIgnoreCase))
+                {
+                    return (false, "", "", $"安全拦截：.fcmod 内包含越界路径 ({entry.FullName})");
+                }
+                planned.Add((entry, dest, norm));
+            }
+
+            string configFileName = string.IsNullOrWhiteSpace(manifest.ConfigFile) ? "config.json" : manifest.ConfigFile.Replace('\\', '/').TrimStart('/');
+            foreach (var (entry, dest, relNorm) in planned)
+            {
+                if (string.Equals(relNorm, configFileName, StringComparison.OrdinalIgnoreCase) && File.Exists(dest))
+                {
+                    // Preserve user's existing config.json on package upgrade
+                    continue;
+                }
+                string? parent = Path.GetDirectoryName(dest);
+                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                entry.ExtractToFile(dest, overwrite: true);
+            }
+
+            return (true, modId, targetDir, "");
+        }
+        catch (Exception ex)
+        {
+            return (false, "", "", $"安装 .fcmod 失败: {ex.Message}");
+        }
     }
 
     public (bool Ok, IModConfigProvider? Provider, string Error) CreateConfigProvider(ModPackageItem mod)

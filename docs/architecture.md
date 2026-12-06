@@ -21,7 +21,7 @@
 ### 1.3 非目标与显式仓库边界
 - **不扩展到其他寒霜游戏**：只针对 BF1 优化，不为多游戏抽象付出不必要的复杂度代价。
 - **不与既有模组耦合**：不依赖 `Battlefield-Director` 或 `bf1bot.dll`；核心框架绝不硬编码特定 Mod ID 作为冲突规则。
-- **不重复造 Frosty Editor**：不自研 FBX/glTF → Frostbite Mesh/Shader 编译器；不将 `.fbmod` 作为框架顶层原生格式，而是定位为未来 Asset Plane L2 可挂载的外部资产载荷之一。
+- **不重复造 Frosty Editor，且不兼容 `.fbmod`**：不自研 FBX/glTF → Frostbite Mesh/Shader 编译器，也**不引入 Frosty `.fbmod` 私有格式包袱**；所有模组统一采用 Frost Compose 原生开放目录 / `.fcmod`（标准 Zip）形态，未来外部资产如有转换需求交由独立离线工具完成，绝不污染框架核心。
 - **核心仓库与 `mods/` 严格隔离**：`mods/` 目录属于运行期外部模组挂载区，在核心仓库中严格 `.gitignore`，绝不混入具体 Mod 源码或资产；核心 C++/WPF 构建与单测在 `mods/` 为空或不存在时必须 100% 通过。
 
 ---
@@ -73,7 +73,7 @@
 |  ├── world/      ClientGameContext / EntityIterator / PhysicsRayQuery |
 |  ├── camera/     RenderView 矩阵接管(Lease) / 键鼠输入拦截 / HUD控制    |
 |  ├── factory/    EntityFactory / SubWorldData / StaticModelGroup 拦截  |
-|  └── assets/     L1 资产引用重定向 + L2 VFS/ModData/.fbmod 挂载桥接     |
+|  └── assets/     L1 资产引用重定向 + L2 原生 VFS 覆写挂载桥接            |
 +----------------------------------┬------------------------------------+
                                    │ 稳定 C ABI (fc_sdk.h)
 +----------------------------------▼------------------------------------+
@@ -133,8 +133,8 @@
 ### 4.5 统一模组形态与四合一冲突检测体系
 > 详细契约、JSON Schema、C ABI 结构与分阶段施工计划见：[`docs/mod-architecture-and-conflicts.md`](./mod-architecture-and-conflicts.md)。
 
-- **统一模组形态**：采用开放目录（`mods/<mod-id>/`，未来分发态即标准 Zip 打包的 `.fcmod`），以单一 `mod.json` 统管 **Code（`runtime_dll`）/ Rules（`rules/` 零代码声明式规则）/ Assets（`assets/` 含未来 `.fbmod` L2 桥接）/ UI（Tier-1 Schema 或 Tier-2 WPF 插件）** 4 类可自由组合的载荷。
-- **四合一 `ResourceClaim` 冲突模型**：将语义能力（`cap:*`）、声明式规则（`rule:*`）、资产/VFS（`vfs:*` / `fbasset:*`）与原生代码 Hook（`hook:*`）统一降维为 `(ResourceKey, AccessMode, OwnerMod, Priority, CompatibleWith)`：
+- **统一模组形态**：采用 Frost Compose 100% 原生开放目录（`mods/<mod-id>/`，分发态即标准 Zip 打包的 `.fcmod`，不兼容 `.fbmod`），以单一 `mod.json` 统管 **Code（`runtime_dll`）/ Rules（`rules/` 零代码声明式规则）/ Assets（`assets/` 原生 VFS 覆写资产）/ UI（Tier-1 Schema 或 Tier-2 WPF 插件）** 4 类可自由组合的载荷。
+- **四合一 `ResourceClaim` 冲突模型**：将语义能力（`cap:*`）、声明式规则（`rule:*`）、原生覆盖资产（`vfs:*`）与原生代码 Hook（`hook:*`）统一降维为 `(ResourceKey, AccessMode, OwnerMod, Priority, CompatibleWith)`：
   - 访问模式细分为 **`observe`（只读） / `layer`（叠加） / `lease`（动态租借） / `replace`（常驻唯一替代）**，从源头避免误杀可共存 Mod（如 `freecam` + `camrecord`）。
   - 支持做适配的一方单边声明带版本范围的 **`compatible_with`**（`cooperate` 或 `yield`），自动消解已知兼容组合并确定拓扑加载顺序。
   - **最晚启动期发现 + 策略分层**：物理级硬冲突（无豁免独占 Hook 碰撞、缺硬依赖、黑盒篡改已托管 Hook 字节）在启动期强制拦截并回滚，经 IPC 实时上报桌面端；启动前检测到的语义独占冲突显著提示冲突详情，但**允许用户自行勾选强制启动**。

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using FrostCompose.ModUI.Contracts;
 
 namespace FrostCompose.App.Services;
@@ -184,6 +185,98 @@ public static class ModConflictSolver
         return true;
     }
 
+    public static List<CapabilityClaimDto> ExtractRuleClaimsFromJson(string ruleJson)
+    {
+        var claims = new List<CapabilityClaimDto>();
+        if (string.IsNullOrWhiteSpace(ruleJson)) return claims;
+        try
+        {
+            using var doc = JsonDocument.Parse(ruleJson);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return claims;
+
+            if (root.TryGetProperty("world_rules", out var wArr) && wArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var elem in wArr.EnumerateArray())
+                {
+                    if (elem.ValueKind != JsonValueKind.Object) continue;
+                    string cls = elem.TryGetProperty("entity_class", out var cEl) && cEl.ValueKind == JsonValueKind.String
+                        ? (cEl.GetString() ?? "*").Trim().ToLowerInvariant()
+                        : "*";
+                    string mat = elem.TryGetProperty("match_asset", out var mEl) && mEl.ValueKind == JsonValueKind.String
+                        ? (mEl.GetString() ?? "*").Trim().ToLowerInvariant()
+                        : "*";
+                    if (string.IsNullOrEmpty(cls)) cls = "*";
+                    if (string.IsNullOrEmpty(mat)) mat = "*";
+                    claims.Add(new CapabilityClaimDto
+                    {
+                        Name = $"rule:world:{cls}:{mat}",
+                        Mode = "replace",
+                        Note = "auto-extracted world rule"
+                    });
+                }
+            }
+
+            if (root.TryGetProperty("asset_rules", out var aArr) && aArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var elem in aArr.EnumerateArray())
+                {
+                    if (elem.ValueKind != JsonValueKind.Object) continue;
+                    string kind = elem.TryGetProperty("kind", out var kEl) && kEl.ValueKind == JsonValueKind.String
+                        ? (kEl.GetString() ?? "replace_weapon").Trim().ToLowerInvariant()
+                        : "replace_weapon";
+                    string match = elem.TryGetProperty("match", out var mEl) && mEl.ValueKind == JsonValueKind.String
+                        ? (mEl.GetString() ?? "").Trim().ToLowerInvariant()
+                        : "";
+                    string view = elem.TryGetProperty("view", out var vEl) && vEl.ValueKind == JsonValueKind.String
+                        ? (vEl.GetString() ?? "both").Trim().ToLowerInvariant()
+                        : "both";
+                    string target = elem.TryGetProperty("target", out var tEl) && tEl.ValueKind == JsonValueKind.String
+                        ? (tEl.GetString() ?? "").Trim().ToLowerInvariant()
+                        : "";
+                    int idx = elem.TryGetProperty("index", out var iEl) && iEl.ValueKind == JsonValueKind.Number && iEl.TryGetInt32(out int parsedIdx)
+                        ? parsedIdx
+                        : -1;
+                    if (string.IsNullOrEmpty(view)) view = "both";
+
+                    if (kind == "replace_weapon")
+                    {
+                        if (string.IsNullOrEmpty(match)) match = "active";
+                        claims.Add(new CapabilityClaimDto
+                        {
+                            Name = $"rule:asset:weapon:{match}:{view}",
+                            Mode = "replace",
+                            Note = "auto-extracted weapon rule"
+                        });
+                    }
+                    else if (kind == "replace_soldier_part")
+                    {
+                        string key = idx >= 0
+                            ? $"rule:asset:soldier_part:idx:{idx}"
+                            : $"rule:asset:soldier_part:{(string.IsNullOrEmpty(match) ? "*" : match)}";
+                        claims.Add(new CapabilityClaimDto
+                        {
+                            Name = key,
+                            Mode = "replace",
+                            Note = "auto-extracted soldier part replace rule"
+                        });
+                    }
+                    else if (kind is "add_soldier_part" or "add_part")
+                    {
+                        claims.Add(new CapabilityClaimDto
+                        {
+                            Name = $"rule:asset:soldier_part_add:{(string.IsNullOrEmpty(target) ? "*" : target)}",
+                            Mode = "layer",
+                            Note = "auto-extracted soldier part add rule"
+                        });
+                    }
+                }
+            }
+        }
+        catch { /* ignore malformed rule JSON */ }
+        return claims;
+    }
+
     private static List<(string Key, ModAccessMode Mode)> ExtractClaims(SolverModInput mod)
     {
         var list = new List<(string Key, ModAccessMode Mode)>();
@@ -195,10 +288,7 @@ public static class ModConflictSolver
         foreach (var asset in mod.Assets)
         {
             if (string.IsNullOrWhiteSpace(asset.Target)) continue;
-            string prefix = string.Equals(asset.Kind?.Trim(), "fbmod", StringComparison.OrdinalIgnoreCase)
-                ? "fbasset:"
-                : "vfs:";
-            list.Add((prefix + asset.Target.Trim().ToLowerInvariant(), ModAccessMode.Replace));
+            list.Add(("vfs:" + asset.Target.Trim().ToLowerInvariant(), ModAccessMode.Replace));
         }
         return list;
     }
@@ -451,7 +541,7 @@ public static class ModConflictSolver
             }
         }
 
-        // Pass 4: 4-in-1 ResourceClaim collision matrix (cap:* / vfs:* / fbasset:*)
+        // Pass 4: 4-in-1 ResourceClaim collision matrix (cap:* / rule:* / vfs:*)
         var claimsByResource = new SortedDictionary<string, Dictionary<string, ModAccessMode>>(StringComparer.OrdinalIgnoreCase);
         foreach (var mod in activeMods)
         {

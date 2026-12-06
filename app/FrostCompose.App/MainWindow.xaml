@@ -348,7 +348,8 @@
                             <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
                                 <TextBlock Text="已安装模组包（mods/*/mod.json）与运行中 DLL" Style="{StaticResource SectionTitle}" Margin="0"/>
                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
-                                    <Button Content="模组配置..." Style="{StaticResource PrimaryButton}" Click="OpenModConfig_Click" Margin="0,0,8,0"/>
+                                    <Button Content="安装 .fcmod..." Style="{StaticResource PrimaryButton}" Click="InstallFcmod_Click" Margin="0,0,8,0"/>
+                                    <Button Content="模组配置..." Style="{StaticResource SubtleButton}" Click="OpenModConfig_Click" Margin="0,0,8,0"/>
                                     <Button Content="启用 / 禁用" Style="{StaticResource SubtleButton}" Command="{Binding ToggleSelectedModEnabledCommand}" Margin="0,0,8,0"/>
                                     <Button Content="热加载" Style="{StaticResource SubtleButton}" Command="{Binding LoadSelectedModCommand}" Margin="0,0,8,0"/>
                                     <Button Content="卸载" Style="{StaticResource DangerButton}" Command="{Binding UnloadSelectedModCommand}" Margin="0,0,8,0"/>

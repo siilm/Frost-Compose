@@ -123,6 +123,9 @@ bool        matches_version_range(std::string_view actual_version, std::string_v
 /* Parse mod.json (v1 or v2) into ModManifest. */
 bool parse_mod_manifest_json(std::string_view json_text, ModManifest& out_manifest);
 
+// Extract automatic rule:* ResourceClaims from a declarative rules JSON file (World + Asset rules).
+bool extract_rule_claims_from_json(std::string_view rule_json, std::vector<CapabilityClaim>& out_claims);
+
 /* Isomorphic 5-pass static solver + Kahn topological sorter (mirrors ModConflictSolver.cs). */
 ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, bool force_launch = false);
 

@@ -538,6 +538,7 @@ void RuntimeHost::initialize_worker() {
                     }
                 },
                 this);
+            load_manifest_rules_if_present();
             load_manifest_mods_for_stage("runtime");
             load_local_mods_if_present();
         }
@@ -925,6 +926,7 @@ void RuntimeHost::ensure_mod_resolution_plan() {
     const std::filesystem::path mods_dir = std::filesystem::path(runtime_dir_) / L".." / L"mods";
     std::vector<fc::conflict::ModManifest> manifests;
     std::unordered_map<std::string, std::wstring> dll_paths;
+    std::unordered_map<std::string, std::vector<std::wstring>> rule_paths;
 
     auto read_text_file = [](const std::filesystem::path& p, std::string& out) -> bool {
         std::ifstream ifs(p, std::ios::binary);
@@ -983,6 +985,16 @@ void RuntimeHost::ensure_mod_resolution_plan() {
             if (!m.runtime_dll.empty()) {
                 dll_paths[low_id] = (dir / fc::pe::utf8_to_wide(m.runtime_dll)).wstring();
             }
+            // Automatically extract rule:* claims from declarative rules/*.json before solving
+            for (const auto& rel_rule : m.rules) {
+                if (rel_rule.empty()) continue;
+                const std::filesystem::path rp = dir / fc::pe::utf8_to_wide(rel_rule);
+                rule_paths[low_id].push_back(rp.wstring());
+                std::string rule_raw;
+                if (read_text_file(rp, rule_raw)) {
+                    fc::conflict::extract_rule_claims_from_json(rule_raw, m.capabilities);
+                }
+            }
             manifests.push_back(std::move(m));
         }
     }
@@ -1028,7 +1040,130 @@ void RuntimeHost::ensure_mod_resolution_plan() {
     std::lock_guard<std::mutex> lk(mods_mu_);
     mod_resolution_ = std::move(plan);
     manifest_dll_paths_ = std::move(dll_paths);
+    manifest_rule_paths_ = std::move(rule_paths);
     mod_plan_resolved_ = true;
+}
+
+void RuntimeHost::load_manifest_rules_if_present() {
+    ensure_mod_resolution_plan();
+
+    struct RuleJob {
+        std::string               id;
+        std::vector<std::wstring> files;
+    };
+    std::vector<RuleJob> jobs;
+    {
+        std::lock_guard<std::mutex> lk(mods_mu_);
+        for (const auto& id : mod_resolution_.load_order) {
+            const std::string low_id = to_lower_ascii(id);
+            auto rit = manifest_rule_paths_.find(low_id);
+            if (rit == manifest_rule_paths_.end() || rit->second.empty()) continue;
+            jobs.push_back(RuleJob{id, rit->second});
+        }
+    }
+
+    auto split_json_array = [](std::string_view arr) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        size_t i = 0;
+        fc::json::detail::skip_ws(arr, i);
+        if (i >= arr.size() || arr[i] != '[') return out;
+        ++i;
+        while (i < arr.size()) {
+            fc::json::detail::skip_ws(arr, i);
+            if (i < arr.size() && arr[i] == ']') break;
+            std::string elem;
+            if (!fc::json::detail::skip_value(arr, i, elem)) break;
+            out.push_back(std::move(elem));
+            fc::json::detail::skip_ws(arr, i);
+            if (i < arr.size() && arr[i] == ',') ++i;
+            else break;
+        }
+        return out;
+    };
+
+    auto parse_vec3 = [&](std::string_view obj, std::string_view key, float out3[3]) -> bool {
+        std::string raw;
+        if (!fc::json::extract_raw_param(obj, key, raw)) return false;
+        const auto elems = split_json_array(raw);
+        if (elems.size() != 3u) return false;
+        for (size_t k = 0; k < 3u; ++k) {
+            out3[k] = static_cast<float>(std::strtod(elems[k].c_str(), nullptr));
+        }
+        return true;
+    };
+
+    for (const auto& job : jobs) {
+        size_t world_added = 0;
+        size_t asset_added = 0;
+        for (const auto& file_path : job.files) {
+            std::ifstream ifs(std::filesystem::path(file_path), std::ios::binary);
+            if (!ifs) continue;
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            const std::string raw = ss.str();
+
+            std::string w_arr;
+            if (fc::json::extract_raw_param(raw, "world_rules", w_arr)) {
+                for (const auto& elem : split_json_array(w_arr)) {
+                    fc::bf1::factory::WorldRule wr{};
+                    std::string act = "delete";
+                    fc::json::extract_string_param(elem, "action", act);
+                    act = to_lower_ascii(act);
+                    if (act == "replace" || act == "replace_mesh") wr.action = fc::bf1::factory::RuleAction::ReplaceMesh;
+                    else if (act == "move") wr.action = fc::bf1::factory::RuleAction::Move;
+                    else if (act == "disable_collision") wr.action = fc::bf1::factory::RuleAction::DisableCollision;
+                    else wr.action = fc::bf1::factory::RuleAction::Delete;
+
+                    fc::json::extract_string_param(elem, "entity_class", wr.entity_class);
+                    if (wr.entity_class.empty()) wr.entity_class = "*";
+                    fc::json::extract_string_param(elem, "match_asset", wr.match_asset);
+                    fc::json::extract_string_param(elem, "replace_asset", wr.replace_asset);
+
+                    double rad = 0.0;
+                    if (parse_vec3(elem, "center", wr.center) && fc::json::extract_double_param(elem, "radius", rad) && rad > 0.0) {
+                        wr.has_bounds = true;
+                        wr.radius = static_cast<float>(rad);
+                    }
+                    wr.has_offset = parse_vec3(elem, "offset", wr.offset);
+                    wr.has_target_pos = parse_vec3(elem, "target_pos", wr.target_pos);
+                    world_composer_.add_rule(std::move(wr));
+                    ++world_added;
+                }
+            }
+
+            std::string a_arr;
+            if (fc::json::extract_raw_param(raw, "asset_rules", a_arr)) {
+                for (const auto& elem : split_json_array(a_arr)) {
+                    std::string kind_str = "replace_weapon";
+                    fc::json::extract_string_param(elem, "kind", kind_str);
+                    fc::bf1::assets::AssetRuleKind kind{};
+                    if (!fc::bf1::assets::AssetComposer::parse_rule_kind(kind_str, kind)) continue;
+
+                    fc::bf1::assets::AssetRule ar{};
+                    ar.kind = kind;
+                    fc::json::extract_string_param(elem, "match", ar.match);
+                    fc::json::extract_string_param(elem, "view", ar.view);
+                    if (ar.view.empty()) ar.view = "both";
+                    fc::json::extract_string_param(elem, "target", ar.target_mesh);
+                    if (ar.target_mesh.empty()) continue;
+                    double idx_d = -1.0;
+                    if (fc::json::extract_double_param(elem, "index", idx_d)) {
+                        ar.part_index = static_cast<int32_t>(idx_d);
+                    }
+                    fc::json::extract_bool_param(elem, "allow_cross_type", ar.allow_cross_type);
+                    asset_composer_.add_rule(std::move(ar));
+                    ++asset_added;
+                }
+            }
+        }
+        if (world_added > 0 || asset_added > 0) {
+            fc::log::info("modhost", "auto-loaded declarative rules from manifest mod", {
+                {"id", job.id},
+                {"world_rules", std::to_string(world_added)},
+                {"asset_rules", std::to_string(asset_added)}
+            });
+        }
+    }
 }
 
 void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) {

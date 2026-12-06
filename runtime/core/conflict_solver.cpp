@@ -117,8 +117,7 @@ std::vector<ClaimPair> extract_claims(const ModManifest& mod) {
     for (const auto& asset : mod.assets) {
         const std::string t = trim_ascii(asset.target);
         if (t.empty()) continue;
-        const std::string prefix = iequals(trim_ascii(asset.kind), "fbmod") ? "fbasset:" : "vfs:";
-        out.push_back({prefix + to_lower_ascii(t), AccessMode::Replace});
+        out.push_back({"vfs:" + to_lower_ascii(t), AccessMode::Replace});
     }
     return out;
 }
@@ -388,6 +387,85 @@ bool parse_mod_manifest_json(std::string_view json_text, ModManifest& out) {
                 fc::json::extract_string_param(elem, "note", w.note);
                 if (!trim_ascii(w.mod).empty()) {
                     out.compatible_with.push_back(std::move(w));
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+bool extract_rule_claims_from_json(std::string_view rule_json, std::vector<CapabilityClaim>& out_claims) {
+    size_t i = 0;
+    fc::json::detail::skip_ws(rule_json, i);
+    if (i >= rule_json.size() || rule_json[i] != '{') return false;
+
+    std::string arr_raw;
+    if (fc::json::extract_raw_param(rule_json, "world_rules", arr_raw)) {
+        std::vector<std::string> elems;
+        if (parse_json_array_elements(arr_raw, elems)) {
+            for (const auto& elem : elems) {
+                std::string cls = "*";
+                std::string mat = "*";
+                fc::json::extract_string_param(elem, "entity_class", cls);
+                fc::json::extract_string_param(elem, "match_asset", mat);
+                cls = to_lower_ascii(trim_ascii(cls));
+                mat = to_lower_ascii(trim_ascii(mat));
+                if (cls.empty()) cls = "*";
+                if (mat.empty()) mat = "*";
+                out_claims.push_back(CapabilityClaim{
+                    "rule:world:" + cls + ":" + mat,
+                    "replace",
+                    "auto-extracted world rule"
+                });
+            }
+        }
+    }
+
+    if (fc::json::extract_raw_param(rule_json, "asset_rules", arr_raw)) {
+        std::vector<std::string> elems;
+        if (parse_json_array_elements(arr_raw, elems)) {
+            for (const auto& elem : elems) {
+                std::string kind = "replace_weapon";
+                std::string match;
+                std::string view = "both";
+                std::string target;
+                double idx_d = -1.0;
+                fc::json::extract_string_param(elem, "kind", kind);
+                fc::json::extract_string_param(elem, "match", match);
+                fc::json::extract_string_param(elem, "view", view);
+                fc::json::extract_string_param(elem, "target", target);
+                const bool has_idx = fc::json::extract_double_param(elem, "index", idx_d);
+                const int32_t idx = has_idx ? static_cast<int32_t>(idx_d) : -1;
+
+                kind = to_lower_ascii(trim_ascii(kind));
+                match = to_lower_ascii(trim_ascii(match));
+                view = to_lower_ascii(trim_ascii(view));
+                target = to_lower_ascii(trim_ascii(target));
+                if (view.empty()) view = "both";
+
+                if (kind == "replace_weapon") {
+                    if (match.empty()) match = "active";
+                    out_claims.push_back(CapabilityClaim{
+                        "rule:asset:weapon:" + match + ":" + view,
+                        "replace",
+                        "auto-extracted weapon rule"
+                    });
+                } else if (kind == "replace_soldier_part") {
+                    const std::string key = (idx >= 0)
+                        ? ("rule:asset:soldier_part:idx:" + std::to_string(idx))
+                        : ("rule:asset:soldier_part:" + (match.empty() ? "*" : match));
+                    out_claims.push_back(CapabilityClaim{
+                        key,
+                        "replace",
+                        "auto-extracted soldier part replace rule"
+                    });
+                } else if (kind == "add_soldier_part" || kind == "add_part") {
+                    out_claims.push_back(CapabilityClaim{
+                        "rule:asset:soldier_part_add:" + (target.empty() ? "*" : target),
+                        "layer",
+                        "auto-extracted soldier part add rule"
+                    });
                 }
             }
         }

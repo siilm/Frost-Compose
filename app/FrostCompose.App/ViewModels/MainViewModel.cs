@@ -949,6 +949,28 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _modRegistry.SaveEnabledModIds(ids);
     }
 
+    public void InstallFcmodPackage(string fcmodPath)
+    {
+        var (ok, modId, installedDir, err) = _modRegistry.InstallFcmodArchive(fcmodPath);
+        if (!ok)
+        {
+            AddLog("ERR", err);
+            return;
+        }
+
+        // Auto-enable newly installed .fcmod in mods/enabled_mods.json
+        var enabled = _modRegistry.ReadEnabledModIds(out bool exists);
+        if (!exists)
+        {
+            foreach (var m in Mods.Where(x => x.IsManifestPackage && x.IsEnabled)) enabled.Add(m.Id);
+        }
+        enabled.Add(modId);
+        _modRegistry.SaveEnabledModIds(enabled);
+
+        AddLog("OK", $"已安装并启用 .fcmod 模组 {modId} -> {installedDir}");
+        _ = RefreshModsAsync();
+    }
+
     public void OpenSelectedModConfigWindow(Window owner)
     {
         if (SelectedMod is null)
