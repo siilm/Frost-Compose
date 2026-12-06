@@ -10,6 +10,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FrostCompose.App.Tests", "F
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FrostCompose.Mod.Bf1Robot.UI", "..\mods\bf1-robot\ui\FrostCompose.Mod.Bf1Robot.UI.csproj", "{F1B2C3D4-7E8A-4B90-9C11-2D3E4F5A6B7C}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FrostCompose.Mod.BaseMod.UI", "..\mods\fcbase_offline-basic\ui\FrostCompose.Mod.BaseMod.UI.csproj", "{C8D9E0F1-2A3B-4C5D-8E6F-1A2B3C4D5E6F}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -32,5 +34,9 @@ Global
 		{F1B2C3D4-7E8A-4B90-9C11-2D3E4F5A6B7C}.Debug|x64.Build.0 = Debug|x64
 		{F1B2C3D4-7E8A-4B90-9C11-2D3E4F5A6B7C}.Release|x64.ActiveCfg = Release|x64
 		{F1B2C3D4-7E8A-4B90-9C11-2D3E4F5A6B7C}.Release|x64.Build.0 = Release|x64
+		{C8D9E0F1-2A3B-4C5D-8E6F-1A2B3C4D5E6F}.Debug|x64.ActiveCfg = Debug|x64
+		{C8D9E0F1-2A3B-4C5D-8E6F-1A2B3C4D5E6F}.Debug|x64.Build.0 = Debug|x64
+		{C8D9E0F1-2A3B-4C5D-8E6F-1A2B3C4D5E6F}.Release|x64.ActiveCfg = Release|x64
+		{C8D9E0F1-2A3B-4C5D-8E6F-1A2B3C4D5E6F}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 EndGlobal

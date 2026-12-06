@@ -239,5 +239,56 @@ await RunTestAsync("DirectorConfigEngine_113PatchCompilationParity", () =>
     return Task.CompletedTask;
 });
 
+await RunTestAsync("ModRegistry_DiscoverBaseModAndYieldBadge", () =>
+{
+    string root = LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory);
+    var reg = new ModRegistryService(root);
+    var mods = reg.DiscoverAllMods([]);
+    var baseMod = mods.FirstOrDefault(m => m.Id == "fcbase_offline-basic");
+    Assert(baseMod is not null, "fcbase_offline-basic mod.json not discovered");
+    Assert(baseMod!.LoadStage == "early", $"expected early stage, got {baseMod.LoadStage}");
+    Assert(baseMod.Manifest?.EnabledByDefault == true, "fcbase_offline-basic should have enabled_by_default=true");
+    Assert(baseMod.ConfigModeBadge == "自定义 UI", $"expected 自定义 UI, got {baseMod.ConfigModeBadge}");
+
+    var (ok, provider, err) = reg.CreateConfigProvider(baseMod);
+    Assert(ok && provider is not null, $"BaseMod Tier-2 dynamic plugin load failed: {err}");
+    Assert(provider!.DisplayTitle.Contains("BaseMod"), $"unexpected title: {provider.DisplayTitle}");
+
+    var zhMod = mods.FirstOrDefault(m => m.Id == "fcbase_zh-hans");
+    Assert(zhMod is not null, "fcbase_zh-hans mod.json not discovered");
+    Assert(zhMod!.ConfigModeBadge == "Schema", $"expected Schema for fcbase_zh-hans, got {zhMod.ConfigModeBadge}");
+    var (zhOk, zhProv, zhErr) = reg.CreateConfigProvider(zhMod);
+    Assert(zhOk && zhProv is not null, $"fcbase_zh-hans Tier-1 schema provider failed: {zhErr}");
+
+    // Verify bf1-robot whitelist auto-yield status badge using an isolated temp workspace
+    string tmpRoot = Path.Combine(Path.GetTempPath(), "fc_yield_test_" + Guid.NewGuid().ToString("N")[..8]);
+    try
+    {
+        string tmpMods = Path.Combine(tmpRoot, "mods");
+        Directory.CreateDirectory(Path.Combine(tmpMods, "fcbase_offline-basic"));
+        Directory.CreateDirectory(Path.Combine(tmpMods, "bf1-robot"));
+        File.Copy(Path.Combine(root, "mods", "fcbase_offline-basic", "mod.json"), Path.Combine(tmpMods, "fcbase_offline-basic", "mod.json"));
+        File.Copy(Path.Combine(root, "mods", "bf1-robot", "mod.json"), Path.Combine(tmpMods, "bf1-robot", "mod.json"));
+
+        var tmpReg = new ModRegistryService(tmpRoot);
+        // Case 1: No enabled_mods.json -> fcbase_offline-basic enabled by default, bf1-robot disabled -> NOT yielded
+        var d1 = tmpReg.DiscoverAllMods([]);
+        var b1 = d1.First(m => m.Id == "fcbase_offline-basic");
+        Assert(b1.IsEnabled && !b1.IsAutoYielded, $"Expected fcbase_offline-basic active by default, badge={b1.StatusBadge}");
+
+        // Case 2: Both enabled -> fcbase_offline-basic auto-yields to bf1-robot
+        tmpReg.SaveEnabledModIds(["fcbase_offline-basic", "bf1-robot"]);
+        var d2 = tmpReg.DiscoverAllMods([]);
+        var b2 = d2.First(m => m.Id == "fcbase_offline-basic");
+        Assert(b2.IsAutoYielded && b2.StatusBadge == "已自动退让 (bf1-robot)",
+            $"Expected yield badge, got '{b2.StatusBadge}'");
+    }
+    finally
+    {
+        if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
+    }
+    return Task.CompletedTask;
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;

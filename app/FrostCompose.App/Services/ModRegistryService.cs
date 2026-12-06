@@ -22,6 +22,8 @@ public sealed class ModPackageItem
     public bool IsManifestPackage { get; set; }
     public bool IsEnabled { get; set; }
     public bool IsLoaded { get; set; }
+    public bool IsAutoYielded { get; set; }
+    public string YieldedToModId { get; set; } = "";
     public ModManifestDto? Manifest { get; set; }
 
     public bool HasConfigUi =>
@@ -35,11 +37,13 @@ public sealed class ModPackageItem
             ? "自定义 UI"
             : (Manifest.ConfigSchema is { Count: > 0 } ? "Schema" : "无");
 
-    public string StatusBadge => IsLoaded
-        ? "● 运行中"
-        : (IsManifestPackage
-            ? (IsEnabled ? "已启用 (启动加载)" : "未启用")
-            : "本地实验 DLL");
+    public string StatusBadge => IsAutoYielded
+        ? $"已自动退让 ({YieldedToModId})"
+        : (IsLoaded
+            ? "● 运行中"
+            : (IsManifestPackage
+                ? (IsEnabled ? "已启用 (启动加载)" : "未启用")
+                : "本地实验 DLL"));
 }
 
 internal sealed class ModUiPluginLoadContext : AssemblyLoadContext
@@ -220,6 +224,22 @@ public sealed class ModRegistryService
                     IsEnabled = false,
                     IsLoaded = false
                 });
+            }
+        }
+
+        // Whitelist auto-yield display: fcbase_offline-basic automatically yields when bf1-robot is enabled or loaded
+        bool bf1RobotActive = result.Any(m =>
+            string.Equals(m.Id, "bf1-robot", StringComparison.OrdinalIgnoreCase) &&
+            (m.IsEnabled || m.IsLoaded));
+        if (bf1RobotActive)
+        {
+            foreach (var m in result.Where(m => string.Equals(m.Id, "fcbase_offline-basic", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (m.IsEnabled || m.IsLoaded)
+                {
+                    m.IsAutoYielded = true;
+                    m.YieldedToModId = "bf1-robot";
+                }
             }
         }
 

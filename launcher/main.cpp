@@ -377,6 +377,62 @@ void wait_for_ipc_ready(const std::wstring& pipe_name, DWORD max_wait_ms) {
     }
 }
 
+bool is_basemod_unlock_all_enabled(const std::wstring& runtime_dll_path) {
+    std::error_code ec;
+    std::filesystem::path rt = std::filesystem::weakly_canonical(std::filesystem::path(runtime_dll_path), ec);
+    if (ec) rt = std::filesystem::path(runtime_dll_path);
+    const std::filesystem::path cfg_file = rt.parent_path() / L".." / L"mods" / L"fcbase_offline-basic" / L"config.json";
+    std::ifstream ifs(cfg_file, std::ios::binary);
+    if (!ifs) {
+        return true; // default true when config.json not created yet
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string raw = ss.str();
+    const size_t key_pos = raw.find("\"unlock_all\"");
+    if (key_pos == std::string::npos) return true;
+    const size_t colon = raw.find(':', key_pos + 12);
+    if (colon == std::string::npos) return true;
+    const size_t val = raw.find_first_not_of(" \t\r\n", colon + 1);
+    if (val == std::string::npos) return true;
+    return raw.compare(val, 5, "false") != 0;
+}
+
+std::wstring build_offline_bf1_default_args(const std::wstring& existing_args, bool unlock_all) {
+    auto has_arg = [&](const wchar_t* flag) -> bool {
+        if (existing_args.empty()) return false;
+        std::wstring low_ex = existing_args;
+        std::wstring low_fl = flag;
+        for (auto& c : low_ex) c = static_cast<wchar_t>(towlower(c));
+        for (auto& c : low_fl) c = static_cast<wchar_t>(towlower(c));
+        return low_ex.find(low_fl) != std::wstring::npos;
+    };
+
+    std::wstring out;
+    auto add_if_missing = [&](const wchar_t* flag, const wchar_t* full_arg) {
+        if (!has_arg(flag)) {
+            if (!out.empty()) out += L" ";
+            out += full_arg;
+        }
+    };
+
+    // Match BF1OFFLINE pure offline LAN backend & server/client limits (prevents hanging on
+    // "Personalizing your experience" waiting for EA Blaze/Sparta Gateway).
+    add_if_missing(L"-Online.ClientIsPresenceEnabled", L"-Online.ClientIsPresenceEnabled false");
+    add_if_missing(L"-Online.ServerIsPresenceEnabled", L"-Online.ServerIsPresenceEnabled false");
+    add_if_missing(L"-Online.Backend", L"-Online.Backend Backend_Lan");
+    add_if_missing(L"-Server.OutgoingHighFrequencyCap", L"-Server.OutgoingHighFrequencyCap 60");
+    add_if_missing(L"-Server.OutgoingHighFrequency ", L"-Server.OutgoingHighFrequency 60");
+    add_if_missing(L"-Game.MaxPlayerCount", L"-Game.MaxPlayerCount 255");
+    add_if_missing(L"-Game.MaxSpectatorCount", L"-Game.MaxSpectatorCount 0");
+    add_if_missing(L"-Network.MaxClientCount", L"-Network.MaxClientCount 255");
+    add_if_missing(L"-SyncedBFSettings.IsRanked", L"-SyncedBFSettings.IsRanked true");
+    if (unlock_all) {
+        add_if_missing(L"-SyncedBFSettings.AllUnlocksUnlocked", L"-SyncedBFSettings.AllUnlocksUnlocked true");
+    }
+    return out;
+}
+
 int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, const std::wstring& dll_path, DWORD delay_ms, bool early) {
     std::filesystem::path p(exe_path);
     if (!std::filesystem::exists(p)) {
@@ -387,6 +443,7 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
     const std::wstring exe_name = p.filename().wstring();
     const bool is_bf1_offline = iequals_w(exe_name, L"BF1OFFLINE.exe");
     const bool bf1_robot_enabled = is_bf1_offline && is_manifest_mod_enabled(dll_path, "bf1-robot", false);
+    const bool basemod_enabled = is_bf1_offline && is_manifest_mod_enabled(dll_path, "fcbase_offline-basic", true);
     if (is_bf1_offline && !bf1_robot_enabled) {
         ensure_offline_origin_env_defaults();
     }
@@ -394,6 +451,13 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
     std::wstring cmdline = L"\"" + exe_path + L"\"";
     if (!extra_args.empty()) {
         cmdline += L" " + extra_args;
+    }
+    if (is_bf1_offline && !bf1_robot_enabled) {
+        const bool unlock_all = basemod_enabled && is_basemod_unlock_all_enabled(dll_path);
+        const std::wstring offline_args = build_offline_bf1_default_args(extra_args, unlock_all);
+        if (!offline_args.empty()) {
+            cmdline += L" " + offline_args;
+        }
     }
     std::vector<wchar_t> cmd_buf(cmdline.begin(), cmdline.end());
     cmd_buf.push_back(L'\0');
