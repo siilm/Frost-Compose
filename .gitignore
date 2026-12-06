@@ -10,6 +10,7 @@ logs/
 *.dll
 *.exe
 *.pdb
+*.fcmod
 *.log
 *.tmp
 .vs/

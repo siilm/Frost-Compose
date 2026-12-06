@@ -459,15 +459,15 @@ void RuntimeHost::initialize_worker() {
     // If BF1OFFLINE.exe was launched fresh with a self-relaunching bootstrap mod enabled and has not
     // yet spawned its bootstrapped child process, let the early mod spawn the child immediately WITHOUT
     // opening IPC in this transient parent process (avoids false IPC connect->disconnect in desktop console).
-    if (has_relaunch_bootstrap && !is_bf1_bootstrapped_env() && GetModuleHandleW(L"bf1bot.dll") == nullptr) {
+    if (has_relaunch_bootstrap && !is_bf1_bootstrapped_env()) {
         fc::log::info("runtime", "transient bootstrapper parent detected; handing off child relaunch to early mod");
         load_manifest_mods_for_stage("early");
         return;
     }
 
-    // If no self-relaunching bootstrap mod is active, initialize built-in offline Origin/LSX
-    // bootstrap immediately so EA dbdata.dll does not crash at OriginSDK::Initialize.
-    if (is_bf1_offline && !has_relaunch_bootstrap && GetModuleHandleW(L"bf1bot.dll") == nullptr) {
+    // If no self-relaunching bootstrap mod is active and no external bootstrapper/Origin env is already present,
+    // initialize built-in offline Origin/LSX bootstrap immediately so EA dbdata.dll does not crash at OriginSDK::Initialize.
+    if (is_bf1_offline && !has_relaunch_bootstrap && !is_bf1_bootstrapped_env()) {
         ensure_offline_lsx_bootstrap();
     }
 
@@ -495,7 +495,7 @@ void RuntimeHost::initialize_worker() {
         return;
     }
 
-    // Load enabled "early" mods (e.g. bf1-robot) RIGHT AFTER host unpack, BEFORE Frostbite boot completes.
+    // Load enabled "early" mods RIGHT AFTER host unpack, BEFORE Frostbite boot completes.
     load_manifest_mods_for_stage("early");
 
     if (world_service_.init(fp_copy)) {
@@ -761,11 +761,11 @@ bool RuntimeHost::has_active_capability(std::string_view cap_key) {
 }
 
 void RuntimeHost::ensure_offline_lsx_bootstrap() {
-    set_offline_origin_env_if_missing();
-
-    if (GetModuleHandleW(L"2042LSX.dll") != nullptr || GetModuleHandleW(L"bf1bot.dll") != nullptr) {
+    if (GetModuleHandleW(L"2042LSX.dll") != nullptr || is_bf1_bootstrapped_env()) {
         return;
     }
+
+    set_offline_origin_env_if_missing();
 
     wchar_t exe_buf[MAX_PATH * 4]{};
     const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, static_cast<DWORD>(std::size(exe_buf)));

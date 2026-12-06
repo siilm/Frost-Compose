@@ -192,17 +192,17 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
     try
     {
         string tmpMods = Path.Combine(tmpRoot, "mods");
-        Directory.CreateDirectory(Path.Combine(tmpMods, "fcbase_offline-basic"));
-        Directory.CreateDirectory(Path.Combine(tmpMods, "bf1-robot"));
+        Directory.CreateDirectory(Path.Combine(tmpMods, "mod-offline-host"));
+        Directory.CreateDirectory(Path.Combine(tmpMods, "mod-relaunch-host"));
         Directory.CreateDirectory(Path.Combine(tmpMods, "sample-schema-mod"));
 
-        File.WriteAllText(Path.Combine(tmpMods, "fcbase_offline-basic", "mod.json"), """
+        File.WriteAllText(Path.Combine(tmpMods, "mod-offline-host", "mod.json"), """
         {
           "schema_version": 2,
-          "id": "fcbase_offline-basic",
-          "name": "Offline Basic",
+          "id": "mod-offline-host",
+          "name": "Offline Host",
           "version": "1.0.0",
-          "runtime_dll": "fc_mod_offline_basic.dll",
+          "runtime_dll": "fc_mod_offline_host.dll",
           "load_stage": "early",
           "enabled_by_default": true,
           "capabilities": [
@@ -210,22 +210,22 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
           ],
           "compatible_with": [
             {
-              "mod": "bf1-robot",
+              "mod": "mod-relaunch-host",
               "version": ">=1.0.0",
               "on": ["cap:bf1.offline_host"],
               "mode": "yield",
-              "note": "yielded to bf1-robot"
+              "note": "yielded to mod-relaunch-host"
             }
           ]
         }
         """);
-        File.WriteAllText(Path.Combine(tmpMods, "bf1-robot", "mod.json"), """
+        File.WriteAllText(Path.Combine(tmpMods, "mod-relaunch-host", "mod.json"), """
         {
           "schema_version": 2,
-          "id": "bf1-robot",
-          "name": "BF1 Robot",
+          "id": "mod-relaunch-host",
+          "name": "Relaunch Host",
           "version": "1.0.0",
-          "runtime_dll": "fc_mod_bf1_robot.dll",
+          "runtime_dll": "fc_mod_relaunch_host.dll",
           "load_stage": "early",
           "enabled_by_default": false,
           "capabilities": [
@@ -258,7 +258,7 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
         var d1 = tmpReg.DiscoverAllMods([]);
         Assert(d1.Count == 3, $"Expected 3 synthetic mods, got {d1.Count}");
 
-        var b1 = d1.First(m => m.Id == "fcbase_offline-basic");
+        var b1 = d1.First(m => m.Id == "mod-offline-host");
         Assert(b1.LoadStage == "early", $"expected early stage, got {b1.LoadStage}");
         Assert(b1.IsEnabled && !b1.IsAutoYielded, $"Expected active by default, badge={b1.StatusBadge}");
 
@@ -267,9 +267,9 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
         var (sOk, sProv, sErr) = tmpReg.CreateConfigProvider(s1);
         Assert(sOk && sProv is SchemaConfigProvider, $"Schema provider failed: {sErr}");
 
-        tmpReg.SaveEnabledModIds(["fcbase_offline-basic", "bf1-robot"]);
+        tmpReg.SaveEnabledModIds(["mod-offline-host", "mod-relaunch-host"]);
         var d2 = tmpReg.DiscoverAllMods([]);
-        var b2 = d2.First(m => m.Id == "fcbase_offline-basic");
+        var b2 = d2.First(m => m.Id == "mod-offline-host");
         Assert(b2.IsAutoYielded && b2.StatusBadge.Contains("已退让"),
             $"Expected yield badge, got '{b2.StatusBadge}'");
     }
