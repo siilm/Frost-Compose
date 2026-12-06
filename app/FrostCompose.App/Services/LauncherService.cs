@@ -18,24 +18,48 @@ public sealed class LauncherService
     public LauncherService(string? repoRootOverride = null)
     {
         RepoRoot = repoRootOverride ?? DiscoverRepoRoot(AppContext.BaseDirectory);
-        LauncherExePath = Path.Combine(RepoRoot, "build", "fc_launcher.exe");
-        RuntimeDllPath = Path.Combine(RepoRoot, "build", "fc_runtime.dll");
-        RuntimeLogPath = Path.Combine(RepoRoot, "build", "logs", "fc_runtime.log");
+        string portableBinLauncher = Path.Combine(RepoRoot, "bin", "fc_launcher.exe");
+        string flatLauncher = Path.Combine(RepoRoot, "fc_launcher.exe");
+        if (File.Exists(portableBinLauncher))
+        {
+            LauncherExePath = portableBinLauncher;
+            RuntimeDllPath = Path.Combine(RepoRoot, "bin", "fc_runtime.dll");
+            RuntimeLogPath = Path.Combine(RepoRoot, "logs", "fc_runtime.log");
+        }
+        else if (File.Exists(flatLauncher))
+        {
+            LauncherExePath = flatLauncher;
+            RuntimeDllPath = Path.Combine(RepoRoot, "fc_runtime.dll");
+            RuntimeLogPath = Path.Combine(RepoRoot, "logs", "fc_runtime.log");
+        }
+        else
+        {
+            LauncherExePath = Path.Combine(RepoRoot, "build", "fc_launcher.exe");
+            RuntimeDllPath = Path.Combine(RepoRoot, "build", "fc_runtime.dll");
+            RuntimeLogPath = Path.Combine(RepoRoot, "build", "logs", "fc_runtime.log");
+        }
     }
 
     public static string DiscoverRepoRoot(string startDir)
     {
+        if (File.Exists(Path.Combine(startDir, "bin", "fc_launcher.exe")) ||
+            File.Exists(Path.Combine(startDir, "fc_launcher.exe")))
+        {
+            return startDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+
         var cur = new DirectoryInfo(startDir);
         while (cur is not null)
         {
-            if (File.Exists(Path.Combine(cur.FullName, "build", "fc_launcher.exe")) ||
+            if (File.Exists(Path.Combine(cur.FullName, "bin", "fc_launcher.exe")) ||
+                File.Exists(Path.Combine(cur.FullName, "build", "fc_launcher.exe")) ||
                 File.Exists(Path.Combine(cur.FullName, "scripts", "build.ps1")))
             {
                 return cur.FullName;
             }
             cur = cur.Parent;
         }
-        return startDir;
+        return startDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
     }
 
     public static GameProcessInfo ProbeGameProcess(string processName = "BF1OFFLINE")

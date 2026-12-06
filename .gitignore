@@ -3,6 +3,9 @@ build/
 dist/
 dumps/
 logs/
+datapack/
+backups/
+state/
 *.o
 *.obj
 *.a
@@ -11,6 +14,7 @@ logs/
 *.exe
 *.pdb
 *.fcmod
+*.fcdatapack
 *.log
 *.tmp
 .vs/

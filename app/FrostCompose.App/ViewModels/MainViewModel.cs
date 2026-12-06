@@ -16,9 +16,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly FrostIpcClient _ipc = new();
     private readonly LauncherService _launcher = new();
     private readonly ModRegistryService _modRegistry;
+    private readonly OfflineEnvironmentService _envService;
     private readonly DispatcherTimer _pollTimer;
     private bool _pollInFlight;
     private bool _launchInFlight;
+    private bool _envBusy;
     private bool _wasConnected;
     private int _lastConnectedPid;
     private int _lastLoadedModsCount = -1;
@@ -28,11 +30,21 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public MainViewModel()
     {
         _modRegistry = new ModRegistryService(_launcher.RepoRoot);
-        string detectedDir = LauncherService.DetectGameDirectory();
-        if (!string.IsNullOrEmpty(detectedDir))
+        _envService = new OfflineEnvironmentService(_launcher.RepoRoot);
+
+        var saved = _envService.LoadSettings();
+        _launchArgs = saved.LaunchArgs;
+        _launchDelayMs = saved.LaunchDelayMs > 0 ? saved.LaunchDelayMs : 4000;
+        _launchEarlyInject = saved.LaunchEarlyInject;
+
+        string initialDir = !string.IsNullOrWhiteSpace(saved.GameDirectory) && Directory.Exists(saved.GameDirectory)
+            ? saved.GameDirectory
+            : LauncherService.DetectGameDirectory();
+        if (!string.IsNullOrEmpty(initialDir))
         {
-            string offlineExe = Path.Combine(detectedDir, "BF1OFFLINE.exe");
-            if (File.Exists(offlineExe)) GameExePath = offlineExe;
+            _gameDirectory = initialDir;
+            string offlineExe = Path.Combine(initialDir, OfflineEnvironmentService.OfflineExeName);
+            _gameExePath = offlineExe;
         }
 
         // Default selections
@@ -82,6 +94,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         AttachCommand = new AsyncRelayCommand(AttachAsync);
         EjectCommand = new AsyncRelayCommand(EjectAsync);
         LaunchAndInjectCommand = new AsyncRelayCommand(LaunchAndInjectAsync);
+        AutoDetectGameDirCommand = new RelayCommand(AutoDetectGameDirectory);
+        RefreshEnvironmentCommand = new RelayCommand(() => RefreshEnvironmentStatus(logResult: true));
+        SwitchToOfflineCommand = new AsyncRelayCommand(SwitchToOfflineAsync);
+        SwitchToVanillaCommand = new AsyncRelayCommand(SwitchToVanillaAsync);
+        QuarantineForeignFilesCommand = new RelayCommand(QuarantineForeignFiles);
         ProbeRttiCommand = new AsyncRelayCommand(ProbeRttiAsync);
         DumpTypeInfoCommand = new AsyncRelayCommand(DumpTypeInfoAsync);
         RaycastCommand = new AsyncRelayCommand(RaycastAsync);
@@ -145,9 +162,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         RepoRootDisplay = _launcher.RepoRoot;
         RuntimeDllDisplay = _launcher.RuntimeDllPath;
+        RefreshEnvironmentStatus(logResult: false);
         RefreshLocalModListOnly();
         RefreshRuntimeLog();
-        AddLog("INFO", $"Frost Compose 桌面控制台已就绪（仓库根目录: {_launcher.RepoRoot}）");
+        AddLog("INFO", $"Frost Compose 桌面控制台已就绪（运行根目录: {_launcher.RepoRoot}）");
 
         _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
         _pollTimer.Tick += async (_, _) => await PollTickAsync();
@@ -211,21 +229,83 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private CameraPoseDto _lastLiveCamera = new();
 
-    // ---- Launcher Paths ----
+    // ---- Launcher Paths & BF1 Environment Setup ----
     public string RepoRootDisplay { get; }
     public string RuntimeDllDisplay { get; }
+
+    private string _gameDirectory = "";
+    public string GameDirectory
+    {
+        get => _gameDirectory;
+        set
+        {
+            string norm = (value ?? "").Trim().TrimEnd('\\', '/');
+            if (SetProperty(ref _gameDirectory, norm))
+            {
+                if (!string.IsNullOrWhiteSpace(norm))
+                {
+                    GameExePath = Path.Combine(norm, OfflineEnvironmentService.OfflineExeName);
+                }
+                PersistSettings();
+                RefreshEnvironmentStatus(logResult: false);
+                RefreshLocalModListOnly();
+            }
+        }
+    }
+
+    private string _envStorefront = "未检测";
+    public string EnvStorefront { get => _envStorefront; set => SetProperty(ref _envStorefront, value); }
+
+    private string _envStatusBadge = "待配置";
+    public string EnvStatusBadge { get => _envStatusBadge; set => SetProperty(ref _envStatusBadge, value); }
+
+    private string _envTopPillText = "环境: 待配置";
+    public string EnvTopPillText { get => _envTopPillText; set => SetProperty(ref _envTopPillText, value); }
+
+    private bool _isEnvOfflineReady;
+    public bool IsEnvOfflineReady { get => _isEnvOfflineReady; set => SetProperty(ref _isEnvOfflineReady, value); }
+
+    private string _envNextStepHint = "";
+    public string EnvNextStepHint { get => _envNextStepHint; set => SetProperty(ref _envNextStepHint, value); }
+
+    private string _datapackBadge = "未导入";
+    public string DatapackBadge { get => _datapackBadge; set => SetProperty(ref _datapackBadge, value); }
+
+    private string _vanillaBackupBadge = "尚未备份";
+    public string VanillaBackupBadge { get => _vanillaBackupBadge; set => SetProperty(ref _vanillaBackupBadge, value); }
+
+    private string _originRegistryBadge = "-";
+    public string OriginRegistryBadge { get => _originRegistryBadge; set => SetProperty(ref _originRegistryBadge, value); }
+
+    private bool _hasForeignFiles;
+    public bool HasForeignFiles { get => _hasForeignFiles; set => SetProperty(ref _hasForeignFiles, value); }
+
+    private string _foreignFilesSummary = "";
+    public string ForeignFilesSummary { get => _foreignFilesSummary; set => SetProperty(ref _foreignFilesSummary, value); }
+
+    private string _eaEmailInput = "";
+    public string EaEmailInput { get => _eaEmailInput; set => SetProperty(ref _eaEmailInput, value); }
+
+    private string _offlinePlayerNameInput = "FrostPlayer";
+    public string OfflinePlayerNameInput { get => _offlinePlayerNameInput; set => SetProperty(ref _offlinePlayerNameInput, value); }
+
+    private string _credentialsStatusText = "未配置";
+    public string CredentialsStatusText { get => _credentialsStatusText; set => SetProperty(ref _credentialsStatusText, value); }
+
+    private bool _isEnvOperationBusy;
+    public bool IsEnvOperationBusy { get => _isEnvOperationBusy; set => SetProperty(ref _isEnvOperationBusy, value); }
 
     private string _gameExePath = "";
     public string GameExePath { get => _gameExePath; set => SetProperty(ref _gameExePath, value); }
 
     private string _launchArgs = "";
-    public string LaunchArgs { get => _launchArgs; set => SetProperty(ref _launchArgs, value); }
+    public string LaunchArgs { get => _launchArgs; set { if (SetProperty(ref _launchArgs, value)) PersistSettings(); } }
 
     private int _launchDelayMs = 4000;
-    public int LaunchDelayMs { get => _launchDelayMs; set => SetProperty(ref _launchDelayMs, value); }
+    public int LaunchDelayMs { get => _launchDelayMs; set { if (SetProperty(ref _launchDelayMs, value)) PersistSettings(); } }
 
     private bool _launchEarlyInject = true;
-    public bool LaunchEarlyInject { get => _launchEarlyInject; set => SetProperty(ref _launchEarlyInject, value); }
+    public bool LaunchEarlyInject { get => _launchEarlyInject; set { if (SetProperty(ref _launchEarlyInject, value)) PersistSettings(); } }
 
     // ---- Mods ----
     public ObservableCollection<ModPackageItem> Mods { get; } = [];
@@ -492,6 +572,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public AsyncRelayCommand AttachCommand { get; }
     public AsyncRelayCommand EjectCommand { get; }
     public AsyncRelayCommand LaunchAndInjectCommand { get; }
+    public RelayCommand AutoDetectGameDirCommand { get; }
+    public RelayCommand RefreshEnvironmentCommand { get; }
+    public AsyncRelayCommand SwitchToOfflineCommand { get; }
+    public AsyncRelayCommand SwitchToVanillaCommand { get; }
+    public RelayCommand QuarantineForeignFilesCommand { get; }
     public AsyncRelayCommand ProbeRttiCommand { get; }
     public AsyncRelayCommand DumpTypeInfoCommand { get; }
     public AsyncRelayCommand RaycastCommand { get; }
@@ -662,11 +747,201 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         await PollTickAsync();
     }
 
+    private void PersistSettings()
+    {
+        try
+        {
+            _envService.SaveSettings(new LauncherSettings
+            {
+                GameDirectory = GameDirectory,
+                LaunchArgs = LaunchArgs,
+                LaunchDelayMs = LaunchDelayMs,
+                LaunchEarlyInject = LaunchEarlyInject
+            });
+        }
+        catch
+        {
+            // Non-fatal
+        }
+    }
+
+    private void AutoDetectGameDirectory()
+    {
+        string detected = LauncherService.DetectGameDirectory();
+        if (string.IsNullOrWhiteSpace(detected))
+        {
+            AddLog("WARN", "未能自动探测到 Battlefield 1 目录，请点击「选择游戏目录」手动指定");
+            return;
+        }
+        GameDirectory = detected;
+        AddLog("OK", $"已探测到 Battlefield 1 目录: {detected}");
+    }
+
+    public void RefreshEnvironmentStatus(bool logResult = false)
+    {
+        var snap = _envService.InspectEnvironment(GameDirectory);
+        EnvStorefront = snap.IsValidBf1Directory ? snap.Storefront : "未识别";
+        EnvStatusBadge = snap.StatusSummary;
+        IsEnvOfflineReady = snap.CanLaunchOffline;
+        EnvTopPillText = snap.Mode switch
+        {
+            GameEnvironmentMode.OfflineReady => $"环境: 离线版 ({snap.Storefront})",
+            GameEnvironmentMode.Vanilla => $"环境: 纯净原版 ({snap.Storefront})",
+            GameEnvironmentMode.MixedOrIncomplete => "环境: 混合/不完整",
+            GameEnvironmentMode.InvalidDirectory => "环境: 目录无效",
+            _ => "环境: 待配置"
+        };
+        EnvNextStepHint = snap.NextStepHint;
+        DatapackBadge = snap.IsDatapackImported ? $"已导入: {snap.DatapackDisplayName}" : "未导入（请先导入 .fcdatapack）";
+        VanillaBackupBadge = snap.VanillaBackupSummary;
+        OriginRegistryBadge = snap.IsOriginRedirectedForOffline
+            ? "已防 EA App 弹窗 (sdiagnhost.exe)"
+            : (string.IsNullOrWhiteSpace(snap.CurrentOriginClientPath)
+                ? "未设置"
+                : $"原版 ({Path.GetFileName(snap.CurrentOriginClientPath)})");
+
+        HasForeignFiles = snap.ForeignFiles.Count > 0;
+        ForeignFilesSummary = HasForeignFiles
+            ? $"检测到 {snap.ForeignFiles.Count} 个非 FC 托管历史文件: {string.Join(", ", snap.ForeignFiles)}"
+            : "";
+
+        if (!string.IsNullOrWhiteSpace(snap.ConfiguredEmail) &&
+            !string.Equals(snap.ConfiguredEmail, "YOUR_EA_MAIL", StringComparison.OrdinalIgnoreCase) &&
+            string.IsNullOrWhiteSpace(EaEmailInput))
+        {
+            EaEmailInput = snap.ConfiguredEmail;
+        }
+        if (!string.IsNullOrWhiteSpace(snap.ConfiguredPlayerName) && OfflinePlayerNameInput == "FrostPlayer")
+        {
+            OfflinePlayerNameInput = snap.ConfiguredPlayerName;
+        }
+
+        CredentialsStatusText = snap.HasLicenseCache
+            ? (snap.HasConfiguredCredentials ? "已缓存 Token (license_cache.txt) 且已保存账号" : "已缓存 Token (license_cache.txt)")
+            : (snap.HasConfiguredCredentials ? "已配置本地 EA 账号（首次启动将联网拉取 Token）" : "未配置账号（首次离线激活需要填写 EA 账号密码）");
+
+        if (snap.IsValidBf1Directory && string.IsNullOrWhiteSpace(GameExePath))
+        {
+            GameExePath = Path.Combine(snap.GameDirectory, OfflineEnvironmentService.OfflineExeName);
+        }
+
+        if (logResult)
+        {
+            AddLog("INFO", $"环境检测完成: {snap.StatusSummary} | Datapack={snap.IsDatapackImported} | VanillaBackup={snap.HasVanillaBackup}");
+        }
+    }
+
+    public async Task ImportDatapackFromPathAsync(string archivePath)
+    {
+        if (_envBusy) return;
+        _envBusy = true;
+        IsEnvOperationBusy = true;
+        AddLog("INFO", $"正在校验并导入离线数据包: {archivePath} ...");
+        try
+        {
+            var res = await _envService.ImportDatapackAsync(archivePath);
+            AddLog(res.Ok ? "OK" : "ERR", res.Message);
+            RefreshEnvironmentStatus(logResult: false);
+        }
+        finally
+        {
+            _envBusy = false;
+            IsEnvOperationBusy = false;
+        }
+    }
+
+    private async Task SwitchToOfflineAsync()
+    {
+        if (_envBusy) return;
+        _envBusy = true;
+        IsEnvOperationBusy = true;
+        AddLog("INFO", $"正在将 {GameDirectory} 切换至 Frost Compose 离线版 ...");
+        try
+        {
+            var res = await _envService.SwitchToOfflineAsync(GameDirectory);
+            AddLog(res.Ok ? "OK" : "ERR", res.Message);
+            foreach (string w in res.WarningList) AddLog("WARN", w);
+            RefreshEnvironmentStatus(logResult: false);
+            RefreshLocalModListOnly();
+        }
+        finally
+        {
+            _envBusy = false;
+            IsEnvOperationBusy = false;
+        }
+    }
+
+    private async Task SwitchToVanillaAsync()
+    {
+        if (_envBusy) return;
+        _envBusy = true;
+        IsEnvOperationBusy = true;
+        AddLog("INFO", $"正在将 {GameDirectory} 切回纯净原版（EAAC 联机洁净模式）...");
+        try
+        {
+            var res = await _envService.SwitchToVanillaAsync(GameDirectory);
+            AddLog(res.Ok ? "OK" : "ERR", res.Message);
+            foreach (string w in res.WarningList) AddLog("WARN", w);
+            RefreshEnvironmentStatus(logResult: false);
+            RefreshLocalModListOnly();
+        }
+        finally
+        {
+            _envBusy = false;
+            IsEnvOperationBusy = false;
+        }
+    }
+
+    public void SaveOfflineCredentials(string password)
+    {
+        var res = _envService.SaveOfflineCredentials(GameDirectory, EaEmailInput, password, OfflinePlayerNameInput);
+        AddLog(res.Ok ? "OK" : "ERR", res.Message);
+        RefreshEnvironmentStatus(logResult: false);
+    }
+
+    private void QuarantineForeignFiles()
+    {
+        var res = _envService.QuarantineForeignFiles(GameDirectory);
+        AddLog(res.Ok ? "OK" : "ERR", res.Message);
+        RefreshEnvironmentStatus(logResult: false);
+        RefreshLocalModListOnly();
+    }
+
     private async Task LaunchAndInjectAsync()
     {
+        // Validate BF1 offline environment readiness before launching
+        string effectiveDir = !string.IsNullOrWhiteSpace(GameDirectory)
+            ? GameDirectory
+            : LauncherService.DetectGameDirectory(GameExePath);
+        if (!string.IsNullOrWhiteSpace(effectiveDir))
+        {
+            var env = _envService.InspectEnvironment(effectiveDir);
+            if (!env.IsValidBf1Directory)
+            {
+                AddLog("ERR", "请先在上方「BF1 游戏环境与离线安装」中选择有效的 Battlefield 1 游戏目录");
+                return;
+            }
+            if (!env.CanLaunchOffline)
+            {
+                AddLog("ERR", $"当前游戏目录尚未就绪（{env.StatusSummary}）。{env.NextStepHint}");
+                return;
+            }
+            if (!env.IsOriginRedirectedForOffline)
+            {
+                AddLog("INFO", "检测到 Origin 注册表已被 EA App 重置，正在自动切回离线防弹窗设置...");
+                var regRes = _envService.EnsureOriginRegistryForOffline();
+                AddLog(regRes.Ok ? "OK" : "WARN", regRes.Message);
+                RefreshEnvironmentStatus(logResult: false);
+            }
+            if (string.IsNullOrWhiteSpace(GameExePath) || !File.Exists(GameExePath))
+            {
+                GameExePath = Path.Combine(effectiveDir, OfflineEnvironmentService.OfflineExeName);
+            }
+        }
+
         if (string.IsNullOrWhiteSpace(GameExePath) || !File.Exists(GameExePath))
         {
-            AddLog("ERR", "请先选择有效的离线版 BF1OFFLINE.exe 路径");
+            AddLog("ERR", "请先选择有效的离线版 BF1OFFLINE.exe 路径（或完成上方离线环境安装）");
             return;
         }
 

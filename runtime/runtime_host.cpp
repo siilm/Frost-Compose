@@ -315,11 +315,16 @@ void* alloc_near_exec_page(uintptr_t anchor) noexcept {
     return nullptr;
 }
 
-bool is_bf1_bootstrapped_env() {
+bool has_external_lsx_bootstrap_env() {
     wchar_t buf[64]{};
-    if (GetEnvironmentVariableW(L"BF1_PORT_BOOTSTRAPPED", buf, static_cast<DWORD>(std::size(buf))) > 0) {
+    return GetEnvironmentVariableW(L"BF1_PORT_BOOTSTRAPPED", buf, static_cast<DWORD>(std::size(buf))) > 0;
+}
+
+bool is_bf1_bootstrapped_env() {
+    if (has_external_lsx_bootstrap_env()) {
         return true;
     }
+    wchar_t buf[64]{};
     if (GetEnvironmentVariableW(L"OriginSessionKey", buf, static_cast<DWORD>(std::size(buf))) > 0) {
         return true;
     }
@@ -417,7 +422,10 @@ void RuntimeHost::initialize_worker() {
     }
 
     runtime_dir_ = resolve_runtime_dir();
-    const std::wstring log_path = (std::filesystem::path(runtime_dir_) / L"logs" / L"fc_runtime.log").wstring();
+    const std::filesystem::path rt_path(runtime_dir_);
+    const bool is_portable_bin = (_wcsicmp(rt_path.filename().c_str(), L"bin") == 0);
+    const std::filesystem::path data_base = is_portable_bin ? rt_path.parent_path() : rt_path;
+    const std::wstring log_path = (data_base / L"logs" / L"fc_runtime.log").wstring();
     fc::log::Logger::instance().init(log_path, true, fc::log::Level::Debug);
 
     fc::log::info("runtime", "fc_runtime attached", {
@@ -465,9 +473,11 @@ void RuntimeHost::initialize_worker() {
         return;
     }
 
-    // If no self-relaunching bootstrap mod is active and no external bootstrapper/Origin env is already present,
-    // initialize built-in offline Origin/LSX bootstrap immediately so EA dbdata.dll does not crash at OriginSDK::Initialize.
-    if (is_bf1_offline && !has_relaunch_bootstrap && !is_bf1_bootstrapped_env()) {
+    // If no self-relaunching bootstrap mod is active and no external bootstrapper already owns LSX,
+    // initialize built-in offline Origin/LSX bootstrap immediately so EA dbdata.dll does not hang/crash
+    // waiting on 127.0.0.1:3215/3216. (Note: fc_launcher sets OriginSessionKey for pure offline mode,
+    // so do NOT gate this on OriginSessionKey / is_bf1_bootstrapped_env()!)
+    if (is_bf1_offline && !has_relaunch_bootstrap && !has_external_lsx_bootstrap_env()) {
         ensure_offline_lsx_bootstrap();
     }
 
@@ -761,7 +771,7 @@ bool RuntimeHost::has_active_capability(std::string_view cap_key) {
 }
 
 void RuntimeHost::ensure_offline_lsx_bootstrap() {
-    if (GetModuleHandleW(L"2042LSX.dll") != nullptr || is_bf1_bootstrapped_env()) {
+    if (GetModuleHandleW(L"2042LSX.dll") != nullptr || has_external_lsx_bootstrap_env()) {
         return;
     }
 
@@ -910,7 +920,11 @@ void RuntimeHost::ensure_mod_resolution_plan() {
     }
 
     std::error_code ec;
-    const std::filesystem::path mods_dir = std::filesystem::path(runtime_dir_) / L".." / L"mods";
+    const std::filesystem::path rt_dir(runtime_dir_);
+    std::filesystem::path mods_dir = rt_dir / L"mods";
+    if (!std::filesystem::exists(mods_dir, ec)) {
+        mods_dir = rt_dir / L".." / L"mods";
+    }
     std::vector<fc::conflict::ModManifest> manifests;
     std::unordered_map<std::string, std::wstring> dll_paths;
     std::unordered_map<std::string, std::vector<std::wstring>> rule_paths;
@@ -1358,8 +1372,10 @@ void RuntimeHost::register_ipc_methods() {
         std::string custom_path;
         fc::json::extract_string_param(params, "output", custom_path);
 
+        const std::filesystem::path rt_p(runtime_dir_);
+        const std::filesystem::path dump_base = (_wcsicmp(rt_p.filename().c_str(), L"bin") == 0) ? rt_p.parent_path() : rt_p;
         std::wstring out_wpath = custom_path.empty()
-            ? (std::filesystem::path(runtime_dir_) / L"dumps" / L"bf1_typeinfo.json").wstring()
+            ? (dump_base / L"dumps" / L"bf1_typeinfo.json").wstring()
             : fc::pe::utf8_to_wide(custom_path);
 
         bool need_probe = false;

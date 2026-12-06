@@ -317,7 +317,11 @@ fc::conflict::ResolutionResult resolve_mods_prelaunch(const std::wstring& runtim
     std::error_code ec;
     std::filesystem::path rt = std::filesystem::weakly_canonical(std::filesystem::path(runtime_dll_path), ec);
     if (ec) rt = std::filesystem::path(runtime_dll_path);
-    const std::filesystem::path mods_dir = rt.parent_path() / L".." / L"mods";
+    const std::filesystem::path rt_dir = rt.parent_path();
+    std::filesystem::path mods_dir = rt_dir / L"mods";
+    if (!std::filesystem::exists(mods_dir, ec)) {
+        mods_dir = rt_dir / L".." / L"mods";
+    }
 
     auto read_text = [](const std::filesystem::path& path, std::string& out) -> bool {
         std::ifstream ifs(path, std::ios::binary);
@@ -530,11 +534,11 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
 
     if (early || delay_ms == 0) {
         std::cout << "[INFO] Launched PID " << pid << " (early attach mode, waiting for kernel32.dll)...\n";
-        for (int i = 0; i < 500; ++i) {
+        for (int i = 0; i < 2500; ++i) {
             if (find_remote_module(pid, L"kernel32.dll") != nullptr) {
                 break;
             }
-            Sleep(10);
+            Sleep(2);
         }
     } else {
         std::cout << "[INFO] Launched PID " << pid << ", waiting " << delay_ms << "ms before attach...\n";

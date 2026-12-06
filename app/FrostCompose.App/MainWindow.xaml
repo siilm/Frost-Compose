@@ -35,6 +35,12 @@
                 <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center" Margin="28,0,0,0">
                     <Border Background="{StaticResource BgCardAlt}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="14" Padding="10,4" Margin="0,0,10,0">
                         <StackPanel Orientation="Horizontal">
+                            <Ellipse Width="8" Height="8" Fill="{Binding IsEnvOfflineReady, Converter={StaticResource BoolToStatusBrush}}" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                            <TextBlock Text="{Binding EnvTopPillText}" FontSize="12" Foreground="{StaticResource TextPrimary}"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Background="{StaticResource BgCardAlt}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="14" Padding="10,4" Margin="0,0,10,0">
+                        <StackPanel Orientation="Horizontal">
                             <Ellipse Width="8" Height="8" Fill="{Binding IsGameRunning, Converter={StaticResource BoolToStatusBrush}}" VerticalAlignment="Center" Margin="0,0,7,0"/>
                             <TextBlock Text="{Binding GameProcessBadge}" FontSize="12" Foreground="{StaticResource TextPrimary}"/>
                         </StackPanel>
@@ -174,6 +180,108 @@
                                 </StackPanel>
                             </Border>
                         </UniformGrid>
+
+                        <!-- BF1 Environment Setup & Vanilla/Offline Mode Switcher Card -->
+                        <Border Style="{StaticResource CardBorder}" Margin="0,0,0,14">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,10">
+                                    <Border DockPanel.Dock="Right" Background="#152238" BorderBrush="{StaticResource AccentFrost}" BorderThickness="1" CornerRadius="10" Padding="10,3" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding EnvStorefront, StringFormat='平台: {0}'}" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource AccentFrost}"/>
+                                    </Border>
+                                    <TextBlock Text="BF1 游戏环境安装与模式切换（Steam / EA App 通用）" Style="{StaticResource SectionTitle}" Margin="0"/>
+                                </DockPanel>
+
+                                <!-- Row 1: Game Directory -->
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="120"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="BF1 安装目录:" Style="{StaticResource FieldLabel}"/>
+                                    <TextBox Grid.Column="1" Text="{Binding GameDirectory, UpdateSourceTrigger=LostFocus}" Margin="0,0,8,0"/>
+                                    <Button Grid.Column="2" Content="选择游戏目录..." Style="{StaticResource SubtleButton}" Click="BrowseGameDir_Click" Margin="0,0,8,0"/>
+                                    <Button Grid.Column="3" Content="自动探测" Style="{StaticResource SubtleButton}" Command="{Binding AutoDetectGameDirCommand}"/>
+                                </Grid>
+
+                                <!-- Row 2: Live Environment Status Summary -->
+                                <Border Background="#11161F" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="8" Padding="12,9" Margin="0,0,0,10">
+                                    <StackPanel>
+                                        <WrapPanel Margin="0,0,0,4">
+                                            <TextBlock Text="当前状态: " FontSize="12" Foreground="{StaticResource TextMuted}"/>
+                                            <TextBlock Text="{Binding EnvStatusBadge}" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource AccentFrost}" Margin="0,0,18,0"/>
+                                            <TextBlock Text="离线数据包: " FontSize="12" Foreground="{StaticResource TextMuted}"/>
+                                            <TextBlock Text="{Binding DatapackBadge}" FontSize="12" Foreground="{StaticResource TextPrimary}"/>
+                                        </WrapPanel>
+                                        <WrapPanel Margin="0,0,0,4">
+                                            <TextBlock Text="原版备份: " FontSize="11.5" Foreground="{StaticResource TextMuted}"/>
+                                            <TextBlock Text="{Binding VanillaBackupBadge}" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,18,0"/>
+                                            <TextBlock Text="Origin 注册表: " FontSize="11.5" Foreground="{StaticResource TextMuted}"/>
+                                            <TextBlock Text="{Binding OriginRegistryBadge}" FontSize="11.5" Foreground="{StaticResource TextSecondary}"/>
+                                        </WrapPanel>
+                                        <TextBlock Text="{Binding EnvNextStepHint}" FontSize="12" Foreground="#BAE6FD" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Optional Foreign / Legacy Files Warning Banner -->
+                                <Border Background="#2A1F0D" BorderBrush="{StaticResource AccentWarn}" BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="0,0,0,10">
+                                    <Border.Style>
+                                        <Style TargetType="Border">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding HasForeignFiles}" Value="True">
+                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Border.Style>
+                                    <DockPanel>
+                                        <Button DockPanel.Dock="Right" Content="安全移出至隔离区" Style="{StaticResource SubtleButton}" Command="{Binding QuarantineForeignFilesCommand}" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding ForeignFilesSummary}" FontSize="11.5" Foreground="#FDE68A" TextWrapping="Wrap"/>
+                                            <TextBlock Text="切回原版联机或测试纯净环境前，建议一键移出至 Frost Compose 备份隔离区（不会删除文件）。" FontSize="11" Foreground="#FCD34D" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+
+                                <!-- Row 3: Datapack Import & Mode Switch Buttons -->
+                                <WrapPanel Margin="0,0,0,12">
+                                    <Button Content="1. 导入离线数据包 (.fcdatapack / .zip)..." Style="{StaticResource SubtleButton}" Click="ImportDatapack_Click" Margin="0,0,8,6"/>
+                                    <Button Content="2. 安装并切换至离线版" Style="{StaticResource PrimaryButton}" Command="{Binding SwitchToOfflineCommand}" Margin="0,0,8,6"/>
+                                    <Button Content="切回纯净原版（EAAC 联机洁净）" Style="{StaticResource SubtleButton}" Command="{Binding SwitchToVanillaCommand}" Margin="0,0,8,6"/>
+                                    <Button Content="刷新环境检测" Style="{StaticResource SubtleButton}" Command="{Binding RefreshEnvironmentCommand}" Margin="0,0,0,6"/>
+                                </WrapPanel>
+
+                                <!-- Row 4: Local LSX Credentials (config.txt) -->
+                                <Border Background="#131924" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="8" Padding="12,9">
+                                    <StackPanel>
+                                        <DockPanel Margin="0,0,0,8">
+                                            <TextBlock DockPanel.Dock="Right" Text="{Binding CredentialsStatusText}" FontSize="11.5" Foreground="{StaticResource AccentFrost}" VerticalAlignment="Center"/>
+                                            <TextBlock Text="离线 D 加密首次激活账号（仅写本地 config.txt，不上传、不记日志，切回原版自动暂存）" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                                        </DockPanel>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="72"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="72"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="72"/>
+                                                <ColumnDefinition Width="150"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="EA 邮箱:" Style="{StaticResource FieldLabel}"/>
+                                            <TextBox Grid.Column="1" Text="{Binding EaEmailInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,10,0"/>
+                                            <TextBlock Grid.Column="2" Text="EA 密码:" Style="{StaticResource FieldLabel}"/>
+                                            <PasswordBox x:Name="EaPasswordBox" Grid.Column="3" Margin="0,0,10,0"/>
+                                            <TextBlock Grid.Column="4" Text="玩家昵称:" Style="{StaticResource FieldLabel}"/>
+                                            <TextBox Grid.Column="5" Text="{Binding OfflinePlayerNameInput, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,10,0"/>
+                                            <Button Grid.Column="6" Content="保存本地凭证" Style="{StaticResource SubtleButton}" Click="SaveOfflineCredentials_Click"/>
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </Border>
 
                         <!-- Launcher Card -->
                         <Border Style="{StaticResource CardBorder}" Margin="0,0,0,14">

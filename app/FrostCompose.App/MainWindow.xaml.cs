@@ -17,6 +17,40 @@ public partial class MainWindow : Window
         Closed += (_, _) => _vm.Dispose();
     }
 
+    private void BrowseGameDir_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog
+        {
+            Title = "选择 Battlefield 1 游戏安装根目录（含 bf1.exe）"
+        };
+        if (!string.IsNullOrWhiteSpace(_vm.GameDirectory) && System.IO.Directory.Exists(_vm.GameDirectory))
+        {
+            dlg.InitialDirectory = _vm.GameDirectory;
+        }
+        if (dlg.ShowDialog(this) == true)
+        {
+            _vm.GameDirectory = dlg.FolderName;
+        }
+    }
+
+    private async void ImportDatapack_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog
+        {
+            Title = "导入 BF1 离线基础数据包 (.fcdatapack / .zip)",
+            Filter = "Frost Compose 离线数据包 (*.fcdatapack;*.zip)|*.fcdatapack;*.zip|所有文件 (*.*)|*.*"
+        };
+        if (dlg.ShowDialog(this) == true)
+        {
+            await _vm.ImportDatapackFromPathAsync(dlg.FileName);
+        }
+    }
+
+    private void SaveOfflineCredentials_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.SaveOfflineCredentials(EaPasswordBox.Password);
+    }
+
     private void BrowseGameExe_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFileDialog

@@ -56,3 +56,8 @@
 - **Symptom**: Incrementing `ClientSoldierCustomizationComponent + 0x64` (`count: 11 -> 12`) with a valid `MeshSet*`/`Variation*` and `mesh_handle = 0xFFFFFFFF` does not crash, yet the appended accessory does not appear in 3P.
 - **Root Cause**: Replacing `(MeshSet*, MeshMaterialVariation*)` on an existing slot (`[0..10]`) reuses its already-registered `WorldRenderScene` handle (`+0x30`), whereas a newly appended slot with an unregistered handle is skipped by the renderer.
 - **Fix / Rule**: Prefer in-place replacement of existing customization slots (`asset_replace_soldier_part`) unless registering a new `WorldRenderScene` handle.
+
+## 12. Gating built-in offline LSX bootstrap on `OriginSessionKey` hangs `BF1OFFLINE.exe` before `WinMain`
+- **Symptom**: `BF1OFFLINE.exe` launches, unpacks in memory, and `fc_runtime.dll` attaches cleanly, yet the game hangs indefinitely without a window and `FirstTypeInfo` stays empty (`typeinfo_hits=0`).
+- **Root Cause**: In pure FC offline mode (`!has_relaunch_bootstrap`), `fc_launcher.exe` sets `OriginSessionKey` in the child environment before `CreateProcessW`. Gating `RuntimeHost::ensure_offline_lsx_bootstrap()` on `!is_bf1_bootstrapped_env()` (which checks `OriginSessionKey`) causes `fc_runtime.dll` to skip loading `2042LSX.dll` and redirecting `ws2_32!connect` (`3215/3216 -> 30721`), leaving `dbdata.dll` blocked waiting on an unbound LSX port.
+- **Fix / Rule**: Gate `ensure_offline_lsx_bootstrap()` only on `GetModuleHandleW(L"2042LSX.dll") == nullptr && !has_external_lsx_bootstrap_env()` (`BF1_PORT_BOOTSTRAPPED`), never on `OriginSessionKey`.
