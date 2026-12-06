@@ -56,6 +56,32 @@ public sealed class ModPackageItem
                     ? (IsEnabled ? (LoadOrder >= 0 ? $"已启用 (#{LoadOrder + 1})" : "已启用 (启动加载)") : "未启用")
                     : "本地实验 DLL"))
     };
+
+    public string CleanStatusLabel => LifecycleState switch
+    {
+        ModLifecycleState.Yielded => string.IsNullOrWhiteSpace(YieldedToModId) ? "已退让" : $"已退让给 {YieldedToModId}",
+        ModLifecycleState.ConflictBlocked => "依赖或冲突阻断",
+        ModLifecycleState.Failed => "加载失败",
+        ModLifecycleState.Partial => IsLoaded ? "兼容运行" : "兼容模式",
+        _ => HasSemanticConflict
+            ? (IsLoaded ? "运行中 · 有冲突" : "存在冲突")
+            : (IsLoaded ? "运行中" : "")
+    };
+
+    public bool HasNotableStatus => !string.IsNullOrEmpty(CleanStatusLabel);
+
+    public string StatusTone => LifecycleState switch
+    {
+        ModLifecycleState.ConflictBlocked or ModLifecycleState.Failed => "error",
+        ModLifecycleState.Yielded => "muted",
+        _ when HasSemanticConflict => "warning",
+        _ when IsLoaded => "success",
+        _ => "muted"
+    };
+
+    public string MetaLine => string.IsNullOrWhiteSpace(Author)
+        ? $"v{Version}"
+        : $"v{Version}  ·  {Author}";
 }
 
 internal sealed class ModUiPluginLoadContext : AssemblyLoadContext
@@ -365,6 +391,54 @@ public sealed class ModRegistryService
         catch (Exception ex)
         {
             return (false, "", "", $"安装 .fcmod 失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Safely uninstalls an installed .fcmod package directory under mods/ and removes it from enabled_mods.json.
+    /// </summary>
+    public (bool Ok, string Error) UninstallMod(string modId)
+    {
+        if (string.IsNullOrWhiteSpace(modId))
+        {
+            return (false, "无效的模组标识。");
+        }
+
+        string cleanId = modId.Trim();
+        if (cleanId.Contains("..") || cleanId.IndexOfAny(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) >= 0)
+        {
+            return (false, $"非法的模组标识: {cleanId}");
+        }
+
+        try
+        {
+            string modsFull = Path.GetFullPath(_modsDir);
+            string modsFullWithSep = modsFull.EndsWith(Path.DirectorySeparatorChar)
+                ? modsFull
+                : modsFull + Path.DirectorySeparatorChar;
+            string targetDir = Path.GetFullPath(Path.Combine(modsFull, cleanId));
+
+            if (!targetDir.StartsWith(modsFullWithSep, StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, "安全拦截：目标路径超出模组目录范围。");
+            }
+
+            if (Directory.Exists(targetDir))
+            {
+                Directory.Delete(targetDir, recursive: true);
+            }
+
+            var enabled = ReadEnabledModIds(out bool hasFile);
+            if (hasFile && enabled.Remove(cleanId))
+            {
+                SaveEnabledModIds(enabled);
+            }
+
+            return (true, "");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"移除模组失败: {ex.Message}");
         }
     }
 

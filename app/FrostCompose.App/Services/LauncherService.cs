@@ -7,6 +7,12 @@ namespace FrostCompose.App.Services;
 
 public sealed record GameProcessInfo(bool IsRunning, int Pid, string ProcessName, string ExecutablePath);
 public sealed record LauncherExecResult(bool Ok, int ExitCode, string Output);
+public sealed record RuntimeLogTailSnapshot(
+    IReadOnlyList<string> Lines,
+    long FileSizeBytes,
+    bool WasTruncated,
+    bool Exists,
+    string Error);
 
 public sealed class LauncherService
 {
@@ -179,29 +185,107 @@ public sealed class LauncherService
         return RunLauncherAsync($"launch --exe \"{exePath}\"{extra} --dll \"{RuntimeDllPath}\"{earlyFlag}{forceFlag}", ct);
     }
 
-    public string ReadRuntimeLogTail(int maxLines = 120)
+    public long GetRuntimeLogFileSize()
+    {
+        try
+        {
+            return File.Exists(RuntimeLogPath) ? new FileInfo(RuntimeLogPath).Length : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// Fast O(1) tail reader: seeks from the end of fc_runtime.log (at most maxTailBytes)
+    /// so multi-hundred-MB logs never block or stutter the UI.
+    /// </summary>
+    public RuntimeLogTailSnapshot ReadRuntimeLogTailFast(int maxLines = 500, int maxTailBytes = 256 * 1024)
     {
         if (!File.Exists(RuntimeLogPath))
         {
-            return $"(日志文件尚未生成: {RuntimeLogPath})";
+            return new RuntimeLogTailSnapshot([], 0, false, false, "");
         }
+
         try
         {
-            using var fs = new FileStream(RuntimeLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var sr = new StreamReader(fs);
-            var lines = new Queue<string>(maxLines + 1);
-            string? line;
-            while ((line = sr.ReadLine()) is not null)
+            using var fs = new FileStream(RuntimeLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            long totalLen = fs.Length;
+            if (totalLen == 0)
             {
-                lines.Enqueue(line);
-                if (lines.Count > maxLines) lines.Dequeue();
+                return new RuntimeLogTailSnapshot([], 0, false, true, "");
             }
-            return string.Join(Environment.NewLine, lines);
+
+            int bytesToRead = (int)Math.Min(totalLen, maxTailBytes);
+            bool truncatedByBytes = totalLen > bytesToRead;
+            fs.Seek(-bytesToRead, SeekOrigin.End);
+
+            byte[] buffer = new byte[bytesToRead];
+            int offset = 0;
+            while (offset < bytesToRead)
+            {
+                int n = fs.Read(buffer, offset, bytesToRead - offset);
+                if (n <= 0) break;
+                offset += n;
+            }
+
+            string text = System.Text.Encoding.UTF8.GetString(buffer, 0, offset);
+            if (truncatedByBytes)
+            {
+                int firstNl = text.IndexOf('\n');
+                if (firstNl >= 0 && firstNl + 1 < text.Length)
+                {
+                    text = text[(firstNl + 1)..];
+                }
+            }
+
+            string[] all = text.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries);
+            bool truncatedByLines = all.Length > maxLines;
+            IReadOnlyList<string> tail = truncatedByLines
+                ? all[(all.Length - maxLines)..]
+                : all;
+
+            return new RuntimeLogTailSnapshot(tail, totalLen, truncatedByBytes || truncatedByLines, true, "");
         }
         catch (Exception ex)
         {
-            return $"读取日志失败: {ex.Message}";
+            return new RuntimeLogTailSnapshot([], 0, false, true, $"读取日志失败: {ex.Message}");
         }
+    }
+
+    public (bool Ok, string Message) ClearRuntimeLog()
+    {
+        if (!File.Exists(RuntimeLogPath))
+        {
+            return (true, "运行时日志已清空");
+        }
+
+        try
+        {
+            using var fs = new FileStream(RuntimeLogPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            fs.SetLength(0);
+            fs.Flush();
+            return (true, "运行时日志已清空");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"清空运行时日志失败：{ex.Message}");
+        }
+    }
+
+    public string ReadRuntimeLogTail(int maxLines = 120)
+    {
+        var snap = ReadRuntimeLogTailFast(maxLines);
+        if (!snap.Exists)
+        {
+            return $"(日志文件尚未生成: {RuntimeLogPath})";
+        }
+        if (!string.IsNullOrEmpty(snap.Error))
+        {
+            return snap.Error;
+        }
+        return string.Join(Environment.NewLine, snap.Lines);
     }
 
     private async Task<LauncherExecResult> RunLauncherAsync(string arguments, CancellationToken ct)

@@ -10,9 +10,15 @@
     <Platforms>x64</Platforms>
     <AssemblyName>FrostCompose</AssemblyName>
     <RootNamespace>FrostCompose.App</RootNamespace>
+    <ApplicationIcon>Assets\FrostCompose.ico</ApplicationIcon>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <NoWarn>$(NoWarn);WPF0001</NoWarn>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\FrostComposeLogo.png" />
+    <Resource Include="Assets\FrostCompose.ico" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\FrostCompose.ModUI.Contracts\FrostCompose.ModUI.Contracts.csproj" />
