@@ -1,5 +1,7 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Interop;
 using System.Windows.Media;
 using Microsoft.Win32;
 
@@ -138,9 +140,30 @@ public static class ThemeService
         Color baseColor = ParseHexColor(normalizedHex, Color.FromRgb(0x60, 0xCD, 0xFF));
         ApplyAccentOverrides(app.Resources, baseColor, isLight);
 
-        // Sync .NET 10 WPF native Fluent chrome & scrollbars
+        // Sync .NET 10 WPF native Fluent chrome & scrollbars across all open windows
         app.ThemeMode = isLight ? ThemeMode.Light : ThemeMode.Dark;
+        foreach (Window win in app.Windows)
+        {
+            SyncWindowChrome(win);
+        }
     }
+
+    public static void SyncWindowChrome(Window window)
+    {
+        if (window is null) return;
+        window.ThemeMode = IsLightTheme ? ThemeMode.Light : ThemeMode.Dark;
+
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            int useDark = IsLightTheme ? 0 : 1;
+            const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+            _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref useDark, sizeof(int));
+        }
+    }
+
+    [DllImport("dwmapi.dll", PreserveSig = true)]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
     private static void ApplyAccentOverrides(ResourceDictionary target, Color rawColor, bool isLight)
     {

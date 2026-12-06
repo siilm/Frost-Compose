@@ -18,6 +18,9 @@ public partial class ModConfigWindow : Window
         _provider = provider;
         _context = context;
 
+        ThemeService.SyncWindowChrome(this);
+        SourceInitialized += (_, _) => ThemeService.SyncWindowChrome(this);
+
         Title = string.IsNullOrWhiteSpace(provider.DisplayTitle) ? $"{mod.Name} — 配置" : provider.DisplayTitle;
         TitleText.Text = Title;
         ModeBadgeText.Text = mod.ConfigModeBadge;
@@ -25,6 +28,9 @@ public partial class ModConfigWindow : Window
                             (string.IsNullOrWhiteSpace(mod.Author) ? "" : $"  ·  {mod.Author}");
 
         FrameworkElement view = provider.CreateView(context);
+        ModUiThemeAdapter.Adapt(view);
+        view.Loaded += (_, _) => ModUiThemeAdapter.Adapt(view);
+
         if (ManagesOwnScrolling(view))
         {
             if (view is ScrollViewer sv && sv.Background is null)

@@ -692,6 +692,61 @@ await RunTestAsync("OfflineEnvironmentService Vanilla <-> Offline lifecycle & EA
         Assert(ThemeService.ParsePreference("system") == AppThemePreference.System, "ParsePreference(system)");
         Assert(ThemeService.NormalizeHex("3b82f6") == "#3B82F6", "NormalizeHex valid");
         Assert(ThemeService.NormalizeHex("invalid") == ThemeService.DefaultAccentHex, "NormalizeHex fallback");
+
+        // Verify ModUiThemeAdapter remaps hardcoded dark brushes to DynamicResource tokens while preserving vivid buttons
+        Exception? staEx = null;
+        var sta = new Thread(() =>
+        {
+            try
+            {
+                var card = new System.Windows.Controls.Border
+                {
+                    Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x17, 0x1C, 0x26)),
+                    BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x28, 0x30, 0x40))
+                };
+                var header = new System.Windows.Controls.TextBlock
+                {
+                    Text = "Title",
+                    Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x38, 0xBD, 0xF8))
+                };
+                var body = new System.Windows.Controls.TextBlock
+                {
+                    Text = "Body",
+                    Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xF1, 0xF5, 0xF9))
+                };
+                var vividBtn = new System.Windows.Controls.Button
+                {
+                    Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x25, 0x63, 0xEB)),
+                    Foreground = System.Windows.Media.Brushes.White
+                };
+                var stack = new System.Windows.Controls.StackPanel();
+                stack.Children.Add(header);
+                stack.Children.Add(body);
+                stack.Children.Add(vividBtn);
+                card.Child = stack;
+
+                ModUiThemeAdapter.Adapt(card);
+
+                Assert(card.ReadLocalValue(System.Windows.Controls.Border.BackgroundProperty) is not System.Windows.Media.SolidColorBrush,
+                    "Dark card background should be bound to DynamicResource");
+                Assert(header.ReadLocalValue(System.Windows.Controls.TextBlock.ForegroundProperty) is not System.Windows.Media.SolidColorBrush,
+                    "Cyan header foreground should be bound to AccentBrush DynamicResource");
+                Assert(body.ReadLocalValue(System.Windows.Controls.TextBlock.ForegroundProperty) is not System.Windows.Media.SolidColorBrush,
+                    "Light text foreground should be bound to TextPrimaryBrush DynamicResource");
+                Assert(vividBtn.ReadLocalValue(System.Windows.Controls.Control.BackgroundProperty) is System.Windows.Media.SolidColorBrush,
+                    "Vivid accent button background must be preserved");
+                Assert(vividBtn.ReadLocalValue(System.Windows.Controls.Control.ForegroundProperty) is System.Windows.Media.SolidColorBrush,
+                    "Vivid accent button white foreground must be preserved");
+            }
+            catch (Exception ex)
+            {
+                staEx = ex;
+            }
+        });
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+        sta.Join();
+        if (staEx is not null) throw staEx;
     }
     finally
     {
