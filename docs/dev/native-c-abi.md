@@ -1,0 +1,159 @@
+# 原生 C11 ABI（`fc_sdk.h` v2）开发指南
+
+> 头文件：[`docs/dev/api/native/fc_sdk.h`](./api/native/fc_sdk.h)（同步自 [`runtime/sdk/fc_sdk.h`](../../runtime/sdk/fc_sdk.h)）  
+> 常量与结构体大小在构建测试中通过 [`tests/sdk_c11_check.c`](../../tests/sdk_c11_check.c) 进行编译期静态断言验证。
+
+---
+
+## 1. ABI 边界规则
+
+- 纯 **C11 兼容**（可在 `.c` 或 `.cpp` 中包含，边界上严禁传递 `std::string`、`std::vector`、C++ 异常或跨模块堆指针）。
+- `FC_SDK_ABI_VERSION_1 = 1u`，当前版本 `FC_SDK_ABI_VERSION = 2u`。
+- 所有带版本结构体均以 `uint32_t struct_size;` 和 `uint32_t abi_version;` 开头。
+- 模组 DLL 导出以下两个 C 符号（使用 `FC_MOD_EXPORT` 宏）：
+
+```c
+#include "fc_sdk.h"
+
+FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi* host);
+FC_MOD_EXPORT void     fc_mod_shutdown(void);
+```
+
+### 标准入口校验模板
+
+```c
+static const FcHostApi* g_host = NULL;
+
+FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi* host) {
+    if (!host) return FC_ERR_INVALID_ARG;
+    if (host->abi_version < FC_SDK_ABI_VERSION_1) return FC_ERR_ABI_MISMATCH;
+    if (host->abi_version >= 2u && host->struct_size < sizeof(FcHostApi)) {
+        return FC_ERR_BUFFER_TOO_SMALL;
+    }
+    g_host = host;
+    /* 在此处同步占领资源、安装 Hook、注册帧回调 */
+    return FC_OK;
+}
+```
+
+---
+
+## 2. 状态码、模式与生命周期枚举
+
+### 2.1 `FcResult`
+| 枚举 | 值 | 含义 |
+|---|---|---|
+| `FC_OK` | `0` | 成功 |
+| `FC_ERR_INVALID_ARG` | `-1` | 参数无效或空指针 |
+| `FC_ERR_ABI_MISMATCH` | `-2` | `abi_version` 不匹配 |
+| `FC_ERR_NOT_INITIALIZED` | `-3` | 宿主子系统尚未就绪 |
+| `FC_ERR_NOT_FOUND` | `-4` | 目标地址/资源未找到 |
+| `FC_ERR_AMBIGUOUS` | `-5` | 模式扫描匹配不唯一 |
+| `FC_ERR_MEMORY_READ` | `-6` | 内存安全读取失败 |
+| `FC_ERR_BUFFER_TOO_SMALL` | `-7` | `struct_size` 或缓冲区过小 |
+| `FC_ERR_BUSY` | `-8` | 资源忙/锁定中 |
+| `FC_ERR_CONFLICT` | `-9` | 未豁免资源或 Hook 冲突 |
+| `FC_ERR_YIELDED` | `-10` | 探测后主动退让 |
+| `FC_ERR_INTERNAL` | `-99` | 内部异常 |
+
+### 2.2 `FcAccessMode` 与 `FcModRuntimeState`
+- `FcAccessMode`：
+  - `FC_ACCESS_OBSERVE = 0`
+  - `FC_ACCESS_LAYER = 1`（可用于 `hook_inline` 优先级链式挂接）
+  - `FC_ACCESS_LEASE = 2`
+  - `FC_ACCESS_REPLACE = 3`（用于独占资源/独占 Hook）
+- `FcModRuntimeState`（配合 `set_mod_runtime_state` 实时更新桌面端诊断徽章）：
+  - `FC_MOD_STATE_ACTIVE = 0`
+  - `FC_MOD_STATE_PARTIAL = 1`
+  - `FC_MOD_STATE_YIELDED = 2`
+  - `FC_MOD_STATE_CONFLICT_BLOCKED = 3`
+  - `FC_MOD_STATE_FAILED = 4`
+
+---
+
+## 3. `FcHostApi` 服务表详细参考
+
+### 3.1 基础日志与视角控制（ABI v1+）
+- `void log_info(const char* mod_name, const char* message)`  
+  输出结构化日志到宿主日志系统（默认 `logs/fc_runtime.log`）。
+- `FcResult get_camera_pose(FcCameraPose* out_pose)`  
+  调用前须初始化 `out_pose->struct_size = sizeof(FcCameraPose); out_pose->abi_version = FC_SDK_ABI_VERSION;`。
+- `FcResult set_camera_override(const FcCameraPose* pose)` / `FcResult clear_camera_override(void)` / `uint32_t is_camera_override_active(void)`  
+  同时作用于游戏 UI/HUD 视图与 3D 渲染世界视图；模块卸载时应确保调用 `clear_camera_override()`。
+- `FcResult set_input_suppressed(uint32_t suppressed)`  
+  可逆地抑制游戏窗口玩家输入（例如激活自由视角漫游时设为 `1`，关闭时设回 `0`）。
+
+### 3.2 引擎帧回调与世界查询（ABI v1+）
+- `uint64_t register_frame_callback(FcFrameCallback fn, void* user_data)` / `FcResult unregister_frame_callback(uint64_t callback_id)`  
+  在 `GameRenderer` 每帧引擎线程上调用 `void fn(float dt_seconds, void* user_data)`。返回值 `0` 表示注册失败。
+- `FcResult get_local_player_pos(float out_pos[3])`  
+  **必须在引擎帧回调线程内调用**。
+- `FcResult raycast(const float from[3], const float to[3], int32_t flags, FcRayCastHit* out_hit)`  
+  **必须在引擎帧回调线程内调用**（底层触发 Havok 物理射线检测）。调用前设置 `out_hit->struct_size` 与 `out_hit->abi_version`。
+- `void* get_game_window(void)`  
+  返回主游戏窗口 `HWND`（转换为 `HWND` 使用）。
+
+### 3.3 启动仲裁、中心 Inline Hook 与 Probe-then-Claim（ABI v2）
+使用前须先判断 `host->abi_version >= 2u && host->struct_size >= sizeof(FcHostApi)`。
+
+1. **资源占领与释放**
+   ```c
+   FcConflictInfo conflict = { sizeof(FcConflictInfo), FC_SDK_ABI_VERSION };
+   FcResult rc = host->claim_resource("my-mod", "cap:bf1.offline_host",
+                                      FC_ACCESS_REPLACE, -10, &conflict);
+   if (rc == FC_ERR_CONFLICT) {
+       host->log_info("my-mod", conflict.detail);
+       return rc; // 宿主将自动回滚本模组已登记资源与 Hook
+   }
+   ```
+   - 在 `fc_mod_shutdown()` 中调用 `host->release_resource("my-mod", ...)` 成对释放。
+   - **重要原则**：即便某些底层 Hook 需等待延迟加载的系统/引擎 DLL（如在运行时触发点再挂载），也应在 `fc_mod_init()` 阶段先用逻辑资源键同步占位。
+
+2. **中心 W^X 近址 Inline Hook (`hook_inline` / `unhook_inline`)**
+   ```c
+   FcResult hook_inline(
+       const char*     mod_id,
+       uint64_t        target_va,
+       void*           detour_fn,
+       void**          out_trampoline,
+       const uint8_t*  expect_bytes, // 可为 NULL；建议提供前导字节做 EXPECT 校验
+       size_t          expect_len,
+       uint32_t        access_mode,  // FC_ACCESS_LAYER (可链式共存) 或 FC_ACCESS_REPLACE (独占)
+       int32_t         priority,     // 仅 FC_ACCESS_LAYER 下决定链式调度次序，数值越小越靠外层/先执行
+       uint64_t*       out_hook_id,
+       FcConflictInfo* out_conflict
+   );
+   ```
+   - 宿主统一维护 2 页 RX/RW 近址跳板池与外部字节完整性审计，无需各模组自建内存分配器或 Detours/MinHook 副本。
+   - 使用 `FC_ACCESS_LAYER` 在同一函数地址安装多层 Hook 时，非 LIFO 卸载依然安全。
+
+3. **启动探测与五态报告**
+   - `uint32_t is_mod_enabled(const char* mod_id)`：探测另一模组是否启用。
+   - `uint32_t is_resource_claimed(const char* resource_key, char* out_owner_buf, size_t out_owner_cap)`：探测资源当前是否已被在先模组占位。
+   - `FcResult set_mod_runtime_state(const char* mod_id, FcModRuntimeState state, const char* reason)`：当探测到可退让或部分降级场景时显式汇报 `FC_MOD_STATE_PARTIAL` 或 `FC_MOD_STATE_YIELDED`。
+
+---
+
+## 4. `fc_mod_init()` 失败自动回滚与附加运行库 API
+
+- 若 `fc_mod_init()` 返回任何非 `FC_OK` 值：宿主自动回滚该模组通过 `claim_resource` 与 `hook_inline` 登记的所有条目，将诊断状态标为 `ConflictBlocked` / `Yielded` / `Failed` 并卸载 DLL。
+- 导出给进程内辅助查询的附加函数：
+  - `fc_runtime_get_info(FcRuntimeInfo* out_info)`
+  - `fc_runtime_request_unload(void)`（请求异步干净卸载整个宿主运行时）
+
+---
+
+## 5. 编译与产物自检（MinGW-w64 UCRT64）
+
+```powershell
+# C++20 模组编译示例
+g++ -std=c++20 -m64 -O2 -DNDEBUG -DUNICODE -D_UNICODE -Wall -Wextra -Werror `
+    -shared -Ipath\to\docs\dev\api\native src\mod_main.cpp `
+    -static-libgcc -static-libstdc++ -Wl,-Bstatic -lstdc++ -lwinpthread -Wl,-Bdynamic `
+    -o fc_mod_example.dll
+
+# 检查导出符号与导入表（绝不允许出现 libstdc++ / libgcc / libwinpthread）
+objdump -p fc_mod_example.dll | Select-String "DLL Name:|fc_mod_init|fc_mod_shutdown"
+```
+
+> 纯 C11 模组可使用：`gcc -std=c11 -O2 -Wall -Wextra -Werror -shared -static -static-libgcc -mcrtdll=ucrtbase ...`。

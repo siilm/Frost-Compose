@@ -19,6 +19,7 @@ public partial class MainWindow : Window
         _vm.RequestBrowseGameDirectory += () => HomePageView.PromptBrowseGameDirectory();
         _vm.RequestImportDatapack += () => HomePageView.PromptImportDatapack();
         _vm.PropertyChanged += OnViewModelPropertyChanged;
+        PreviewMouseWheel += (_, e) => Services.WheelScrollRouter.HandlePreviewMouseWheel(e);
         SourceInitialized += (_, _) => Services.ThemeService.SyncWindowChrome(this);
 
         Closed += (_, _) =>

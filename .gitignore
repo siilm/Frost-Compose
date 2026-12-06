@@ -23,5 +23,11 @@ app/**/bin/
 app/**/obj/
 *.deps.json
 
+docs/*
+!docs/agents/
+!docs/architecture.md
+!docs/dev/
+!docs/mod-authoring-guide.md
+
 # External/local mods live outside core framework git tracking
 mods/

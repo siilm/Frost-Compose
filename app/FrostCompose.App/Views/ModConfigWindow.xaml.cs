@@ -54,6 +54,10 @@ public partial class ModConfigWindow : Window
     private static bool ManagesOwnScrolling(DependencyObject root)
     {
         if (root is ScrollViewer or TabControl) return true;
+        if (root is ContentPresenter cp && cp.Content is DependencyObject cpDep && ManagesOwnScrolling(cpDep))
+        {
+            return true;
+        }
         foreach (object? child in LogicalTreeHelper.GetChildren(root))
         {
             if (child is DependencyObject dep && ManagesOwnScrolling(dep))
@@ -66,78 +70,7 @@ public partial class ModConfigWindow : Window
 
     private void Window_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
-        if (e.Handled || e.Delta == 0) return;
-
-        // If hovering inside an open ComboBox popup, let it scroll naturally
-        var origin = e.OriginalSource as DependencyObject;
-        if (FindAncestor<ComboBoxItem>(origin) is not null) return;
-
-        // Walk up the visual tree to find the nearest ScrollViewer that can actually scroll
-        // in the wheel direction; prevents non-scrollable inner controls from swallowing wheel events.
-        ScrollViewer? target = FindScrollableAncestor(origin, e.Delta);
-        if (target is null)
-        {
-            target = FindFirstScrollableDescendant(ModViewHost, e.Delta);
-        }
-
-        if (target is not null)
-        {
-            double step = Math.Max(36, Math.Abs(e.Delta) * 0.45);
-            double next = e.Delta > 0
-                ? Math.Max(0, target.VerticalOffset - step)
-                : Math.Min(target.ScrollableHeight, target.VerticalOffset + step);
-            target.ScrollToVerticalOffset(next);
-            e.Handled = true;
-        }
-    }
-
-    private static T? FindAncestor<T>(DependencyObject? current) where T : DependencyObject
-    {
-        while (current is not null)
-        {
-            if (current is T match) return match;
-            current = current is Visual
-                ? VisualTreeHelper.GetParent(current)
-                : LogicalTreeHelper.GetParent(current);
-        }
-        return null;
-    }
-
-    private static ScrollViewer? FindScrollableAncestor(DependencyObject? current, int delta)
-    {
-        while (current is not null)
-        {
-            if (current is ScrollViewer sv && CanScrollInDirection(sv, delta))
-            {
-                return sv;
-            }
-            current = current is Visual
-                ? VisualTreeHelper.GetParent(current)
-                : LogicalTreeHelper.GetParent(current);
-        }
-        return null;
-    }
-
-    private static ScrollViewer? FindFirstScrollableDescendant(DependencyObject root, int delta)
-    {
-        int count = VisualTreeHelper.GetChildrenCount(root);
-        for (int i = 0; i < count; i++)
-        {
-            var child = VisualTreeHelper.GetChild(root, i);
-            if (child is ScrollViewer sv && sv.IsVisible && CanScrollInDirection(sv, delta))
-            {
-                return sv;
-            }
-            var deeper = FindFirstScrollableDescendant(child, delta);
-            if (deeper is not null) return deeper;
-        }
-        return null;
-    }
-
-    private static bool CanScrollInDirection(ScrollViewer sv, int delta)
-    {
-        if (sv.ScrollableHeight <= 0.5) return false;
-        return delta > 0 ? sv.VerticalOffset > 0.5 : sv.VerticalOffset < sv.ScrollableHeight - 0.5;
+        WheelScrollRouter.HandlePreviewMouseWheel(e);
     }
 
     private async void Save_Click(object sender, RoutedEventArgs e)
@@ -153,6 +86,11 @@ public partial class ModConfigWindow : Window
                 : (TryFindResource("DangerBrush") as Brush ?? new SolidColorBrush(Color.FromRgb(0xFF, 0x6B, 0x78)));
             StatusText.Text = res.Message;
             _context.Log(res.Ok ? "OK" : "ERR", $"[{_context.ModId}] {res.Message}");
+            if (res.Ok)
+            {
+                DialogResult = true;
+                Close();
+            }
         }
         catch (Exception ex)
         {
@@ -170,7 +108,7 @@ public partial class ModConfigWindow : Window
     {
         _provider.ResetDefaults();
         StatusText.Foreground = TryFindResource("WarningBrush") as Brush ?? new SolidColorBrush(Color.FromRgb(0xF5, 0xBC, 0x4A));
-        StatusText.Text = "已恢复默认，点击保存生效";
+        StatusText.Text = "已恢复默认，点击“保存并关闭”生效";
     }
 
     private void Close_Click(object sender, RoutedEventArgs e)

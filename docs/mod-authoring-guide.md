@@ -1,6 +1,7 @@
 # Frost Compose 模组与插件开发指南
 
-> 本文档面向 **Frost Compose** 模组与 UI 插件开发者，完整覆盖原生 `.fcmod` 包格式、`mod.json` v2 契约、C11 ABI (`fc_sdk.h` v2)、声明式世界/资产规则（`rules/*.json`）以及 Tier-1 / Tier-2 桌面配置界面开发规范。
+> 本文档面向 **Frost Compose** 模组与 UI 插件开发者，完整覆盖原生 `.fcmod` 包格式、`mod.json` v2 契约、C11 ABI (`fc_sdk.h` v2)、声明式世界/资产规则（`rules/*.json`）以及 Tier-1 / Tier-2 桌面配置界面开发规范。  
+> **分章节详细文档与配套源码级 API 已整理至 [`docs/dev/`](./dev/README.md)**（含可直接复制使用的 `fc_sdk.h` 与 `FrostCompose.ModUI.Contracts`）。
 
 ---
 

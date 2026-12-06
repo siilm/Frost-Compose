@@ -755,6 +755,88 @@ await RunTestAsync("OfflineEnvironmentService Vanilla <-> Offline lifecycle & EA
     return Task.CompletedTask;
 });
 
+await RunTestAsync("WheelScrollRouter_StrictAncestorOnly_NoSiblingCrossScroll", () =>
+{
+    Exception? staEx = null;
+    var sta = new Thread(() =>
+    {
+        try
+        {
+            var root = new System.Windows.Controls.Grid { Width = 600, Height = 300 };
+            root.RowDefinitions.Add(new System.Windows.Controls.RowDefinition { Height = new System.Windows.GridLength(50) });
+            root.RowDefinitions.Add(new System.Windows.Controls.RowDefinition { Height = new System.Windows.GridLength(250) });
+
+            var headerText = new System.Windows.Controls.TextBlock { Text = "Header" };
+            System.Windows.Controls.Grid.SetRow(headerText, 0);
+            root.Children.Add(headerText);
+
+            var cols = new System.Windows.Controls.Grid();
+            cols.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new System.Windows.GridLength(300) });
+            cols.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new System.Windows.GridLength(300) });
+
+            var leftContent = new System.Windows.Controls.StackPanel { Height = 800 };
+            var closedCombo = new System.Windows.Controls.ComboBox { IsDropDownOpen = false };
+            closedCombo.Items.Add("A");
+            closedCombo.Items.Add("B");
+            closedCombo.SelectedIndex = 0;
+            leftContent.Children.Add(closedCombo);
+            var leftSv = new System.Windows.Controls.ScrollViewer { Height = 250, Content = leftContent };
+            System.Windows.Controls.Grid.SetColumn(leftSv, 0);
+            cols.Children.Add(leftSv);
+
+            var rightContent = new System.Windows.Controls.Border { Height = 900 };
+            var rightSv = new System.Windows.Controls.ScrollViewer { Height = 250, Content = rightContent };
+            System.Windows.Controls.Grid.SetColumn(rightSv, 1);
+            cols.Children.Add(rightSv);
+
+            System.Windows.Controls.Grid.SetRow(cols, 1);
+            root.Children.Add(cols);
+
+            root.Measure(new System.Windows.Size(600, 300));
+            root.Arrange(new System.Windows.Rect(0, 0, 600, 300));
+            root.UpdateLayout();
+
+            Assert(leftSv.ScrollableHeight > 100 && rightSv.ScrollableHeight > 100, "Both panes should be scrollable");
+
+            // 1. Wheel over non-scrollable header must NEVER scroll sibling rightSv or leftSv
+            bool handledHeader = false;
+            WheelScrollRouter.HandleOrigin(headerText, -120, () => handledHeader = true);
+            leftSv.UpdateLayout();
+            rightSv.UpdateLayout();
+            Assert(!handledHeader, "Wheel outside ScrollViewer must not be hijacked");
+            Assert(leftSv.VerticalOffset == 0 && rightSv.VerticalOffset == 0, "Neither sibling pane should scroll from header");
+
+            // 2. Wheel over closed ComboBox inside leftSv must scroll leftSv and swallow event to protect selection
+            bool handledCombo = false;
+            WheelScrollRouter.HandleOrigin(closedCombo, -120, () => handledCombo = true);
+            leftSv.UpdateLayout();
+            rightSv.UpdateLayout();
+            Assert(handledCombo, "Wheel over closed ComboBox must be marked handled to prevent accidental selection change");
+            Assert(leftSv.VerticalOffset > 0, "Enclosing leftSv should scroll when wheeling over closed ComboBox");
+            Assert(rightSv.VerticalOffset == 0, "Sibling rightSv must remain untouched");
+
+            // 3. Wheel at bottom of leftSv must NEVER cross-scroll sibling rightSv
+            leftSv.ScrollToEnd();
+            leftSv.UpdateLayout();
+            bool handledBottom = false;
+            WheelScrollRouter.HandleOrigin(leftContent, -120, () => handledBottom = true);
+            leftSv.UpdateLayout();
+            rightSv.UpdateLayout();
+            Assert(!handledBottom, "Wheel at boundary with no outer ScrollViewer should stop cleanly");
+            Assert(rightSv.VerticalOffset == 0, "Sibling rightSv must NOT scroll when leftSv hits bottom");
+        }
+        catch (Exception ex)
+        {
+            staEx = ex;
+        }
+    });
+    sta.SetApartmentState(ApartmentState.STA);
+    sta.Start();
+    sta.Join();
+    if (staEx is not null) throw staEx;
+    return Task.CompletedTask;
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
 

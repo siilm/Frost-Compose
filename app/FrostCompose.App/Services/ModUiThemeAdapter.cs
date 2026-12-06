@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 
 namespace FrostCompose.App.Services;
@@ -13,11 +14,43 @@ namespace FrostCompose.App.Services;
 /// </summary>
 public static class ModUiThemeAdapter
 {
+    private static readonly DependencyProperty IsItemsHookedProperty = DependencyProperty.RegisterAttached(
+        "IsItemsHooked",
+        typeof(bool),
+        typeof(ModUiThemeAdapter),
+        new PropertyMetadata(false));
+
     public static void Adapt(DependencyObject root)
     {
         if (root is null) return;
         var visited = new HashSet<DependencyObject>(ReferenceEqualityComparer.Instance);
         AdaptRecursive(root, visited, insideVividButton: false);
+    }
+
+    private static void AdaptVisualSubtree(DependencyObject root)
+    {
+        if (root is null) return;
+        var visited = new HashSet<DependencyObject>(ReferenceEqualityComparer.Instance);
+        AdaptVisualRecursive(root, visited, insideVividButton: false);
+    }
+
+    private static void AdaptVisualRecursive(DependencyObject node, HashSet<DependencyObject> visited, bool insideVividButton)
+    {
+        if (!visited.Add(node)) return;
+        bool isVividSurface = insideVividButton || HasVividBackground(node);
+        if (node is FrameworkElement fe)
+        {
+            AdaptElementBrushes(fe, isVividSurface);
+        }
+        int count = VisualTreeHelper.GetChildrenCount(node);
+        for (int i = 0; i < count; i++)
+        {
+            DependencyObject child = VisualTreeHelper.GetChild(node, i);
+            if (child is not null)
+            {
+                AdaptVisualRecursive(child, visited, isVividSurface);
+            }
+        }
     }
 
     private static void AdaptRecursive(DependencyObject node, HashSet<DependencyObject> visited, bool insideVividButton)
@@ -56,6 +89,7 @@ public static class ModUiThemeAdapter
         }
         else if (node is ItemsControl ic)
         {
+            AttachItemsControlVisualAdaptation(ic);
             foreach (object? item in ic.Items)
             {
                 if (item is DependencyObject itemDep)
@@ -63,6 +97,14 @@ public static class ModUiThemeAdapter
                     AdaptRecursive(itemDep, visited, isVividSurface);
                 }
             }
+            if (ic is Visual)
+            {
+                AdaptVisualSubtree(ic);
+            }
+        }
+        else if (node is ContentPresenter cp && cp.Content is DependencyObject cpDep)
+        {
+            AdaptRecursive(cpDep, visited, isVividSurface);
         }
         else
         {
@@ -75,6 +117,24 @@ public static class ModUiThemeAdapter
                 }
             }
         }
+    }
+
+    private static void AttachItemsControlVisualAdaptation(ItemsControl ic)
+    {
+        if ((bool)ic.GetValue(IsItemsHookedProperty)) return;
+        ic.SetValue(IsItemsHookedProperty, true);
+
+        ic.ItemContainerGenerator.StatusChanged += (_, _) =>
+        {
+            if (ic.ItemContainerGenerator.Status == GeneratorStatus.ContainersGenerated)
+            {
+                ic.Dispatcher.BeginInvoke(() => AdaptVisualSubtree(ic));
+            }
+        };
+        ic.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler((_, _) =>
+        {
+            AdaptVisualSubtree(ic);
+        }));
     }
 
     private static void AdaptElementBrushes(FrameworkElement fe, bool isVividSurface)

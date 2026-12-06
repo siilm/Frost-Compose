@@ -131,7 +131,7 @@
 - v2 扩展通过末尾追加函数指针方式保持对 v1 Mod 的二进制兼容，提供中央内联 Hook（`hook_inline`）、启动期同步资源认领（`claim_resource`）与 Probe-then-Claim 兼容探测接口。
 
 ### 4.5 统一模组形态与四合一冲突检测体系
-> 详细契约、JSON Schema、C ABI 结构与分阶段施工计划见：[`docs/mod-architecture-and-conflicts.md`](./mod-architecture-and-conflicts.md)。
+> 详细契约、JSON Schema 与 C ABI 结构见：[`docs/dev/manifest-v2.md`](./dev/manifest-v2.md) 与 [`docs/dev/native-c-abi.md`](./dev/native-c-abi.md)。
 
 - **统一模组形态**：采用 Frost Compose 100% 原生开放目录（`mods/<mod-id>/`，分发态即标准 Zip 打包的 `.fcmod`，不兼容 `.fbmod`），以单一 `mod.json` 统管 **Code（`runtime_dll`）/ Rules（`rules/` 零代码声明式规则）/ Assets（`assets/` 原生 VFS 覆写资产）/ UI（Tier-1 Schema 或 Tier-2 WPF 插件）** 4 类可自由组合的载荷。
 - **四合一 `ResourceClaim` 冲突模型**：将语义能力（`cap:*`）、声明式规则（`rule:*`）、原生覆盖资产（`vfs:*`）与原生代码 Hook（`hook:*`）统一降维为 `(ResourceKey, AccessMode, OwnerMod, Priority, CompatibleWith)`：
@@ -146,14 +146,7 @@
 ```text
 G:\Work\prjs\Frost-Compose\
 ├── AGENTS.md                            # Level 1 Agent 纪律、仓库隔离与文档索引（英文）
-├── docs/
-│   ├── architecture.md                  # 本文档：框架总体设计架构
-│   ├── mod-architecture-and-conflicts.md # 统一 Mod 形态、mod.json v2 与四合一冲突检测契约
-│   ├── exploration-roadmap.md           # 探查与分阶段验证 Roadmap
-│   ├── reverse-engineering-notes.md     # BF1 寒霜 3 逆向笔记与偏移登记表
-│   └── agents/
-│       ├── level-2-architecture.md      # Level 2 按需加载的模块契约与规范（英文）
-│       └── level-3-pitfalls.md          # Level 3 深度排坑记录（英文，遇坑按需追加）
+├── docs/                                # 架构与模组开发文档（含 docs/dev/ 配套 API）
 ├── launcher/                            # 独立启动与注入引导器 (C++20)
 ├── runtime/                             # 游戏内核心 DLL (C++20)
 │   ├── core/                            #   Pattern Scanner, Hook Hub, ResourceRegistry, ConflictSolver, Log/SEH, IPC

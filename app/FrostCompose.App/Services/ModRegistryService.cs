@@ -89,9 +89,16 @@ internal sealed class ModUiPluginLoadContext : AssemblyLoadContext
     private readonly AssemblyDependencyResolver _resolver;
 
     public ModUiPluginLoadContext(string pluginDllPath)
-        : base(name: $"ModUI_{Path.GetFileNameWithoutExtension(pluginDllPath)}", isCollectible: false)
+        : base(name: $"ModUI_{Path.GetFileNameWithoutExtension(pluginDllPath)}_{Guid.NewGuid():N}", isCollectible: true)
     {
         _resolver = new AssemblyDependencyResolver(pluginDllPath);
+    }
+
+    public Assembly LoadPluginFromMemory(string pluginDllPath)
+    {
+        byte[] bytes = File.ReadAllBytes(pluginDllPath);
+        using var ms = new MemoryStream(bytes, writable: false);
+        return LoadFromStream(ms);
     }
 
     protected override Assembly? Load(AssemblyName assemblyName)
@@ -102,16 +109,21 @@ internal sealed class ModUiPluginLoadContext : AssemblyLoadContext
             return typeof(IModConfigProvider).Assembly;
         }
         string? path = _resolver.ResolveAssemblyToPath(assemblyName);
-        return path is not null ? LoadFromAssemblyPath(path) : null;
+        if (path is null || !File.Exists(path)) return null;
+        byte[] bytes = File.ReadAllBytes(path);
+        using var ms = new MemoryStream(bytes, writable: false);
+        return LoadFromStream(ms);
     }
 }
 
 public sealed class ModRegistryService
 {
+    private sealed record CachedUiPlugin(DateTime LastWriteUtc, long Length, Assembly Assembly, ModUiPluginLoadContext Context);
+
     private readonly string _repoRoot;
     private readonly string _modsDir;
     private readonly string _enabledFile;
-    private readonly Dictionary<string, Assembly> _loadedUiAssemblies = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CachedUiPlugin> _loadedUiAssemblies = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -374,6 +386,7 @@ public sealed class ModRegistryService
             }
 
             string configFileName = string.IsNullOrWhiteSpace(manifest.ConfigFile) ? "config.json" : manifest.ConfigFile.Replace('\\', '/').TrimStart('/');
+            EvictUiAssembliesUnder(targetDir);
             foreach (var (entry, dest, relNorm) in planned)
             {
                 if (string.Equals(relNorm, configFileName, StringComparison.OrdinalIgnoreCase) && File.Exists(dest))
@@ -423,6 +436,7 @@ public sealed class ModRegistryService
                 return (false, "安全拦截：目标路径超出模组目录范围。");
             }
 
+            EvictUiAssembliesUnder(targetDir);
             if (Directory.Exists(targetDir))
             {
                 Directory.Delete(targetDir, recursive: true);
@@ -459,11 +473,24 @@ public sealed class ModRegistryService
             }
             try
             {
-                if (!_loadedUiAssemblies.TryGetValue(asmPath, out var asm))
+                var fi = new FileInfo(asmPath);
+                Assembly asm;
+                if (_loadedUiAssemblies.TryGetValue(asmPath, out var cached) &&
+                    cached.LastWriteUtc == fi.LastWriteTimeUtc &&
+                    cached.Length == fi.Length)
                 {
+                    asm = cached.Assembly;
+                }
+                else
+                {
+                    if (cached is not null)
+                    {
+                        _loadedUiAssemblies.Remove(asmPath);
+                        cached.Context.Unload();
+                    }
                     var ctx = new ModUiPluginLoadContext(asmPath);
-                    asm = ctx.LoadFromAssemblyPath(asmPath);
-                    _loadedUiAssemblies[asmPath] = asm;
+                    asm = ctx.LoadPluginFromMemory(asmPath);
+                    _loadedUiAssemblies[asmPath] = new CachedUiPlugin(fi.LastWriteTimeUtc, fi.Length, asm, ctx);
                 }
 
                 Type? providerType = null;
@@ -498,5 +525,24 @@ public sealed class ModRegistryService
         }
 
         return (false, null, "该模组未声明自定义配置 UI 或 config_schema。");
+    }
+
+    private void EvictUiAssembliesUnder(string modDir)
+    {
+        string prefix = Path.GetFullPath(modDir);
+        if (!prefix.EndsWith(Path.DirectorySeparatorChar))
+        {
+            prefix += Path.DirectorySeparatorChar;
+        }
+        var staleKeys = _loadedUiAssemblies.Keys
+            .Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        foreach (string key in staleKeys)
+        {
+            if (_loadedUiAssemblies.Remove(key, out var cached))
+            {
+                cached.Context.Unload();
+            }
+        }
     }
 }
