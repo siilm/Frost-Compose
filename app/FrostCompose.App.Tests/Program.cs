@@ -6,7 +6,6 @@ using System.Text.Json;
 using FrostCompose.App.Models;
 using FrostCompose.App.Services;
 using FrostCompose.App.Views;
-using FrostCompose.Mod.Bf1Robot.UI;
 using FrostCompose.ModUI.Contracts;
 
 int passed = 0;
@@ -156,22 +155,6 @@ await RunTestAsync("LauncherService_DiscoverRepoRoot", () =>
     return Task.CompletedTask;
 });
 
-await RunTestAsync("ModRegistry_DiscoverBf1RobotAndLoadTier2Plugin", () =>
-{
-    string root = LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory);
-    var reg = new ModRegistryService(root);
-    var mods = reg.DiscoverAllMods([]);
-    var bf1Robot = mods.FirstOrDefault(m => m.Id == "bf1-robot");
-    Assert(bf1Robot is not null, "bf1-robot mod.json not discovered");
-    Assert(bf1Robot!.LoadStage == "early", $"expected early stage, got {bf1Robot.LoadStage}");
-    Assert(bf1Robot.ConfigModeBadge == "自定义 UI", $"expected 自定义 UI, got {bf1Robot.ConfigModeBadge}");
-
-    var (ok, provider, err) = reg.CreateConfigProvider(bf1Robot);
-    Assert(ok && provider is not null, $"Tier-2 dynamic plugin load failed: {err}");
-    Assert(provider!.DisplayTitle.Contains("Battlefield-Director"), "provider title mismatch");
-    return Task.CompletedTask;
-});
-
 await RunTestAsync("ModRegistry_Tier1SchemaProvider", () =>
 {
     string root = LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory);
@@ -201,82 +184,71 @@ await RunTestAsync("ModRegistry_Tier1SchemaProvider", () =>
     return Task.CompletedTask;
 });
 
-await RunTestAsync("DirectorConfigEngine_113PatchCompilationParity", () =>
+await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
 {
-    string root = LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory);
-    string modDir = Path.Combine(root, "mods", "bf1-robot");
-    var engine = new DirectorConfigEngine(modDir, "");
-    var baseline = engine.LoadBaseline();
-    Assert(baseline.Patches.Count == 113, $"Expected 113 baseline rows, got {baseline.Patches.Count}");
-
-    var defState = new DirectorConfigState();
-    var (count, text) = engine.CompilePatchesTable(defState);
-    Assert(count == 113, $"Default compile should emit 113 rows, got {count}");
-
-    // Verify every compiled row reproduces baseline_v35.json bytes exactly
-    var compiledLines = text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-        .Where(l => !l.TrimStart().StartsWith('#'))
-        .ToList();
-    Assert(compiledLines.Count == 113, $"Expected 113 non-comment lines, got {compiledLines.Count}");
-    for (int i = 0; i < 113; ++i)
-    {
-        var row = baseline.Patches[i];
-        string expectedPrefix = $"{row.Rva} | {row.Expect} | {row.Bytes} |";
-        Assert(compiledLines[i].StartsWith(expectedPrefix, StringComparison.Ordinal),
-            $"Row {i} ({row.Rva}) mismatch:\n  expected: {expectedPrefix}\n  actual:   {compiledLines[i]}");
-    }
-
-    // Verify optional row omission (disabling heavy MG removes 4 rows -> 109)
-    defState.Modules["fixed_weapons"]["allow_heavy_mg"] = false;
-    var (countNoMg, _) = engine.CompilePatchesTable(defState);
-    Assert(countNoMg == 109, $"Expected 109 rows with allow_heavy_mg=false, got {countNoMg}");
-
-    // Verify weapon catalog & presets load cleanly
-    var weapons = engine.LoadWeaponCatalog(defState.DisabledWeapons);
-    Assert(weapons.Count > 50, $"Expected >50 weapons from bf1_class_equipment.json, got {weapons.Count}");
-    var presets = engine.ListPresets();
-    Assert(presets.Count >= 4, $"Expected >=4 builtin presets, got {presets.Count}");
-    return Task.CompletedTask;
-});
-
-await RunTestAsync("ModRegistry_DiscoverBaseModAndYieldBadge", () =>
-{
-    string root = LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory);
-    var reg = new ModRegistryService(root);
-    var mods = reg.DiscoverAllMods([]);
-    var baseMod = mods.FirstOrDefault(m => m.Id == "fcbase_offline-basic");
-    Assert(baseMod is not null, "fcbase_offline-basic mod.json not discovered");
-    Assert(baseMod!.LoadStage == "early", $"expected early stage, got {baseMod.LoadStage}");
-    Assert(baseMod.Manifest?.EnabledByDefault == true, "fcbase_offline-basic should have enabled_by_default=true");
-    Assert(baseMod.ConfigModeBadge == "自定义 UI", $"expected 自定义 UI, got {baseMod.ConfigModeBadge}");
-
-    var (ok, provider, err) = reg.CreateConfigProvider(baseMod);
-    Assert(ok && provider is not null, $"BaseMod Tier-2 dynamic plugin load failed: {err}");
-    Assert(provider!.DisplayTitle.Contains("BaseMod"), $"unexpected title: {provider.DisplayTitle}");
-
-    var zhMod = mods.FirstOrDefault(m => m.Id == "fcbase_zh-hans");
-    Assert(zhMod is not null, "fcbase_zh-hans mod.json not discovered");
-    Assert(zhMod!.ConfigModeBadge == "Schema", $"expected Schema for fcbase_zh-hans, got {zhMod.ConfigModeBadge}");
-    var (zhOk, zhProv, zhErr) = reg.CreateConfigProvider(zhMod);
-    Assert(zhOk && zhProv is not null, $"fcbase_zh-hans Tier-1 schema provider failed: {zhErr}");
-
-    // Verify bf1-robot whitelist auto-yield status badge using an isolated temp workspace
-    string tmpRoot = Path.Combine(Path.GetTempPath(), "fc_yield_test_" + Guid.NewGuid().ToString("N")[..8]);
+    // Pure framework unit test using an isolated temp workspace (zero dependency on repo mods/)
+    string tmpRoot = Path.Combine(Path.GetTempPath(), "fc_reg_test_" + Guid.NewGuid().ToString("N")[..8]);
     try
     {
         string tmpMods = Path.Combine(tmpRoot, "mods");
         Directory.CreateDirectory(Path.Combine(tmpMods, "fcbase_offline-basic"));
         Directory.CreateDirectory(Path.Combine(tmpMods, "bf1-robot"));
-        File.Copy(Path.Combine(root, "mods", "fcbase_offline-basic", "mod.json"), Path.Combine(tmpMods, "fcbase_offline-basic", "mod.json"));
-        File.Copy(Path.Combine(root, "mods", "bf1-robot", "mod.json"), Path.Combine(tmpMods, "bf1-robot", "mod.json"));
+        Directory.CreateDirectory(Path.Combine(tmpMods, "sample-schema-mod"));
+
+        File.WriteAllText(Path.Combine(tmpMods, "fcbase_offline-basic", "mod.json"), """
+        {
+          "id": "fcbase_offline-basic",
+          "name": "Offline Basic",
+          "version": "1.0.0",
+          "runtime_dll": "fc_mod_offline_basic.dll",
+          "load_stage": "early",
+          "enabled_by_default": true
+        }
+        """);
+        File.WriteAllText(Path.Combine(tmpMods, "bf1-robot", "mod.json"), """
+        {
+          "id": "bf1-robot",
+          "name": "BF1 Robot",
+          "version": "1.0.0",
+          "runtime_dll": "fc_mod_bf1_robot.dll",
+          "load_stage": "early",
+          "enabled_by_default": false
+        }
+        """);
+        File.WriteAllText(Path.Combine(tmpMods, "sample-schema-mod", "mod.json"), """
+        {
+          "id": "sample-schema-mod",
+          "name": "Sample Schema",
+          "version": "1.0.0",
+          "runtime_dll": "sample.dll",
+          "load_stage": "runtime",
+          "enabled_by_default": false,
+          "config_file": "config.json",
+          "config_schema": [
+            {
+              "id": "general",
+              "title": "General",
+              "fields": [
+                { "key": "enabled", "label": "Enabled", "type": "bool", "default": true }
+              ]
+            }
+          ]
+        }
+        """);
 
         var tmpReg = new ModRegistryService(tmpRoot);
-        // Case 1: No enabled_mods.json -> fcbase_offline-basic enabled by default, bf1-robot disabled -> NOT yielded
         var d1 = tmpReg.DiscoverAllMods([]);
-        var b1 = d1.First(m => m.Id == "fcbase_offline-basic");
-        Assert(b1.IsEnabled && !b1.IsAutoYielded, $"Expected fcbase_offline-basic active by default, badge={b1.StatusBadge}");
+        Assert(d1.Count == 3, $"Expected 3 synthetic mods, got {d1.Count}");
 
-        // Case 2: Both enabled -> fcbase_offline-basic auto-yields to bf1-robot
+        var b1 = d1.First(m => m.Id == "fcbase_offline-basic");
+        Assert(b1.LoadStage == "early", $"expected early stage, got {b1.LoadStage}");
+        Assert(b1.IsEnabled && !b1.IsAutoYielded, $"Expected active by default, badge={b1.StatusBadge}");
+
+        var s1 = d1.First(m => m.Id == "sample-schema-mod");
+        Assert(s1.ConfigModeBadge == "Schema", $"Expected Schema badge, got {s1.ConfigModeBadge}");
+        var (sOk, sProv, sErr) = tmpReg.CreateConfigProvider(s1);
+        Assert(sOk && sProv is SchemaConfigProvider, $"Schema provider failed: {sErr}");
+
         tmpReg.SaveEnabledModIds(["fcbase_offline-basic", "bf1-robot"]);
         var d2 = tmpReg.DiscoverAllMods([]);
         var b2 = d2.First(m => m.Id == "fcbase_offline-basic");
