@@ -3,12 +3,14 @@
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
 #include "core/conflict_solver.hpp"
 #include "core/hook_hub.hpp"
+#include "core/inline_hook.hpp"
 #include "core/ipc_server.hpp"
 #include "core/json_mini.hpp"
 #include "core/log.hpp"
 #include "core/memory.hpp"
 #include "core/pattern_scanner.hpp"
 #include "core/pe_info.hpp"
+#include "core/resource_registry.hpp"
 #include "core/vtable_hook.hpp"
 
 #include <windows.h>
@@ -637,6 +639,169 @@ void test_conflict_solver_shared_vectors() {
     }
 }
 
+using SampleMathFn = int (*)(int, int);
+
+volatile int g_hook_sink = 0;
+
+__attribute__((noinline))
+int sample_hook_target_a(int x, int y) {
+    asm volatile("nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n");
+    g_hook_sink = x + y;
+    return x * 3 + y;
+}
+
+__attribute__((noinline))
+int sample_hook_target_b(int x, int y) {
+    asm volatile("nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n");
+    g_hook_sink = x - y;
+    return x * 5 + y;
+}
+
+SampleMathFn g_orig_plus100 = nullptr;
+int detour_plus100(int x, int y) {
+    return g_orig_plus100(x, y) + 100;
+}
+
+SampleMathFn g_orig_double_x = nullptr;
+int detour_double_x(int x, int y) {
+    return g_orig_double_x(x * 2, y);
+}
+
+SampleMathFn g_orig_b = nullptr;
+int detour_b_add7(int x, int y) {
+    return g_orig_b(x, y) + 7;
+}
+
+void test_inline_hook_chaining_and_audit() {
+    using namespace fc::core;
+    InlineHookManager mgr;
+
+    SampleMathFn volatile call_a = &sample_hook_target_a;
+    EXPECT_TRUE(call_a(10, 5) == 35);
+
+    // 1. EXPECT mismatch must fail cleanly without patching
+    const uint8_t bad_expect[4] = {0xCC, 0xCC, 0xCC, 0xCC};
+    void* dummy_tramp = nullptr;
+    uint64_t bad_id = 0;
+    std::string err;
+    EXPECT_TRUE(!mgr.install("mod-bad", reinterpret_cast<uintptr_t>(&sample_hook_target_a),
+                             reinterpret_cast<void*>(&detour_plus100), &dummy_tramp,
+                             bad_expect, sizeof(bad_expect), 0, bad_id, err));
+    EXPECT_TRUE(mgr.active_hook_count() == 0);
+    EXPECT_TRUE(call_a(10, 5) == 35);
+
+    // 2. Install lower-priority (prio=10) detour first
+    uint64_t h1 = 0;
+    void* t1 = nullptr;
+    EXPECT_TRUE(mgr.install("mod-a", reinterpret_cast<uintptr_t>(&sample_hook_target_a),
+                            reinterpret_cast<void*>(&detour_plus100), &t1,
+                            nullptr, 0, 10, h1, err));
+    g_orig_plus100 = reinterpret_cast<SampleMathFn>(t1);
+    EXPECT_TRUE(call_a(10, 5) == 135);
+
+    // 3. Install higher-priority (prio=0) detour second -> must execute BEFORE prio=10!
+    // (10 * 2) * 3 + 5 + 100 = 165
+    uint64_t h2 = 0;
+    void* t2 = nullptr;
+    EXPECT_TRUE(mgr.install("mod-b", reinterpret_cast<uintptr_t>(&sample_hook_target_a),
+                            reinterpret_cast<void*>(&detour_double_x), &t2,
+                            nullptr, 0, 0, h2, err));
+    g_orig_double_x = reinterpret_cast<SampleMathFn>(t2);
+    EXPECT_TRUE(mgr.active_hook_count() == 2);
+    EXPECT_TRUE(mgr.active_target_count() == 1);
+    EXPECT_TRUE(call_a(10, 5) == 165);
+
+    // 4. Integrity check passes while untouched
+    EXPECT_TRUE(mgr.verify_integrity().empty());
+
+    // 5. Non-LIFO uninstall (remove h1 while h2 remains active) -> (10 * 2) * 3 + 5 = 65
+    EXPECT_TRUE(mgr.uninstall(h1));
+    EXPECT_TRUE(mgr.active_hook_count() == 1);
+    EXPECT_TRUE(call_a(10, 5) == 65);
+
+    // 6. Remove last hook -> original bytes restored -> 35
+    EXPECT_TRUE(mgr.uninstall(h2));
+    EXPECT_TRUE(mgr.active_hook_count() == 0);
+    EXPECT_TRUE(mgr.active_target_count() == 0);
+    EXPECT_TRUE(call_a(10, 5) == 35);
+}
+
+void test_resource_registry_arbitration_and_rollback() {
+    using namespace fc::core;
+    InlineHookManager hooks;
+    ResourceRegistry reg(&hooks);
+
+    SampleMathFn volatile call_a = &sample_hook_target_a;
+    SampleMathFn volatile call_b = &sample_hook_target_b;
+    EXPECT_TRUE(call_a(4, 1) == 13);
+    EXPECT_TRUE(call_b(4, 1) == 21);
+
+    // 1. Resource claim EXCLUSIVE collision + FcConflictInfo + Observe non-conflict
+    FcConflictInfo ci{};
+    ci.struct_size = sizeof(ci);
+    EXPECT_TRUE(reg.claim_resource("mod-a", "sparta:localeState", FC_ACCESS_REPLACE, 0, &ci) == FC_OK);
+    EXPECT_TRUE(reg.claim_resource("mod-obs", "sparta:localeState", FC_ACCESS_OBSERVE, 0, &ci) == FC_OK);
+    EXPECT_TRUE(reg.claim_resource("mod-b", "sparta:localeState", FC_ACCESS_REPLACE, 0, &ci) == FC_ERR_CONFLICT);
+    EXPECT_TRUE(std::string(ci.existing_owner) == "mod-a");
+    EXPECT_TRUE(std::string(ci.resource_key) == "sparta:localestate");
+
+    std::string owner;
+    EXPECT_TRUE(reg.is_resource_claimed("sparta:localeState", owner) && owner == "mod-a");
+
+    // 2. Exclusive native inline hook collision
+    void* t_a = nullptr;
+    uint64_t hid_a = 0;
+    EXPECT_TRUE(reg.hook_inline("mod-a", reinterpret_cast<uintptr_t>(&sample_hook_target_a),
+                                reinterpret_cast<void*>(&detour_plus100), &t_a,
+                                nullptr, 0, FC_ACCESS_REPLACE, 0, &hid_a, &ci) == FC_OK);
+    g_orig_plus100 = reinterpret_cast<SampleMathFn>(t_a);
+    EXPECT_TRUE(call_a(4, 1) == 113);
+
+    void* t_fail = nullptr;
+    uint64_t hid_fail = 0;
+    FcConflictInfo hook_ci{};
+    hook_ci.struct_size = sizeof(hook_ci);
+    EXPECT_TRUE(reg.hook_inline("mod-b", reinterpret_cast<uintptr_t>(&sample_hook_target_a),
+                                reinterpret_cast<void*>(&detour_double_x), &t_fail,
+                                nullptr, 0, FC_ACCESS_LAYER, 0, &hid_fail, &hook_ci) == FC_ERR_CONFLICT);
+    EXPECT_TRUE(std::string(hook_ci.existing_owner) == "mod-a");
+
+    // 3. Per-mod atomic rollback: mod-b claims a resource + hooks target_b, then rolls back cleanly
+    void* t_b = nullptr;
+    uint64_t hid_b = 0;
+    EXPECT_TRUE(reg.claim_resource("mod-b", "cap:custom.b", FC_ACCESS_REPLACE, 0, nullptr) == FC_OK);
+    EXPECT_TRUE(reg.hook_inline("mod-b", reinterpret_cast<uintptr_t>(&sample_hook_target_b),
+                                reinterpret_cast<void*>(&detour_b_add7), &t_b,
+                                nullptr, 0, FC_ACCESS_REPLACE, 0, &hid_b, nullptr) == FC_OK);
+    g_orig_b = reinterpret_cast<SampleMathFn>(t_b);
+    EXPECT_TRUE(call_b(4, 1) == 28);
+
+    reg.rollback_mod("mod-b");
+    EXPECT_TRUE(!reg.is_resource_claimed("cap:custom.b", owner));
+    EXPECT_TRUE(call_b(4, 1) == 21); // Restored!
+    EXPECT_TRUE(call_a(4, 1) == 113); // mod-a completely untouched!
+
+    // 4. External Byte Integrity Audit catches unmanaged memory overwrite
+    auto* target_bytes = reinterpret_cast<uint8_t*>(&sample_hook_target_a);
+    const uint8_t saved_b0 = target_bytes[0];
+    DWORD old_prot = 0;
+    EXPECT_TRUE(VirtualProtect(target_bytes, 1, PAGE_EXECUTE_READWRITE, &old_prot) != 0);
+    target_bytes[0] = 0x90u; // Simulate rogue black-box overwrite
+    FlushInstructionCache(GetCurrentProcess(), target_bytes, 1);
+
+    const auto audit = reg.audit_managed_hooks();
+    EXPECT_TRUE(audit.size() == 1u && audit[0].kind == "external_memory_collision");
+
+    target_bytes[0] = saved_b0;
+    FlushInstructionCache(GetCurrentProcess(), target_bytes, 1);
+    DWORD dummy = 0;
+    VirtualProtect(target_bytes, 1, old_prot, &dummy);
+
+    reg.rollback_mod("mod-a");
+    EXPECT_TRUE(call_a(4, 1) == 13);
+    EXPECT_TRUE(hooks.active_hook_count() == 0);
+}
+
 } // namespace
 
 int main() {
@@ -653,7 +818,9 @@ int main() {
         {"synthetic_bf1_rtti_probe", test_synthetic_bf1_rtti_probe},
         {"world_composer_rules", test_world_composer_rules},
         {"asset_composer_rules", test_asset_composer_rules},
-        {"conflict_solver_shared_vectors", test_conflict_solver_shared_vectors}
+        {"conflict_solver_shared_vectors", test_conflict_solver_shared_vectors},
+        {"inline_hook_chaining_and_audit", test_inline_hook_chaining_and_audit},
+        {"resource_registry_arbitration_and_rollback", test_resource_registry_arbitration_and_rollback}
     };
 
     for (const auto& c : cases) {

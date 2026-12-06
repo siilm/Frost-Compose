@@ -79,10 +79,14 @@ void host_log_info(const char* mod_name, const char* message) {
     fc::log::info(mod_name && *mod_name ? mod_name : "mod", message ? message : "");
 }
 
+bool is_supported_abi_version(uint32_t ver) noexcept {
+    return ver == 0 || ver == FC_SDK_ABI_VERSION_1 || ver == FC_SDK_ABI_VERSION;
+}
+
 FcResult host_get_camera_pose(FcCameraPose* out_pose) {
     if (!out_pose) return FC_ERR_INVALID_ARG;
     if (out_pose->struct_size < sizeof(FcCameraPose)) return FC_ERR_BUFFER_TOO_SMALL;
-    if (out_pose->abi_version != 0 && out_pose->abi_version != FC_SDK_ABI_VERSION) {
+    if (!is_supported_abi_version(out_pose->abi_version)) {
         return FC_ERR_ABI_MISMATCH;
     }
     return RuntimeHost::instance().camera_controller().get_current_camera_pose(*out_pose)
@@ -92,7 +96,7 @@ FcResult host_get_camera_pose(FcCameraPose* out_pose) {
 FcResult host_set_camera_override(const FcCameraPose* pose) {
     if (!pose) return FC_ERR_INVALID_ARG;
     if (pose->struct_size < sizeof(FcCameraPose)) return FC_ERR_BUFFER_TOO_SMALL;
-    if (pose->abi_version != 0 && pose->abi_version != FC_SDK_ABI_VERSION) {
+    if (!is_supported_abi_version(pose->abi_version)) {
         return FC_ERR_ABI_MISMATCH;
     }
     return RuntimeHost::instance().camera_controller().set_camera_override(*pose)
@@ -131,7 +135,7 @@ FcResult host_get_local_player_pos(float out_pos[3]) {
 FcResult host_raycast(const float from[3], const float to[3], int32_t flags, FcRayCastHit* out_hit) {
     if (!from || !to || !out_hit) return FC_ERR_INVALID_ARG;
     if (out_hit->struct_size < sizeof(FcRayCastHit)) return FC_ERR_BUFFER_TOO_SMALL;
-    if (out_hit->abi_version != 0 && out_hit->abi_version != FC_SDK_ABI_VERSION) {
+    if (!is_supported_abi_version(out_hit->abi_version)) {
         return FC_ERR_ABI_MISMATCH;
     }
     const auto rc = RuntimeHost::instance().world_service().raycast_on_engine_thread(from, to, flags);
@@ -149,6 +153,67 @@ FcResult host_raycast(const float from[3], const float to[3], int32_t flags, FcR
 
 void* host_get_game_window(void) {
     return static_cast<void*>(RuntimeHost::instance().camera_controller().get_game_window());
+}
+
+/* ---- C11 ABI v2 Startup Arbitration & Centralized Inline Hook Trampolines ---- */
+FcResult host_claim_resource(
+    const char*     mod_id,
+    const char*     resource_key,
+    uint32_t        access_mode,
+    int32_t         priority,
+    FcConflictInfo* out_conflict) {
+    if (!mod_id || !*mod_id || !resource_key || !*resource_key) return FC_ERR_INVALID_ARG;
+    return RuntimeHost::instance().resource_registry().claim_resource(
+        mod_id, resource_key, access_mode, priority, out_conflict);
+}
+
+FcResult host_release_resource(const char* mod_id, const char* resource_key) {
+    if (!mod_id || !*mod_id || !resource_key || !*resource_key) return FC_ERR_INVALID_ARG;
+    return RuntimeHost::instance().resource_registry().release_resource(mod_id, resource_key);
+}
+
+FcResult host_hook_inline(
+    const char*     mod_id,
+    uint64_t        target_va,
+    void*           detour_fn,
+    void**          out_trampoline,
+    const uint8_t*  expect_bytes,
+    size_t          expect_len,
+    uint32_t        access_mode,
+    int32_t         priority,
+    uint64_t*       out_hook_id,
+    FcConflictInfo* out_conflict) {
+    if (!mod_id || !*mod_id || target_va == 0 || !detour_fn || !out_trampoline) return FC_ERR_INVALID_ARG;
+    return RuntimeHost::instance().resource_registry().hook_inline(
+        mod_id, static_cast<uintptr_t>(target_va), detour_fn, out_trampoline,
+        expect_bytes, expect_len, access_mode, priority, out_hook_id, out_conflict);
+}
+
+FcResult host_unhook_inline(uint64_t hook_id) {
+    return RuntimeHost::instance().resource_registry().unhook_inline(hook_id);
+}
+
+uint32_t host_is_mod_enabled(const char* mod_id) {
+    if (!mod_id || !*mod_id) return 0u;
+    return RuntimeHost::instance().is_mod_enabled_query(mod_id) ? 1u : 0u;
+}
+
+uint32_t host_is_resource_claimed(const char* resource_key, char* out_owner_buf, size_t out_owner_cap) {
+    if (!resource_key || !*resource_key) return 0u;
+    std::string owner;
+    const bool claimed = RuntimeHost::instance().resource_registry().is_resource_claimed(resource_key, owner);
+    if (claimed && out_owner_buf && out_owner_cap > 0) {
+        const size_t n = std::min(out_owner_cap - 1u, owner.size());
+        std::memcpy(out_owner_buf, owner.data(), n);
+        out_owner_buf[n] = '\0';
+    }
+    return claimed ? 1u : 0u;
+}
+
+FcResult host_set_mod_runtime_state(const char* mod_id, uint32_t state, const char* reason) {
+    if (!mod_id || !*mod_id) return FC_ERR_INVALID_ARG;
+    return RuntimeHost::instance().resource_registry().set_mod_runtime_state(
+        mod_id, state, reason ? reason : "");
 }
 
 using Ws2ConnectFn = int (WINAPI*)(uintptr_t s, const void* name, int namelen);
@@ -377,6 +442,7 @@ void RuntimeHost::initialize_worker() {
         });
         std::lock_guard<std::mutex> lk(state_mu_);
         host_fingerprint_ = std::move(fp);
+        resource_registry_.set_host_image_bounds(host_fingerprint_.image_base, host_fingerprint_.size_of_image);
     }
 
     init_host_api();
@@ -517,9 +583,37 @@ void RuntimeHost::init_host_api() {
     host_api_.get_local_player_pos = &host_get_local_player_pos;
     host_api_.raycast = &host_raycast;
     host_api_.get_game_window = &host_get_game_window;
+
+    // ABI v2 startup arbitration & centralized inline hook APIs
+    host_api_.claim_resource = &host_claim_resource;
+    host_api_.release_resource = &host_release_resource;
+    host_api_.hook_inline = &host_hook_inline;
+    host_api_.unhook_inline = &host_unhook_inline;
+    host_api_.is_mod_enabled = &host_is_mod_enabled;
+    host_api_.is_resource_claimed = &host_is_resource_claimed;
+    host_api_.set_mod_runtime_state = &host_set_mod_runtime_state;
 }
 
-bool RuntimeHost::load_mod(const std::wstring& path, std::string& out_name, std::string& out_err) {
+bool RuntimeHost::is_mod_enabled_query(const std::string& mod_id) {
+    ensure_mod_resolution_plan();
+    const std::string needle = to_lower_ascii(mod_id);
+    std::lock_guard<std::mutex> lk(mods_mu_);
+    for (const auto& m : mod_resolution_.mods) {
+        if (to_lower_ascii(m.id) == needle) {
+            return m.state == fc::conflict::LifecycleState::Active ||
+                   m.state == fc::conflict::LifecycleState::Partial;
+        }
+    }
+    return false;
+}
+
+bool RuntimeHost::load_mod(
+    const std::wstring& path,
+    std::string&        out_name,
+    std::string&        out_err,
+    const std::string&  manifest_mod_id,
+    FcResult*           out_init_rc) {
+    if (out_init_rc) *out_init_rc = FC_OK;
     if (path.empty()) {
         out_err = "Empty mod DLL path";
         return false;
@@ -537,6 +631,7 @@ bool RuntimeHost::load_mod(const std::wstring& path, std::string& out_name, std:
 
     const std::string mod_name = fc::pe::wide_to_utf8(p.filename().wstring());
     const std::string mod_name_low = to_lower_ascii(mod_name);
+    const std::string effective_id = manifest_mod_id.empty() ? mod_name : manifest_mod_id;
 
     {
         std::lock_guard<std::mutex> lk(mods_mu_);
@@ -566,19 +661,29 @@ bool RuntimeHost::load_mod(const std::wstring& path, std::string& out_name, std:
     }
 
     const FcResult res = init_fn(&host_api_);
+    if (out_init_rc) *out_init_rc = res;
     if (res != FC_OK) {
+        // Automatic startup-barrier rollback: release all hooks & resources claimed during failed init
+        resource_registry_.rollback_mod(effective_id);
         FreeLibrary(hMod);
-        out_err = "fc_mod_init returned error code " + std::to_string(static_cast<int>(res));
+        if (res == FC_ERR_CONFLICT) {
+            out_err = "startup conflict detected (FC_ERR_CONFLICT); rolled back all claims and hooks";
+        } else if (res == FC_ERR_YIELDED) {
+            out_err = "mod self-yielded during startup (FC_ERR_YIELDED)";
+        } else {
+            out_err = "fc_mod_init returned error code " + std::to_string(static_cast<int>(res));
+        }
         return false;
     }
 
     {
         std::lock_guard<std::mutex> lk(mods_mu_);
-        loaded_mods_.push_back(LoadedMod{mod_name, p.wstring(), hMod, shutdown_fn});
+        loaded_mods_.push_back(LoadedMod{mod_name, effective_id, p.wstring(), hMod, shutdown_fn});
     }
 
     out_name = mod_name;
     fc::log::info("modhost", "loaded C-ABI mod", {
+        {"id", effective_id},
         {"name", mod_name},
         {"path", fc::pe::wide_to_utf8(p.wstring())}
     });
@@ -627,6 +732,9 @@ bool RuntimeHost::unload_mod(const std::string& name, std::string& out_err) {
             target.shutdown_fn();
         }
     }
+
+    // Safety net: ensure any hooks or resources still held by this mod are released before FreeLibrary.
+    resource_registry_.rollback_mod(target.manifest_id.empty() ? target.name : target.manifest_id);
 
     if (target.handle) {
         FreeLibrary(target.handle);
@@ -886,6 +994,7 @@ void RuntimeHost::ensure_mod_resolution_plan() {
     }
 
     auto plan = fc::conflict::solve_mod_graph(manifests, force_launch);
+    resource_registry_.seed_manifests(manifests);
     fc::log::info("modhost", "resolved unified mod dependency & conflict plan", {
         {"mods_discovered", std::to_string(plan.mods.size())},
         {"load_order_count", std::to_string(plan.load_order.size())},
@@ -955,18 +1064,26 @@ void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) 
     for (const auto& job : jobs) {
         std::string loaded_name;
         std::string err;
-        if (!load_mod(job.dll_path, loaded_name, err)) {
+        FcResult init_rc = FC_OK;
+        if (!load_mod(job.dll_path, loaded_name, err, job.id, &init_rc)) {
             fc::log::warn("modhost", "failed to load manifest mod", {
                 {"id", job.id},
                 {"stage", stage_low},
                 {"order", std::to_string(job.load_order)},
+                {"rc", std::to_string(static_cast<int>(init_rc))},
                 {"path", fc::pe::wide_to_utf8(job.dll_path)},
                 {"error", err}
             });
             std::lock_guard<std::mutex> lk(mods_mu_);
             for (auto& m : mod_resolution_.mods) {
                 if (to_lower_ascii(m.id) == to_lower_ascii(job.id)) {
-                    m.state = fc::conflict::LifecycleState::Failed;
+                    if (init_rc == FC_ERR_CONFLICT) {
+                        m.state = fc::conflict::LifecycleState::ConflictBlocked;
+                    } else if (init_rc == FC_ERR_YIELDED) {
+                        m.state = fc::conflict::LifecycleState::Yielded;
+                    } else {
+                        m.state = fc::conflict::LifecycleState::Failed;
+                    }
                     m.reason = err;
                     break;
                 }
@@ -981,10 +1098,48 @@ void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) 
         }
     }
 
+    // External Byte Integrity Audit after this stage finishes loading
+    const auto audit_diags = resource_registry_.audit_managed_hooks();
+    for (const auto& ad : audit_diags) {
+        fc::log::warn("modhost", "external hook byte integrity audit failure", {
+            {"stage", stage_low},
+            {"owner", ad.mod_a},
+            {"resource", ad.resource},
+            {"detail", ad.message}
+        });
+    }
+
     {
         std::lock_guard<std::mutex> lk(mods_mu_);
         mod_stage_completed_ = stage_low;
     }
+}
+
+fc::conflict::ResolutionResult RuntimeHost::build_merged_diagnostics_snapshot() {
+    ensure_mod_resolution_plan();
+    fc::conflict::ResolutionResult snap;
+    {
+        std::lock_guard<std::mutex> lk(mods_mu_);
+        snap = mod_resolution_;
+    }
+
+    for (auto& m : snap.mods) {
+        fc::core::RuntimeStateOverride ov{};
+        if (resource_registry_.get_mod_runtime_state(m.id, ov)) {
+            m.state = ov.state;
+            if (!ov.reason.empty()) m.reason = ov.reason;
+        }
+        const auto rt_claims = resource_registry_.claims_for_mod(m.id);
+        for (const auto& c : rt_claims) {
+            if (std::find(m.claimed_resources.begin(), m.claimed_resources.end(), c) == m.claimed_resources.end()) {
+                m.claimed_resources.push_back(c);
+            }
+        }
+    }
+
+    const auto rt_diags = resource_registry_.runtime_diagnostics();
+    snap.diagnostics.insert(snap.diagnostics.end(), rt_diags.begin(), rt_diags.end());
+    return snap;
 }
 
 void RuntimeHost::load_local_mods_if_present() {
@@ -1025,9 +1180,13 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("get_mod_diagnostics", [this](const std::string&, std::string& out_res, std::string&) {
-        ensure_mod_resolution_plan();
-        std::lock_guard<std::mutex> lk(mods_mu_);
-        out_res = fc::conflict::format_diagnostics_json(mod_resolution_, mod_stage_completed_);
+        const auto snap = build_merged_diagnostics_snapshot();
+        std::string stage;
+        {
+            std::lock_guard<std::mutex> lk(mods_mu_);
+            stage = mod_stage_completed_;
+        }
+        out_res = fc::conflict::format_diagnostics_json(snap, stage);
         return true;
     });
 
@@ -2146,10 +2305,13 @@ void RuntimeHost::shutdown_internal() {
         if (it->shutdown_fn) {
             it->shutdown_fn();
         }
+        resource_registry_.rollback_mod(it->manifest_id.empty() ? it->name : it->manifest_id);
     }
 
-    // 2. Unhook engine hooks and drain any in-flight engine-thread callbacks before FreeLibrary.
+    // 2. Unhook engine hooks & centralized mod inline hooks before FreeLibrary.
     camera_controller_.shutdown();
+    inline_hooks_.shutdown();
+    resource_registry_.clear();
 
     // 3. Unmap mod DLLs in reverse order now that zero engine hooks can call into them.
     for (auto it = mods_to_free.rbegin(); it != mods_to_free.rend(); ++it) {
@@ -2171,7 +2333,7 @@ void RuntimeHost::shutdown_internal() {
 FcResult RuntimeHost::get_runtime_info(FcRuntimeInfo* out_info) {
     if (!out_info) return FC_ERR_INVALID_ARG;
     if (out_info->struct_size < sizeof(FcRuntimeInfo)) return FC_ERR_BUFFER_TOO_SMALL;
-    if (out_info->abi_version != 0 && out_info->abi_version != FC_SDK_ABI_VERSION) {
+    if (!is_supported_abi_version(out_info->abi_version)) {
         return FC_ERR_ABI_MISMATCH;
     }
 

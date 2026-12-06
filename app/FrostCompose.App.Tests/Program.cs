@@ -342,5 +342,56 @@ await RunTestAsync("ConflictSolver_SharedSsotVectorsParity", () =>
     return Task.CompletedTask;
 });
 
+await RunTestAsync("ModDiagnosticsDto_RuntimeConflictDeserialization", () =>
+{
+    const string json = """
+    {
+      "stage_completed": "early",
+      "force_launched": true,
+      "has_fatal_errors": true,
+      "has_semantic_conflicts": false,
+      "mods": [
+        {
+          "id": "mod-alpha",
+          "stage": "early",
+          "priority": 0,
+          "load_order": 0,
+          "state": "active",
+          "yielded_to": "",
+          "reason": "",
+          "claimed_resources": ["hook:bf1.exe+0x89c5ba0"]
+        },
+        {
+          "id": "mod-beta",
+          "stage": "early",
+          "priority": 10,
+          "load_order": 1,
+          "state": "conflict_blocked",
+          "yielded_to": "",
+          "reason": "startup conflict detected (FC_ERR_CONFLICT); rolled back all claims and hooks",
+          "claimed_resources": []
+        }
+      ],
+      "conflicts": [
+        {
+          "severity": "fatal",
+          "kind": "hook_exclusive_collision",
+          "mod_a": "mod-alpha",
+          "mod_b": "mod-beta",
+          "resource": "hook:bf1.exe+0x89c5ba0",
+          "action_taken": "blocked_hook",
+          "message": "mod-beta attempted exclusive hook already owned by mod-alpha"
+        }
+      ]
+    }
+    """;
+    var dto = JsonSerializer.Deserialize<ModDiagnosticsResponseDto>(json);
+    Assert(dto is not null, "deserialized null");
+    Assert(dto!.StageCompleted == "early" && dto.ForceLaunched && dto.HasFatalErrors, "flags mismatch");
+    Assert(dto.Mods.Count == 2 && dto.Mods[1].State == "conflict_blocked", "mod states mismatch");
+    Assert(dto.Conflicts.Count == 1 && dto.Conflicts[0].Kind == "hook_exclusive_collision", "conflicts mismatch");
+    return Task.CompletedTask;
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;

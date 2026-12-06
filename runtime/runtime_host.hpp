@@ -7,8 +7,10 @@
 #include "bf1/world/world_service.hpp"
 #include "core/conflict_solver.hpp"
 #include "core/hook_hub.hpp"
+#include "core/inline_hook.hpp"
 #include "core/ipc_server.hpp"
 #include "core/pe_info.hpp"
+#include "core/resource_registry.hpp"
 #include "sdk/fc_sdk.h"
 
 #include <windows.h>
@@ -23,6 +25,7 @@ namespace fc {
 
 struct LoadedMod {
     std::string     name;
+    std::string     manifest_id;
     std::wstring    path;
     HMODULE         handle = nullptr;
     FcModShutdownFn shutdown_fn = nullptr;
@@ -40,10 +43,12 @@ public:
 
     fc::bf1::camera::CameraController& camera_controller() noexcept { return camera_controller_; }
     fc::bf1::world::WorldService&      world_service() noexcept { return world_service_; }
+    fc::core::ResourceRegistry&        resource_registry() noexcept { return resource_registry_; }
     bool                               get_local_player_pos_on_engine_thread(float out_pos[3]);
+    bool                               is_mod_enabled_query(const std::string& mod_id);
 
 private:
-    RuntimeHost() = default;
+    RuntimeHost() : resource_registry_(&inline_hooks_) {}
     ~RuntimeHost() = default;
 
     static DWORD WINAPI init_thread_proc(LPVOID param);
@@ -55,8 +60,10 @@ private:
     void init_host_api();
     bool ensure_rtti_catalog();
 
-    bool load_mod(const std::wstring& path, std::string& out_name, std::string& out_err);
+    bool load_mod(const std::wstring& path, std::string& out_name, std::string& out_err,
+                  const std::string& manifest_mod_id = "", FcResult* out_init_rc = nullptr);
     bool unload_mod(const std::string& name, std::string& out_err);
+    fc::conflict::ResolutionResult build_merged_diagnostics_snapshot();
     bool is_mod_enabled_in_manifest(const std::string& target_id, bool default_enabled) const;
     void ensure_offline_lsx_bootstrap();
     void restore_offline_lsx_iat();
@@ -91,6 +98,8 @@ private:
     FcHostApi                                      host_api_{};
 
     fc::hook::HookHub                 hook_hub_;
+    fc::core::InlineHookManager       inline_hooks_;
+    fc::core::ResourceRegistry        resource_registry_;
     fc::ipc::PipeServer               ipc_server_;
     fc::bf1::world::WorldService      world_service_;
     fc::bf1::factory::WorldComposer   world_composer_;

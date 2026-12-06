@@ -243,6 +243,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     // ---- Conflict & Diagnostic State ----
     public ObservableCollection<ConflictDiagnostic> ConflictDiagnostics { get; } = [];
+    private readonly HashSet<string> _seenRuntimeConflictKeys = new(StringComparer.OrdinalIgnoreCase);
 
     private bool _hasModFatalErrors;
     public bool HasModFatalErrors
@@ -794,30 +795,72 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void ApplyResolutionDiagnostics(ModResolutionResult plan, ModDiagnosticsResponseDto? runtimeDiag = null)
     {
+        var merged = new List<ConflictDiagnostic>(plan.Diagnostics);
+        var seen = new HashSet<string>(
+            plan.Diagnostics.Select(d => $"{d.Kind}|{d.ModA}|{d.ModB}|{d.Resource}"),
+            StringComparer.OrdinalIgnoreCase);
+
+        if (runtimeDiag is not null)
+        {
+            foreach (var rc in runtimeDiag.Conflicts)
+            {
+                string key = $"{rc.Kind}|{rc.ModA}|{rc.ModB}|{rc.Resource}";
+                if (!seen.Add(key)) continue;
+
+                var sev = rc.Severity.ToLowerInvariant() switch
+                {
+                    "fatal" => ConflictSeverity.Fatal,
+                    "conflict" => ConflictSeverity.Conflict,
+                    "warning" => ConflictSeverity.Warning,
+                    _ => ConflictSeverity.Info
+                };
+                var diag = new ConflictDiagnostic
+                {
+                    Severity = sev,
+                    Kind = rc.Kind,
+                    ModA = rc.ModA,
+                    ModB = rc.ModB,
+                    Resource = rc.Resource,
+                    ActionTaken = rc.ActionTaken,
+                    Message = rc.Message
+                };
+                merged.Add(diag);
+
+                if ((sev == ConflictSeverity.Fatal || sev == ConflictSeverity.Conflict) &&
+                    _seenRuntimeConflictKeys.Add(key))
+                {
+                    AddLog(sev == ConflictSeverity.Fatal ? "ERR" : "WARN",
+                        $"[启动期冲突] ({rc.Kind}) {rc.Message}");
+                }
+            }
+        }
+        else
+        {
+            _seenRuntimeConflictKeys.Clear();
+        }
+
         ConflictDiagnostics.Clear();
-        foreach (var d in plan.Diagnostics)
+        foreach (var d in merged)
         {
             ConflictDiagnostics.Add(d);
         }
 
-        bool fatal = plan.HasFatalErrors || (runtimeDiag?.HasFatalErrors == true);
-        bool sem = plan.HasSemanticConflicts || (runtimeDiag?.HasSemanticConflicts == true);
+        bool fatal = merged.Any(d => d.Severity == ConflictSeverity.Fatal) || (runtimeDiag?.HasFatalErrors == true);
+        bool sem = merged.Any(d => d.Severity == ConflictSeverity.Conflict) || (runtimeDiag?.HasSemanticConflicts == true);
         HasModFatalErrors = fatal;
         HasModSemanticConflicts = sem;
 
         if (fatal)
         {
-            int cnt = plan.Diagnostics.Count(d => d.Severity == ConflictSeverity.Fatal);
-            ModConflictBannerTitle = $"⛔ 检测到 {cnt} 项致命依赖/循环错误（必须修复后才能启动）";
-            ModConflictBannerDetail = string.Join(" | ",
-                plan.Diagnostics.Where(d => d.Severity == ConflictSeverity.Fatal).Take(3).Select(d => d.Message));
+            var fatals = merged.Where(d => d.Severity == ConflictSeverity.Fatal).ToList();
+            ModConflictBannerTitle = $"⛔ 检测到 {fatals.Count} 项致命依赖/启动期物理冲突";
+            ModConflictBannerDetail = string.Join(" | ", fatals.Take(3).Select(d => d.Message));
         }
         else if (sem)
         {
-            int cnt = plan.Diagnostics.Count(d => d.Severity == ConflictSeverity.Conflict);
-            ModConflictBannerTitle = $"⚠ 检测到 {cnt} 项模组语义独占冲突（建议禁用冲突方，或勾选「忽略独占冲突并强制启动」）";
-            ModConflictBannerDetail = string.Join(" | ",
-                plan.Diagnostics.Where(d => d.Severity == ConflictSeverity.Conflict).Take(3).Select(d => d.Message));
+            var sems = merged.Where(d => d.Severity == ConflictSeverity.Conflict).ToList();
+            ModConflictBannerTitle = $"⚠ 检测到 {sems.Count} 项模组语义独占冲突（建议禁用冲突方，或勾选「忽略独占冲突并强制启动」）";
+            ModConflictBannerDetail = string.Join(" | ", sems.Take(3).Select(d => d.Message));
         }
         else
         {

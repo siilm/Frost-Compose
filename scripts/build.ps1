@@ -72,7 +72,9 @@ $CoreSources = @(
     "runtime\core\hook_hub.cpp",
     "runtime\core\vtable_hook.cpp",
     "runtime\core\ipc_server.cpp",
-    "runtime\core\conflict_solver.cpp"
+    "runtime\core\conflict_solver.cpp",
+    "runtime\core\inline_hook.cpp",
+    "runtime\core\resource_registry.cpp"
 )
 $CoreObjs = @()
 foreach ($src in $CoreSources) {
