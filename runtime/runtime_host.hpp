@@ -65,7 +65,7 @@ private:
     bool unload_mod(const std::string& name, std::string& out_err);
     fc::conflict::ResolutionResult build_merged_diagnostics_snapshot();
     bool has_active_capability(std::string_view cap_key);
-    void ensure_offline_lsx_bootstrap();
+    void ensure_offline_lsx_bootstrap(bool ignore_external_env = false);
     void restore_offline_lsx_iat();
     void ensure_mod_resolution_plan();
     void load_manifest_mods_for_stage(const std::string& target_stage);
@@ -79,10 +79,8 @@ private:
     std::atomic<bool>                shutting_down_{false};
     std::atomic<bool>                unload_requested_{false};
 
-    uintptr_t                        lsx_connect_target_ = 0;
-    void*                            lsx_connect_trampoline_ = nullptr;
-    uint8_t                          lsx_connect_orig_bytes_[16]{};
-    size_t                           lsx_connect_stolen_len_ = 0;
+    uint64_t                         lsx_connect_hook_id_ = 0;
+    uint64_t                         lsx_load_library_hook_id_ = 0;
 
     mutable std::mutex               state_mu_;
     fc::pe::ModuleFingerprint        host_fingerprint_;

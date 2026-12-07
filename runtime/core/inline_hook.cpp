@@ -147,7 +147,7 @@ DecodedInsn decode_x64_insn(const uint8_t* p, size_t max_len) {
             res.len = i;
             return res;
         }
-        if (op2 == 0x1Fu || op2 == 0x10u || op2 == 0x11u || op2 == 0x28u || op2 == 0x29u ||
+        if (op2 == 0x1Eu || op2 == 0x1Fu || op2 == 0x10u || op2 == 0x11u || op2 == 0x28u || op2 == 0x29u ||
             op2 == 0x2Eu || op2 == 0x2Fu || (op2 >= 0x40u && op2 <= 0x4Fu) ||
             op2 == 0xAFu || op2 == 0xB6u || op2 == 0xB7u || op2 == 0xBEu || op2 == 0xBFu ||
             op2 == 0x57u || op2 == 0x58u || op2 == 0x59u || op2 == 0x5Cu || op2 == 0x5Eu ||
@@ -412,11 +412,12 @@ bool InlineHookManager::install(
         }
 
         const uint64_t hid = next_hook_id_++;
+        *out_trampoline = next_stub;
+        MemoryBarrier();
         target.chain.push_back(ChainEntry{hid, owner_mod_id, priority, detour_fn, next_stub, next_slot});
         relink_target_locked(target);
 
         hook_to_target_[hid] = target_va;
-        *out_trampoline = next_stub;
         out_hook_id = hid;
         return true;
     }
@@ -526,8 +527,18 @@ bool InlineHookManager::install(
     std::memcpy(mt.patch_bytes + 1, &jmp_rel32, sizeof(jmp_rel32));
     for (size_t k = 5u; k < stolen; ++k) mt.patch_bytes[k] = 0x90u;
 
+    const uint64_t hid = next_hook_id_++;
+    mt.chain.push_back(ChainEntry{hid, owner_mod_id, priority, detour_fn, next_stub, next_slot});
+    relink_target_locked(mt);
+
+    // Publish trampoline pointer BEFORE patching target_va so concurrent callers entering detour_fn
+    // immediately observe a valid next-hop pointer.
+    *out_trampoline = next_stub;
+    MemoryBarrier();
+
     DWORD old_prot = 0;
     if (!VirtualProtect(reinterpret_cast<LPVOID>(target_va), stolen, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        *out_trampoline = nullptr;
         out_err = "VirtualProtect failed on target_va";
         return false;
     }
@@ -536,13 +547,8 @@ bool InlineHookManager::install(
     DWORD dummy = 0;
     VirtualProtect(reinterpret_cast<LPVOID>(target_va), stolen, old_prot, &dummy);
 
-    const uint64_t hid = next_hook_id_++;
-    mt.chain.push_back(ChainEntry{hid, owner_mod_id, priority, detour_fn, next_stub, next_slot});
-    relink_target_locked(mt);
-
     targets_.emplace(target_va, std::move(mt));
     hook_to_target_[hid] = target_va;
-    *out_trampoline = next_stub;
     out_hook_id = hid;
     return true;
 }

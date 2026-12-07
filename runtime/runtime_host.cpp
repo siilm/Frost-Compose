@@ -2,6 +2,7 @@
 
 #include "core/json_mini.hpp"
 #include "core/log.hpp"
+#include "core/memory.hpp"
 #include "core/pattern_scanner.hpp"
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -223,6 +225,7 @@ FcResult host_set_mod_runtime_state(const char* mod_id, uint32_t state, const ch
 }
 
 using Ws2ConnectFn = int (WINAPI*)(uintptr_t s, const void* name, int namelen);
+using LoadLibraryExWFn = HMODULE (WINAPI*)(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags);
 using LsxInitFn = int (__cdecl*)();
 
 struct SockAddrInCompat {
@@ -236,11 +239,56 @@ constexpr uint16_t bswap16_const(uint16_t v) noexcept {
     return static_cast<uint16_t>((v >> 8) | (v << 8));
 }
 
-std::atomic<uintptr_t> g_orig_ws2_connect{0};
-std::atomic<bool>      g_lsx_redirect_ready{false};
+void* volatile    g_orig_ws2_connect{nullptr};
+std::atomic<bool> g_lsx_redirect_ready{false};
+
+void* volatile    g_orig_load_library_ex_w{nullptr};
+std::atomic<bool> g_lsx_path_redirect_ready{false};
+wchar_t           g_lsx_canonical_path[MAX_PATH * 4]{};
+
+bool is_lsx_dll_path_w(LPCWSTR path) noexcept {
+    if (!path || !path[0]) return false;
+    const size_t len = std::wcslen(path);
+    constexpr wchar_t kTarget[] = L"2042LSX.dll";
+    constexpr size_t kTargetLen = 11u;
+    if (len < kTargetLen) return false;
+    if (len > kTargetLen) {
+        const wchar_t prev = path[len - kTargetLen - 1u];
+        if (prev != L'\\' && prev != L'/') return false;
+    }
+    return _wcsicmp(path + (len - kTargetLen), kTarget) == 0;
+}
+
+HMODULE WINAPI lsx_load_library_ex_w_detour(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
+    void* raw_orig = InterlockedCompareExchangePointer(&g_orig_load_library_ex_w, nullptr, nullptr);
+    auto orig = reinterpret_cast<LoadLibraryExWFn>(reinterpret_cast<uintptr_t>(raw_orig));
+    if (!orig) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return nullptr;
+    }
+
+    if (g_lsx_path_redirect_ready.load(std::memory_order_acquire) &&
+        hFile == nullptr &&
+        is_lsx_dll_path_w(lpLibFileName) &&
+        _wcsicmp(lpLibFileName, g_lsx_canonical_path) != 0 &&
+        GetFileAttributesW(lpLibFileName) == INVALID_FILE_ATTRIBUTES) {
+        HMODULE redirected = orig(g_lsx_canonical_path, hFile, dwFlags);
+        static std::atomic<bool> logged_once{false};
+        if (!logged_once.exchange(true, std::memory_order_acq_rel)) {
+            fc::log::info("runtime", "redirected isolated 2042LSX.dll lookup to game directory", {
+                {"requested", fc::pe::wide_to_utf8(lpLibFileName)},
+                {"resolved", fc::pe::wide_to_utf8(g_lsx_canonical_path)},
+                {"ok", redirected ? "true" : "false"}
+            });
+        }
+        return redirected;
+    }
+    return orig(lpLibFileName, hFile, dwFlags);
+}
 
 int WINAPI lsx_connect_detour(uintptr_t s, const void* name, int namelen) {
-    auto orig = reinterpret_cast<Ws2ConnectFn>(g_orig_ws2_connect.load(std::memory_order_acquire));
+    void* raw_orig = InterlockedCompareExchangePointer(&g_orig_ws2_connect, nullptr, nullptr);
+    auto orig = reinterpret_cast<Ws2ConnectFn>(reinterpret_cast<uintptr_t>(raw_orig));
     if (!orig) return -1;
 
     if (g_lsx_redirect_ready.load(std::memory_order_acquire) &&
@@ -257,68 +305,6 @@ int WINAPI lsx_connect_detour(uintptr_t s, const void* name, int namelen) {
         }
     }
     return orig(s, name, namelen);
-}
-
-size_t decode_prologue_insn_len(const uint8_t* p) noexcept {
-    if (p[0] >= 0x50u && p[0] <= 0x57u) return 1;
-    if (p[0] >= 0x40u && p[0] <= 0x4Fu) {
-        const uint8_t op = p[1];
-        if (op >= 0x50u && op <= 0x57u) return 2;
-        if (op == 0x83u && p[2] == 0xECu) return 4; // sub rsp, imm8
-        if (op == 0x81u && p[2] == 0xECu) return 7; // sub rsp, imm32
-        if (op == 0x89u || op == 0x8Bu) {
-            const uint8_t modrm = p[2];
-            const uint8_t mod = (modrm >> 6) & 0x3u;
-            const uint8_t rm = modrm & 0x7u;
-            if (mod == 3u) return 3;
-            if (mod == 1u) return (rm == 4u) ? 5u : 4u;
-            if (mod == 2u) return (rm == 4u) ? 8u : 7u;
-        }
-    }
-    return 0;
-}
-
-void* alloc_near_exec_page(uintptr_t anchor) noexcept {
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    const uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000u;
-    const uintptr_t min_addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
-    const uintptr_t max_addr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
-    const uintptr_t max_delta = 0x70000000ull; // +/- 1.75 GB safe rel32 window
-
-    const uintptr_t low = (anchor > min_addr + max_delta) ? ((anchor - max_delta) & ~(gran - 1)) : min_addr;
-    const uintptr_t high = (anchor + max_delta < max_addr) ? (anchor + max_delta) : max_addr;
-
-    for (uintptr_t cur = (anchor & ~(gran - 1)); cur >= low; ) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) break;
-        if (mbi.State == MEM_FREE && mbi.RegionSize >= 4096u) {
-            const uintptr_t cand = (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + gran - 1) & ~(gran - 1);
-            if (cand >= low && cand + 4096u <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) {
-                if (void* mem = VirtualAlloc(reinterpret_cast<LPVOID>(cand), 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)) {
-                    return mem;
-                }
-            }
-        }
-        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-        if (base < gran || base <= low) break;
-        cur = base - gran;
-    }
-
-    for (uintptr_t cur = (anchor & ~(gran - 1)) + gran; cur < high; ) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) break;
-        if (mbi.State == MEM_FREE && mbi.RegionSize >= 4096u) {
-            const uintptr_t cand = (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + gran - 1) & ~(gran - 1);
-            if (cand < high && cand + 4096u <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) {
-                if (void* mem = VirtualAlloc(reinterpret_cast<LPVOID>(cand), 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)) {
-                    return mem;
-                }
-            }
-        }
-        cur = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    }
-    return nullptr;
 }
 
 bool has_external_lsx_bootstrap_env() {
@@ -441,7 +427,39 @@ void RuntimeHost::initialize_worker() {
     });
 
     fc::pe::ModuleFingerprint fp{};
-    if (fc::pe::inspect_module(GetModuleHandleW(nullptr), fp, true)) {
+    const bool has_pe_meta = fc::pe::inspect_module(GetModuleHandleW(nullptr), fp, false);
+    if (has_pe_meta) {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        host_fingerprint_ = fp;
+        resource_registry_.set_host_image_bounds(host_fingerprint_.image_base, host_fingerprint_.size_of_image);
+    }
+
+    init_host_api();
+
+    const bool is_bf1_offline = (to_lower_ascii(fp.module_name) == "bf1offline.exe");
+    const bool has_relaunch_bootstrap = is_bf1_offline && has_active_capability("bf1.bootstrap.relaunch");
+
+    // If BF1OFFLINE.exe was launched fresh with a self-relaunching bootstrap mod enabled and has not
+    // yet spawned its bootstrapped child process, let the early mod spawn the child immediately WITHOUT
+    // opening IPC or hashing 208MB on disk in this transient parent process.
+    if (has_relaunch_bootstrap && !is_bf1_bootstrapped_env()) {
+        fc::log::info("runtime", "transient bootstrapper parent detected; handing off child relaunch to early mod");
+        load_manifest_mods_for_stage("early");
+        return;
+    }
+
+    // Initialize built-in offline Origin/LSX bootstrap IMMEDIATELY (before hashing 208MB on disk and
+    // before waiting for host unpack) so EA dbdata.dll never stalls waiting on 127.0.0.1:3215/3216.
+    // All "early" mods (including relaunch-capable mods in the child process) still load strictly AFTER
+    // host unpack completes so their decrypted-image hooks (e.g. Sparta/Blaze) never scan packed bytes.
+    if (is_bf1_offline && (has_relaunch_bootstrap || !has_external_lsx_bootstrap_env())) {
+        ensure_offline_lsx_bootstrap(/*ignore_external_env=*/has_relaunch_bootstrap);
+    }
+
+    if (has_pe_meta) {
+        if (!fp.file_path_utf8.empty()) {
+            fc::pe::compute_file_sha256(fc::pe::utf8_to_wide(fp.file_path_utf8), fp.sha256_hex, &fp.file_size);
+        }
         char stamp_hex[16]{};
         std::snprintf(stamp_hex, sizeof(stamp_hex), "0x%08X", fp.time_date_stamp);
         char base_hex[32]{};
@@ -455,37 +473,10 @@ void RuntimeHost::initialize_worker() {
             {"sections", std::to_string(fp.sections.size())}
         });
         std::lock_guard<std::mutex> lk(state_mu_);
-        host_fingerprint_ = std::move(fp);
-        resource_registry_.set_host_image_bounds(host_fingerprint_.image_base, host_fingerprint_.size_of_image);
+        host_fingerprint_ = fp;
     }
 
-    init_host_api();
-
-    fc::pe::ModuleFingerprint fp_copy;
-    {
-        std::lock_guard<std::mutex> lk(state_mu_);
-        fp_copy = host_fingerprint_;
-    }
-
-    const bool is_bf1_offline = (to_lower_ascii(fp_copy.module_name) == "bf1offline.exe");
-    const bool has_relaunch_bootstrap = is_bf1_offline && has_active_capability("bf1.bootstrap.relaunch");
-
-    // If BF1OFFLINE.exe was launched fresh with a self-relaunching bootstrap mod enabled and has not
-    // yet spawned its bootstrapped child process, let the early mod spawn the child immediately WITHOUT
-    // opening IPC in this transient parent process (avoids false IPC connect->disconnect in desktop console).
-    if (has_relaunch_bootstrap && !is_bf1_bootstrapped_env()) {
-        fc::log::info("runtime", "transient bootstrapper parent detected; handing off child relaunch to early mod");
-        load_manifest_mods_for_stage("early");
-        return;
-    }
-
-    // If no self-relaunching bootstrap mod is active and no external bootstrapper already owns LSX,
-    // initialize built-in offline Origin/LSX bootstrap immediately so EA dbdata.dll does not hang/crash
-    // waiting on 127.0.0.1:3215/3216. (Note: fc_launcher sets OriginSessionKey for pure offline mode,
-    // so do NOT gate this on OriginSessionKey / is_bf1_bootstrapped_env()!)
-    if (is_bf1_offline && !has_relaunch_bootstrap && !has_external_lsx_bootstrap_env()) {
-        ensure_offline_lsx_bootstrap();
-    }
+    fc::pe::ModuleFingerprint fp_copy = fp;
 
     // Start IPC immediately on the real game process so desktop console / CLI can query live status.
     register_ipc_methods();
@@ -494,8 +485,10 @@ void RuntimeHost::initialize_worker() {
     // M1/M2/M3: Wait silently until host executable code is unpacked in memory (when injected via --early).
     fc::scan::CompiledPattern unpack_probe{};
     if (fc::scan::parse_ida_pattern("48 8B 05 ? ? ? ? 48 85 C0 48 8D 48 08 75 03 49 8B CF E8", unpack_probe)) {
+        bool unpacked = false;
         for (int attempt = 0; attempt < 300 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
             if (!fc::scan::scan_module_exec(fp_copy, unpack_probe).empty()) {
+                unpacked = true;
                 if (attempt > 0) {
                     fc::log::info("runtime", "host executable unpacked in memory", {
                         {"waited_ms", std::to_string(attempt * 100)}
@@ -504,6 +497,9 @@ void RuntimeHost::initialize_worker() {
                 break;
             }
             Sleep(100);
+        }
+        if (!unpacked && !shutting_down_.load(std::memory_order_acquire)) {
+            fc::log::warn("runtime", "host executable unpack probe timed out after 30s; continuing initialization");
         }
     }
 
@@ -776,8 +772,8 @@ bool RuntimeHost::has_active_capability(std::string_view cap_key) {
     return false;
 }
 
-void RuntimeHost::ensure_offline_lsx_bootstrap() {
-    if (GetModuleHandleW(L"2042LSX.dll") != nullptr || has_external_lsx_bootstrap_env()) {
+void RuntimeHost::ensure_offline_lsx_bootstrap(bool ignore_external_env) {
+    if (GetModuleHandleW(L"2042LSX.dll") != nullptr || (!ignore_external_env && has_external_lsx_bootstrap_env())) {
         return;
     }
 
@@ -793,82 +789,61 @@ void RuntimeHost::ensure_offline_lsx_bootstrap() {
 
     std::error_code ec;
     if (!std::filesystem::exists(lsx_path, ec)) {
+        fc::log::warn("runtime", "2042LSX.dll not found in game directory; pure offline LSX bootstrap skipped", {
+            {"expected_path", fc::pe::wide_to_utf8(lsx_path.wstring())}
+        });
         return;
+    }
+
+    // Install reversible process-wide LoadLibraryExW redirect (covers both LoadLibraryW and
+    // LoadLibraryExW via kernelbase!LoadLibraryExW) so isolated mods under mods/<id>/ that look
+    // for 2042LSX.dll beside their own DLL transparently resolve to the Frost Compose offline
+    // datapack's canonical <game_dir>\2042LSX.dll without copying files into mods/ or <game_dir>.
+    const std::wstring lsx_wstr = lsx_path.wstring();
+    if (lsx_load_library_hook_id_ == 0 && lsx_wstr.size() + 1u < std::size(g_lsx_canonical_path)) {
+        std::wmemcpy(g_lsx_canonical_path, lsx_wstr.c_str(), lsx_wstr.size() + 1u);
+        HMODULE hKbase = GetModuleHandleW(L"kernelbase.dll");
+        if (!hKbase) hKbase = GetModuleHandleW(L"kernel32.dll");
+        FARPROC real_ll_ex_w = hKbase ? GetProcAddress(hKbase, "LoadLibraryExW") : nullptr;
+        if (real_ll_ex_w) {
+            uint64_t ll_hook_id = 0;
+            std::string ll_err;
+            if (inline_hooks_.install("fc_runtime",
+                                      reinterpret_cast<uintptr_t>(real_ll_ex_w),
+                                      reinterpret_cast<void*>(&lsx_load_library_ex_w_detour),
+                                      const_cast<void**>(&g_orig_load_library_ex_w),
+                                      nullptr, 0, -100, ll_hook_id, ll_err)) {
+                lsx_load_library_hook_id_ = ll_hook_id;
+                g_lsx_path_redirect_ready.store(true, std::memory_order_release);
+            } else {
+                fc::log::warn("runtime", "failed to hook LoadLibraryExW for offline 2042LSX.dll redirect", {
+                    {"err", ll_err}
+                });
+            }
+        }
     }
 
     HMODULE hWs2 = LoadLibraryW(L"ws2_32.dll");
     FARPROC real_connect = hWs2 ? GetProcAddress(hWs2, "connect") : nullptr;
     if (!real_connect) {
+        restore_offline_lsx_iat();
+        fc::log::warn("runtime", "failed to resolve ws2_32!connect for pure offline LSX bootstrap");
         return;
     }
 
-    // Install reversible process-wide prologue hook on ws2_32!connect so BOTH dbdata.dll AND
-    // BF1OFFLINE.exe's internal Frostbite LSX client (127.0.0.1:3215/3216) redirect to 2042LSX (30721).
+    // Install reversible process-wide inline hook on ws2_32!connect via InlineHookManager so BOTH
+    // dbdata.dll AND BF1OFFLINE.exe's internal LSX client (127.0.0.1:3215/3216) redirect to 2042LSX (30721).
+    // Pass &g_orig_ws2_connect directly so InlineHookManager publishes it BEFORE patching ws2_32!connect.
     const uintptr_t target = reinterpret_cast<uintptr_t>(real_connect);
-    const auto* code = reinterpret_cast<const uint8_t*>(target);
-    size_t stolen = 0;
-    while (stolen < 5u && stolen < sizeof(lsx_connect_orig_bytes_)) {
-        const size_t n = decode_prologue_insn_len(code + stolen);
-        if (n == 0 || stolen + n > sizeof(lsx_connect_orig_bytes_)) {
-            stolen = 0;
-            break;
-        }
-        stolen += n;
-    }
-
-    if (stolen >= 5u) {
-        void* page = alloc_near_exec_page(target);
-        if (page) {
-            auto* tramp = static_cast<uint8_t*>(page);
-            std::memcpy(lsx_connect_orig_bytes_, code, stolen);
-            std::memcpy(tramp, code, stolen);
-
-            // Jump back from trampoline[stolen] -> target + stolen
-            tramp[stolen + 0] = 0xFFu;
-            tramp[stolen + 1] = 0x25u;
-            std::memset(tramp + stolen + 2, 0, 4);
-            const uint64_t resume_va = static_cast<uint64_t>(target + stolen);
-            std::memcpy(tramp + stolen + 6, &resume_va, sizeof(resume_va));
-
-            // Relay stub at trampoline[32] -> &lsx_connect_detour
-            uint8_t* relay = tramp + 32;
-            relay[0] = 0xFFu;
-            relay[1] = 0x25u;
-            std::memset(relay + 2, 0, 4);
-            const uint64_t detour_va = reinterpret_cast<uint64_t>(&lsx_connect_detour);
-            std::memcpy(relay + 6, &detour_va, sizeof(detour_va));
-
-            DWORD old_tramp_prot = 0;
-            VirtualProtect(page, 4096u, PAGE_EXECUTE_READ, &old_tramp_prot);
-            FlushInstructionCache(GetCurrentProcess(), page, 64u);
-
-            g_orig_ws2_connect.store(reinterpret_cast<uintptr_t>(tramp), std::memory_order_release);
-
-            const intptr_t disp = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(relay)) -
-                                  static_cast<intptr_t>(target + 5u);
-            if (disp >= INT32_MIN && disp <= INT32_MAX) {
-                DWORD old_code_prot = 0;
-                if (VirtualProtect(reinterpret_cast<LPVOID>(target), stolen, PAGE_EXECUTE_READWRITE, &old_code_prot)) {
-                    uint8_t patch[16]{};
-                    patch[0] = 0xE9u;
-                    const int32_t rel32 = static_cast<int32_t>(disp);
-                    std::memcpy(patch + 1, &rel32, sizeof(rel32));
-                    for (size_t k = 5; k < stolen; ++k) patch[k] = 0x90u;
-                    std::memcpy(reinterpret_cast<void*>(target), patch, stolen);
-                    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(target), stolen);
-                    DWORD dummy = 0;
-                    VirtualProtect(reinterpret_cast<LPVOID>(target), stolen, old_code_prot, &dummy);
-
-                    lsx_connect_target_ = target;
-                    lsx_connect_trampoline_ = page;
-                    lsx_connect_stolen_len_ = stolen;
-                } else {
-                    VirtualFree(page, 0, MEM_RELEASE);
-                }
-            } else {
-                VirtualFree(page, 0, MEM_RELEASE);
-            }
-        }
+    uint64_t hook_id = 0;
+    std::string hook_err;
+    if (inline_hooks_.install("fc_runtime", target, reinterpret_cast<void*>(&lsx_connect_detour),
+                              const_cast<void**>(&g_orig_ws2_connect), nullptr, 0, -100, hook_id, hook_err)) {
+        lsx_connect_hook_id_ = hook_id;
+    } else {
+        fc::log::warn("runtime", "failed to hook ws2_32!connect for pure offline LSX bootstrap", {
+            {"err", hook_err}
+        });
     }
 
     HMODULE hLsx = LoadLibraryExW(lsx_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -891,7 +866,8 @@ void RuntimeHost::ensure_offline_lsx_bootstrap() {
     if (rc == 0) {
         g_lsx_redirect_ready.store(true, std::memory_order_release);
         fc::log::info("runtime", "offline Origin/LSX bootstrap active (pure FC offline mode)", {
-            {"ws2_hooked", lsx_connect_target_ != 0 ? "true" : "false"}
+            {"ws2_hooked", lsx_connect_hook_id_ != 0 ? "true" : "false"},
+            {"lsx_loader_redirect", lsx_load_library_hook_id_ != 0 ? "true" : "false"}
         });
     } else {
         restore_offline_lsx_iat();
@@ -901,22 +877,17 @@ void RuntimeHost::ensure_offline_lsx_bootstrap() {
 
 void RuntimeHost::restore_offline_lsx_iat() {
     g_lsx_redirect_ready.store(false, std::memory_order_release);
-    if (lsx_connect_target_ != 0 && lsx_connect_stolen_len_ > 0) {
-        DWORD old_prot = 0;
-        if (VirtualProtect(reinterpret_cast<LPVOID>(lsx_connect_target_), lsx_connect_stolen_len_,
-                           PAGE_EXECUTE_READWRITE, &old_prot)) {
-            std::memcpy(reinterpret_cast<void*>(lsx_connect_target_),
-                        lsx_connect_orig_bytes_, lsx_connect_stolen_len_);
-            FlushInstructionCache(GetCurrentProcess(),
-                                  reinterpret_cast<LPCVOID>(lsx_connect_target_),
-                                  lsx_connect_stolen_len_);
-            DWORD dummy = 0;
-            VirtualProtect(reinterpret_cast<LPVOID>(lsx_connect_target_), lsx_connect_stolen_len_,
-                           old_prot, &dummy);
-        }
-        lsx_connect_target_ = 0;
-        lsx_connect_stolen_len_ = 0;
+    g_lsx_path_redirect_ready.store(false, std::memory_order_release);
+    if (lsx_connect_hook_id_ != 0) {
+        inline_hooks_.uninstall(lsx_connect_hook_id_);
+        lsx_connect_hook_id_ = 0;
     }
+    if (lsx_load_library_hook_id_ != 0) {
+        inline_hooks_.uninstall(lsx_load_library_hook_id_);
+        lsx_load_library_hook_id_ = 0;
+    }
+    InterlockedExchangePointer(&g_orig_ws2_connect, nullptr);
+    InterlockedExchangePointer(&g_orig_load_library_ex_w, nullptr);
 }
 
 void RuntimeHost::ensure_mod_resolution_plan() {
@@ -1188,6 +1159,15 @@ void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) 
         std::lock_guard<std::mutex> lk(mods_mu_);
         for (const auto& id : mod_resolution_.load_order) {
             const std::string low_id = to_lower_ascii(id);
+            bool already_loaded = false;
+            for (const auto& lm : loaded_mods_) {
+                if (to_lower_ascii(lm.manifest_id) == low_id) {
+                    already_loaded = true;
+                    break;
+                }
+            }
+            if (already_loaded) continue;
+
             const auto* st = static_cast<const fc::conflict::ResolvedModState*>(nullptr);
             for (const auto& m : mod_resolution_.mods) {
                 if (to_lower_ascii(m.id) == low_id) {
@@ -2423,6 +2403,7 @@ void RuntimeHost::shutdown_internal() {
     }
 
     // 2. Unhook engine hooks & centralized mod inline hooks before FreeLibrary.
+    restore_offline_lsx_iat();
     camera_controller_.shutdown();
     inline_hooks_.shutdown();
     resource_registry_.clear();
@@ -2434,8 +2415,6 @@ void RuntimeHost::shutdown_internal() {
             fc::log::info("modhost", "unloaded C-ABI mod on shutdown", {{"name", it->name}});
         }
     }
-
-    restore_offline_lsx_iat();
     asset_composer_.shutdown();
     world_composer_.shutdown();
     world_service_.shutdown();

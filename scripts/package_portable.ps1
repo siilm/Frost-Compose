@@ -23,14 +23,15 @@ if ([string]::IsNullOrWhiteSpace($OutZip)) {
 
 $LauncherEx = Join-Path $RepoRoot "build\fc_launcher.exe"
 $RuntimeDll = Join-Path $RepoRoot "build\fc_runtime.dll"
-$PublishTmp = $null
+$AppProj = Join-Path $RepoRoot "app\FrostCompose.App\FrostCompose.App.csproj"
+if (-not (Test-Path $AppProj)) {
+    throw "App project not found: $AppProj"
+}
+
+$PublishTmp = Join-Path $RepoRoot ("dist\.publish_tmp_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+New-Item -ItemType Directory -Force -Path $PublishTmp | Out-Null
 
 if ($SelfContained) {
-    $AppProj = Join-Path $RepoRoot "app\FrostCompose.App\FrostCompose.App.csproj"
-    if (-not (Test-Path $AppProj)) {
-        throw "App project not found: $AppProj"
-    }
-    $PublishTmp = Join-Path $env:TEMP ("fc_publish_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
     Write-Host "[package_portable] Publishing self-contained win-x64 app..." -ForegroundColor Cyan
     $pubArgs = @(
         "publish", $AppProj,
@@ -40,20 +41,30 @@ if ($SelfContained) {
         "-p:Platform=x64",
         "-p:PublishTrimmed=false",
         "-p:PublishSingleFile=false",
+        "-p:SatelliteResourceLanguages=zh-Hans%3Bzh-Hant%3Ben",
         "-o", $PublishTmp,
         "--nologo"
     )
-    if (-not [string]::IsNullOrWhiteSpace($Version)) {
-        $pubArgs += "-p:Version=$Version"
-    }
-    & dotnet @pubArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "dotnet publish (self-contained) failed with exit code $LASTEXITCODE"
-    }
-    $AppBinDir = $PublishTmp
 } else {
-    $AppBinDir = Join-Path $RepoRoot "app\FrostCompose.App\bin\x64\$Configuration\net10.0-windows"
+    Write-Host "[package_portable] Publishing framework-dependent app..." -ForegroundColor Cyan
+    $pubArgs = @(
+        "publish", $AppProj,
+        "-c", $Configuration,
+        "--no-self-contained",
+        "-p:Platform=x64",
+        "-o", $PublishTmp,
+        "--nologo"
+    )
 }
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    $pubArgs += "-p:Version=$Version"
+}
+& dotnet @pubArgs
+if ($LASTEXITCODE -ne 0) {
+    if (Test-Path $PublishTmp) { Remove-Item -Path $PublishTmp -Recurse -Force -ErrorAction SilentlyContinue }
+    throw "dotnet publish failed with exit code $LASTEXITCODE"
+}
+$AppBinDir = (Resolve-Path -LiteralPath $PublishTmp).ProviderPath.TrimEnd('\', '/')
 
 try {
 foreach ($req in @($LauncherEx, $RuntimeDll, (Join-Path $AppBinDir "FrostCompose.exe"))) {
@@ -79,14 +90,19 @@ foreach ($d in @($OutDir, $BinDir, $ModsDir, $DatapackDir, $BackupsDir, $StateDi
 }
 
 # 1. Copy WPF desktop app files recursively (exclude PDB debug symbols)
+$AppBinPrefix = $AppBinDir + [System.IO.Path]::DirectorySeparatorChar
 Get-ChildItem -Path $AppBinDir -Recurse -File | Where-Object { $_.Extension -ne ".pdb" } | ForEach-Object {
-    $rel = $_.FullName.Substring($AppBinDir.Length).TrimStart('\', '/')
+    $full = $_.FullName
+    if (-not $full.StartsWith($AppBinPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Unexpected file path outside publish dir: $full (base=$AppBinPrefix)"
+    }
+    $rel = $full.Substring($AppBinPrefix.Length).TrimStart('\', '/')
     $dest = Join-Path $OutDir $rel
     $destParent = Split-Path -Parent $dest
     if (-not (Test-Path $destParent)) {
         New-Item -ItemType Directory -Force -Path $destParent | Out-Null
     }
-    Copy-Item -Path $_.FullName -Destination $dest -Force
+    Copy-Item -Path $full -Destination $dest -Force
 }
 
 # 2. Copy native C++ launcher & runtime into bin/

@@ -105,9 +105,26 @@ bool is_process_alive(DWORD pid) {
     return alive;
 }
 
-HMODULE find_remote_module(DWORD pid, const std::wstring& dll_filename) {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-    if (snap == INVALID_HANDLE_VALUE) return nullptr;
+HMODULE find_remote_module(DWORD pid, const std::wstring& dll_filename, DWORD* out_last_err = nullptr) {
+    if (out_last_err) *out_last_err = ERROR_SUCCESS;
+    HANDLE snap = INVALID_HANDLE_VALUE;
+    DWORD last_err = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        if (snap != INVALID_HANDLE_VALUE) {
+            last_err = ERROR_SUCCESS;
+            break;
+        }
+        last_err = GetLastError();
+        if (last_err != ERROR_BAD_LENGTH && last_err != ERROR_PARTIAL_COPY) {
+            break;
+        }
+        Sleep(10);
+    }
+    if (snap == INVALID_HANDLE_VALUE) {
+        if (out_last_err) *out_last_err = last_err;
+        return nullptr;
+    }
 
     MODULEENTRY32W me{};
     me.dwSize = sizeof(me);
@@ -122,6 +139,17 @@ HMODULE find_remote_module(DWORD pid, const std::wstring& dll_filename) {
     }
     CloseHandle(snap);
     return found;
+}
+
+bool get_process_exit_code_if_exited(DWORD pid, DWORD& out_exit_code) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    DWORD code = 0;
+    const bool ok = GetExitCodeProcess(h, &code) != FALSE;
+    CloseHandle(h);
+    if (!ok || code == STILL_ACTIVE) return false;
+    out_exit_code = code;
+    return true;
 }
 
 bool read_exact(HANDLE h, void* buf, uint32_t len) {
@@ -228,30 +256,68 @@ int cmd_attach(DWORD pid, const std::wstring& dll_path_in) {
         return 1;
     }
 
-    HANDLE hThread = CreateRemoteThread(
-        hProc, nullptr, 0,
-        reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<uintptr_t>(load_lib_w)),
-        remote_mem, 0, nullptr);
-    if (!hThread) {
-        std::cerr << "[ERROR] CreateRemoteThread failed (GetLastError=" << GetLastError() << ")\n";
-        VirtualFreeEx(hProc, remote_mem, 0, MEM_RELEASE);
-        CloseHandle(hProc);
-        return 1;
+    HMODULE loaded = nullptr;
+    DWORD remote_rc = 0;
+    DWORD snap_err = ERROR_SUCCESS;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0) {
+            Sleep(50);
+            loaded = find_remote_module(pid, dll_name, &snap_err);
+            if (loaded) break;
+        }
+
+        HANDLE hThread = CreateRemoteThread(
+            hProc, nullptr, 0,
+            reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<uintptr_t>(load_lib_w)),
+            remote_mem, 0, nullptr);
+        if (!hThread) {
+            std::cerr << "[ERROR] CreateRemoteThread failed (GetLastError=" << GetLastError() << ")\n";
+            VirtualFreeEx(hProc, remote_mem, 0, MEM_RELEASE);
+            CloseHandle(hProc);
+            return 1;
+        }
+
+        const DWORD wait_rc = WaitForSingleObject(hThread, 10000);
+        remote_rc = 0;
+        if (wait_rc == WAIT_OBJECT_0) {
+            GetExitCodeThread(hThread, &remote_rc);
+        }
+        CloseHandle(hThread);
+
+        if (wait_rc != WAIT_OBJECT_0) {
+            VirtualFreeEx(hProc, remote_mem, 0, MEM_RELEASE);
+            CloseHandle(hProc);
+            std::cerr << "[ERROR] Timed out waiting for remote LoadLibraryW in PID " << pid << "\n";
+            return 1;
+        }
+
+        for (int poll = 0; poll < 4; ++poll) {
+            loaded = find_remote_module(pid, dll_name, &snap_err);
+            if (loaded || !is_process_alive(pid)) break;
+            Sleep(15);
+        }
+        if (loaded || !is_process_alive(pid) || remote_rc != 0) {
+            break;
+        }
     }
 
-    const DWORD wait_rc = WaitForSingleObject(hThread, 10000);
-    CloseHandle(hThread);
     VirtualFreeEx(hProc, remote_mem, 0, MEM_RELEASE);
     CloseHandle(hProc);
 
-    if (wait_rc != WAIT_OBJECT_0) {
-        std::cerr << "[ERROR] Timed out waiting for remote LoadLibraryW\n";
-        return 1;
-    }
-
-    HMODULE loaded = find_remote_module(pid, dll_name);
     if (!loaded) {
-        std::cerr << "[ERROR] Remote LoadLibraryW returned but module is not present in PID " << pid << "\n";
+        DWORD proc_exit = 0;
+        if (get_process_exit_code_if_exited(pid, proc_exit)) {
+            std::cerr << "[ERROR] Target PID " << pid << " exited during LoadLibraryW (exit_code=0x"
+                      << std::hex << proc_exit << std::dec << ")\n";
+        } else if (remote_rc == 0) {
+            std::cerr << "[ERROR] Remote LoadLibraryW returned NULL in PID " << pid
+                      << " (blocked by antivirus/security software, loader lock, or missing dependency)\n";
+        } else {
+            std::cerr << "[ERROR] Remote LoadLibraryW returned 0x" << std::hex << remote_rc << std::dec
+                      << " but module is not present in PID " << pid
+                      << " (snapshot_err=" << snap_err << ")\n";
+        }
         return 1;
     }
 
@@ -500,8 +566,16 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
     const std::wstring exe_name = p.filename().wstring();
     const bool is_bf1_offline = iequals_w(exe_name, L"BF1OFFLINE.exe");
     const bool has_relaunch_bootstrap = is_bf1_offline && plan_has_active_capability(plan, "bf1.bootstrap.relaunch");
-    if (is_bf1_offline && !has_relaunch_bootstrap) {
-        ensure_offline_origin_env_defaults();
+    if (is_bf1_offline) {
+        // Intel 10th-14th gen CPUs require OPENSSL_ia32cap workaround for BF1's legacy OpenSSL in dbdata.dll
+        // regardless of whether a relaunch bootstrap mod handles Origin/LSX env setup.
+        wchar_t ossl_buf[64]{};
+        if (GetEnvironmentVariableW(L"OPENSSL_ia32cap", ossl_buf, static_cast<DWORD>(std::size(ossl_buf))) == 0) {
+            SetEnvironmentVariableW(L"OPENSSL_ia32cap", L"~0x200000200000000");
+        }
+        if (!has_relaunch_bootstrap) {
+            ensure_offline_origin_env_defaults();
+        }
     }
 
     std::wstring cmdline = L"\"" + exe_path + L"\"";
@@ -535,7 +609,7 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
     if (early || delay_ms == 0) {
         std::cout << "[INFO] Launched PID " << pid << " (early attach mode, waiting for kernel32.dll)...\n";
         for (int i = 0; i < 2500; ++i) {
-            if (find_remote_module(pid, L"kernel32.dll") != nullptr) {
+            if (find_remote_module(pid, L"kernel32.dll") != nullptr || !is_process_alive(pid)) {
                 break;
             }
             Sleep(2);
@@ -562,12 +636,29 @@ int cmd_launch(const std::wstring& exe_path, const std::wstring& extra_args, con
         if (child_pid != 0) {
             std::cout << "[INFO] Detected relaunched child PID " << child_pid
                       << " (parent " << pid << "), waiting for kernel32.dll...\n";
+            bool k32_ready = false;
             for (int k = 0; k < 500; ++k) {
                 if (find_remote_module(child_pid, L"kernel32.dll") != nullptr) {
+                    k32_ready = true;
+                    break;
+                }
+                if (!is_process_alive(child_pid)) {
                     break;
                 }
                 Sleep(10);
             }
+            if (!k32_ready) {
+                DWORD child_exit = 0;
+                if (get_process_exit_code_if_exited(child_pid, child_exit)) {
+                    std::cerr << "[ERROR] Relaunched child PID " << child_pid
+                              << " exited before initialization (exit_code=0x"
+                              << std::hex << child_exit << std::dec << ")\n";
+                } else {
+                    std::cerr << "[ERROR] Timed out waiting for kernel32.dll in child PID " << child_pid << "\n";
+                }
+                return 1;
+            }
+            Sleep(30);
             const int child_rc = cmd_attach(child_pid, dll_path);
             if (child_rc == 0) {
                 wait_for_ipc_ready(kDefaultPipe, 1500);

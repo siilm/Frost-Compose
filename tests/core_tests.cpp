@@ -851,6 +851,85 @@ void test_declarative_rules_extraction_and_conflict() {
     EXPECT_TRUE(shared_adds == 1);       // additive soldier part coexists cleanly
 }
 
+using TestLoadLibraryExWFn = HMODULE (WINAPI*)(LPCWSTR, HANDLE, DWORD);
+void* volatile g_test_orig_ll_ex_w = nullptr;
+std::atomic<int> g_test_ll_redirect_hits{0};
+
+HMODULE WINAPI test_ll_ex_w_detour(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
+    void* raw = InterlockedCompareExchangePointer(&g_test_orig_ll_ex_w, nullptr, nullptr);
+    auto orig = reinterpret_cast<TestLoadLibraryExWFn>(reinterpret_cast<uintptr_t>(raw));
+    if (lpLibFileName && wcsstr(lpLibFileName, L"__fc_synthetic_2042LSX_test__.dll") != nullptr) {
+        g_test_ll_redirect_hits.fetch_add(1, std::memory_order_acq_rel);
+        return orig(L"kernel32.dll", nullptr, 0);
+    }
+    return orig(lpLibFileName, hFile, dwFlags);
+}
+
+using TestWs2ConnectFn = int (WINAPI*)(uintptr_t, const void*, int);
+void* volatile g_test_orig_ws2_connect = nullptr;
+
+int WINAPI test_ws2_connect_detour(uintptr_t s, const void* name, int namelen) {
+    void* raw = InterlockedCompareExchangePointer(&g_test_orig_ws2_connect, nullptr, nullptr);
+    auto orig = reinterpret_cast<TestWs2ConnectFn>(reinterpret_cast<uintptr_t>(raw));
+    return orig(s, name, namelen);
+}
+
+void test_inline_hook_win32_loader_and_ws2_prologues() {
+    fc::core::InlineHookManager mgr;
+
+    HMODULE hKbase = GetModuleHandleW(L"kernelbase.dll");
+    if (!hKbase) hKbase = GetModuleHandleW(L"kernel32.dll");
+    FARPROC pLoadLibExW = hKbase ? GetProcAddress(hKbase, "LoadLibraryExW") : nullptr;
+    EXPECT_TRUE(pLoadLibExW != nullptr);
+
+    HMODULE hWs2 = LoadLibraryW(L"ws2_32.dll");
+    FARPROC pConnect = hWs2 ? GetProcAddress(hWs2, "connect") : nullptr;
+    EXPECT_TRUE(pConnect != nullptr);
+
+    uint8_t orig_ll_bytes[16]{};
+    uint8_t orig_ws2_bytes[16]{};
+    std::memcpy(orig_ll_bytes, reinterpret_cast<const void*>(pLoadLibExW), sizeof(orig_ll_bytes));
+    std::memcpy(orig_ws2_bytes, reinterpret_cast<const void*>(pConnect), sizeof(orig_ws2_bytes));
+
+    uint64_t ll_id = 0;
+    uint64_t ws2_id = 0;
+    std::string err;
+    g_test_ll_redirect_hits.store(0, std::memory_order_release);
+
+    EXPECT_TRUE(mgr.install("test_host", reinterpret_cast<uintptr_t>(pLoadLibExW),
+                            reinterpret_cast<void*>(&test_ll_ex_w_detour),
+                            const_cast<void**>(&g_test_orig_ll_ex_w),
+                            nullptr, 0, -100, ll_id, err));
+    EXPECT_TRUE(ll_id != 0);
+
+    EXPECT_TRUE(mgr.install("test_host", reinterpret_cast<uintptr_t>(pConnect),
+                            reinterpret_cast<void*>(&test_ws2_connect_detour),
+                            const_cast<void**>(&g_test_orig_ws2_connect),
+                            nullptr, 0, -100, ws2_id, err));
+    EXPECT_TRUE(ws2_id != 0);
+
+    // Call LoadLibraryExW with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1100)
+    // on a nonexistent path; detour should intercept and redirect cleanly.
+    HMODULE redirected = LoadLibraryExW(
+        L"Z:\\__fc_nonexistent_dir__\\__fc_synthetic_2042LSX_test__.dll",
+        nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    EXPECT_TRUE(redirected != nullptr);
+    EXPECT_TRUE(g_test_ll_redirect_hits.load(std::memory_order_acquire) == 1);
+    if (redirected) FreeLibrary(redirected);
+
+    // Also verify LoadLibraryW routes through kernelbase!LoadLibraryExW.
+    HMODULE redirected_w = LoadLibraryW(L"Z:\\__fc_nonexistent_dir__\\__fc_synthetic_2042LSX_test__.dll");
+    EXPECT_TRUE(redirected_w != nullptr);
+    EXPECT_TRUE(g_test_ll_redirect_hits.load(std::memory_order_acquire) == 2);
+    if (redirected_w) FreeLibrary(redirected_w);
+
+    EXPECT_TRUE(mgr.uninstall(ws2_id));
+    EXPECT_TRUE(mgr.uninstall(ll_id));
+    EXPECT_TRUE(std::memcmp(orig_ll_bytes, reinterpret_cast<const void*>(pLoadLibExW), sizeof(orig_ll_bytes)) == 0);
+    EXPECT_TRUE(std::memcmp(orig_ws2_bytes, reinterpret_cast<const void*>(pConnect), sizeof(orig_ws2_bytes)) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -870,7 +949,8 @@ int main() {
         {"conflict_solver_shared_vectors", test_conflict_solver_shared_vectors},
         {"inline_hook_chaining_and_audit", test_inline_hook_chaining_and_audit},
         {"resource_registry_arbitration_and_rollback", test_resource_registry_arbitration_and_rollback},
-        {"declarative_rules_extraction_and_conflict", test_declarative_rules_extraction_and_conflict}
+        {"declarative_rules_extraction_and_conflict", test_declarative_rules_extraction_and_conflict},
+        {"inline_hook_win32_loader_and_ws2_prologues", test_inline_hook_win32_loader_and_ws2_prologues}
     };
 
     for (const auto& c : cases) {

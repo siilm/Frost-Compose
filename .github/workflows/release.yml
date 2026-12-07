@@ -15,6 +15,10 @@ on:
         type: boolean
         required: false
         default: false
+      release_notes:
+        description: 'Optional custom release notes (overrides default template)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -37,7 +41,7 @@ jobs:
           $clean = if ($raw.StartsWith("v", [System.StringComparison]::OrdinalIgnoreCase)) { $raw.Substring(1) } else { $raw }
           if ([string]::IsNullOrWhiteSpace($clean)) { throw "Invalid version string" }
           $tag = "v$clean"
-          $isPre = if ($clean -match '-') { "true" } else { "false" }
+          $isPre = if ($clean -match '-(alpha|beta|rc|pre|dev)') { "true" } else { "false" }
           "version=$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -83,23 +87,39 @@ jobs:
 
       - name: Generate Release Notes
         shell: pwsh
+        env:
+          INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
           $v = "${{ steps.meta.outputs.version }}"
-          $notes = @(
-            "## Frost Compose v$v",
-            "",
-            "面向 **Battlefield 1 (Windows x64 / Frostbite 3)** 的通用、非破坏性、可组合模组框架与桌面启动控制台。",
-            "",
-            "### 发布包说明",
-            "- **``Frost Compose_$v.zip``**：常规轻量便携版（需已安装 [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0)）。",
-            "- **``Frost Compose_$v-full.zip``**：免运行时完整版（内含 .NET 10 x64 运行时，解压即用）。",
-            "- **``FrostCompose-ModSDK-$v.zip``**：模组开发者文档与配套 API（``fc_sdk.h`` C11 ABI v2、``FrostCompose.ModUI.Contracts``）。",
-            "- **``SHA256SUMS.txt``**：所有发布压缩包的 SHA-256 校验值。",
-            "",
-            "### 使用提示",
-            "1. 解压后运行 ``FrostCompose.exe``，首次启动将进入 **OOBE 引导向导**，可按需配置深浅主题并导入外部 ``fcdatapack`` 离线数据包。",
-            "2. 可通过控制台「安装 ``.fcmod``...」或拖放安装外部模组包，不修改游戏原始磁盘文件，也不依赖 ``dinput8.dll`` 代理劫持。"
-          ) -join "`n"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $customNotes = ""
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_NOTES)) {
+            $customNotes = $env:INPUT_RELEASE_NOTES.Trim()
+          } elseif ("${{ github.event_name }}" -eq "push") {
+            $objType = (git cat-file -t "refs/tags/$tag" 2>$null | Out-String).Trim()
+            if ($objType -eq "tag") {
+              $customNotes = (git for-each-ref --format="%(contents)" "refs/tags/$tag" 2>$null | Out-String).Trim()
+            }
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($customNotes)) {
+            $notes = $customNotes
+          } else {
+            $notes = @(
+              "## Frost Compose v$v",
+              "",
+              "面向 **Battlefield 1** 的通用、非破坏性、可组合模组框架与桌面启动控制台。",
+              "",
+              "### 发布包说明",
+              "- **``Frost Compose_$v.zip``**：常规轻量便携版（需已安装 [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0)）。",
+              "- **``Frost Compose_$v-full.zip``**：免运行时完整版（内含 .NET 10 x64 运行时，解压即用）。",
+              "- **``SHA256SUMS.txt``**：所有发布压缩包的 SHA-256 校验值。",
+              "",
+              "### 使用提示",
+              "1. 解压后运行 ``FrostCompose.exe``，并按照指示导入外部 ``fcdatapack`` 离线数据包。",
+              "2. 在侧栏中选择模组管理，并自行安装模组。"
+            ) -join "`n"
+          }
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText("dist\release_notes.md", $notes, $utf8NoBom)
 
