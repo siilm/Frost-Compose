@@ -678,6 +678,37 @@ await RunTestAsync("OfflineEnvironmentService Vanilla <-> Offline lifecycle & EA
         var qRes = env.QuarantineForeignFiles(steamBf1);
         Assert(qRes.Ok && !File.Exists(Path.Combine(steamBf1, "dinput8.dll")), "Quarantine must move foreign dinput8.dll out");
 
+        // Test newer EA App vanilla BF1 directory WITHOUT dbdata.dll (packed into EA App)
+        string eaNoDbRoot = Path.Combine(tmpRoot, "FrostComposeNoDb");
+        string eaNoDbBf1 = Path.Combine(tmpRoot, "EaAppNoDbBF1");
+        Directory.CreateDirectory(Path.Combine(eaNoDbBf1, "Data"));
+        Directory.CreateDirectory(Path.Combine(eaNoDbBf1, "Patch"));
+        Directory.CreateDirectory(Path.Combine(eaNoDbBf1, "Core"));
+        File.WriteAllBytes(Path.Combine(eaNoDbBf1, "bf1.exe"), "VANILLA_BF1_EXE"u8.ToArray());
+
+        var noDbReg = new MockOriginRegistry(OfflineEnvironmentService.DefaultEaDesktopClientPath);
+        var noDbEnv = new OfflineEnvironmentService(eaNoDbRoot, noDbReg, mockProc);
+        var noDbVanSnap = noDbEnv.InspectEnvironment(eaNoDbBf1);
+        Assert(noDbVanSnap.IsValidBf1Directory && noDbVanSnap.Mode == GameEnvironmentMode.Vanilla && noDbVanSnap.DbdataState == DbdataFileState.Missing,
+            $"Expected EA App Vanilla without dbdata.dll, got {noDbVanSnap.Mode}/{noDbVanSnap.DbdataState}");
+
+        Assert(noDbEnv.ImportDatapack(dpPath).Ok, "Datapack import for no-dbdata test failed");
+        var noDbToOff = noDbEnv.SwitchToOffline(eaNoDbBf1);
+        Assert(noDbToOff.Ok, $"SwitchToOffline without vanilla dbdata.dll failed: {noDbToOff.Message}");
+        Assert(File.Exists(Path.Combine(eaNoDbBf1, "dbdata.dll")), "Offline dbdata.dll must be deployed");
+        var noDbOffSnap = noDbEnv.InspectEnvironment(eaNoDbBf1);
+        Assert(noDbOffSnap.Mode == GameEnvironmentMode.OfflineReady && noDbOffSnap.CanLaunchOffline && noDbOffSnap.HasVanillaBackup,
+            $"Expected OfflineReady + valid backup state without vanilla dbdata.dll, got {noDbOffSnap.Mode}, backup={noDbOffSnap.HasVanillaBackup}");
+
+        var noDbToVan = noDbEnv.SwitchToVanilla(eaNoDbBf1);
+        Assert(noDbToVan.Ok, $"SwitchToVanilla without vanilla dbdata.dll failed: {noDbToVan.Message}");
+        Assert(!File.Exists(Path.Combine(eaNoDbBf1, "dbdata.dll")), "Offline dbdata.dll must be removed when vanilla originally had none");
+        Assert(!File.Exists(Path.Combine(eaNoDbBf1, "BF1OFFLINE.exe")) && !File.Exists(Path.Combine(eaNoDbBf1, "2042LSX.dll")),
+            "Offline exe/lsx must be removed when returning to vanilla");
+        Assert(noDbReg.ClientPath == OfflineEnvironmentService.DefaultEaDesktopClientPath, "Origin ClientPath must be restored");
+        var noDbRestoredSnap = noDbEnv.InspectEnvironment(eaNoDbBf1);
+        Assert(noDbRestoredSnap.Mode == GameEnvironmentMode.Vanilla, $"Expected Vanilla after restore, got {noDbRestoredSnap.Mode}");
+
         // Verify OOBE + Theme + Accent settings persistence & ThemeService color helpers
         env.SaveSettings(new LauncherSettings
         {

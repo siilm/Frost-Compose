@@ -105,6 +105,9 @@ public sealed class VanillaBackupManifest
 
     [JsonPropertyName("original_origin_client_path")]
     public string OriginalOriginClientPath { get; set; } = "";
+
+    [JsonIgnore]
+    public bool HasVanillaDbdata => VanillaDbdataSize > 0 && !string.IsNullOrWhiteSpace(VanillaDbdataSha256);
 }
 
 public sealed class LauncherSettings
@@ -511,6 +514,12 @@ public sealed class OfflineEnvironmentService
     {
         backup = LoadVanillaBackupManifest();
         if (backup is null) return false;
+        if (!backup.HasVanillaDbdata)
+        {
+            // Newer vanilla BF1 builds (e.g. EA App) no longer ship dbdata.dll on disk;
+            // a recorded backup manifest without dbdata.dll is still valid for restoring Origin registry.
+            return !string.IsNullOrWhiteSpace(backup.CreatedAt);
+        }
         string dbPath = Path.Combine(VanillaBackupDir, DbdataName);
         if (!File.Exists(dbPath)) return false;
         if (IsOfflineDbdataSha256(backup.VanillaDbdataSha256))
@@ -540,10 +549,17 @@ public sealed class OfflineEnvironmentService
         if (HasValidVanillaBackup(out var backup) && backup is not null)
         {
             snap.HasVanillaBackup = true;
-            string shortHash = backup.VanillaDbdataSha256.Length >= 10
-                ? backup.VanillaDbdataSha256[..10]
-                : backup.VanillaDbdataSha256;
-            snap.VanillaBackupSummary = $"已备份原版 dbdata.dll ({backup.VanillaDbdataSize:N0} B, {shortHash}...)";
+            if (backup.HasVanillaDbdata)
+            {
+                string shortHash = backup.VanillaDbdataSha256.Length >= 10
+                    ? backup.VanillaDbdataSha256[..10]
+                    : backup.VanillaDbdataSha256;
+                snap.VanillaBackupSummary = $"已备份原版 dbdata.dll ({backup.VanillaDbdataSize:N0} B, {shortHash}...)";
+            }
+            else
+            {
+                snap.VanillaBackupSummary = "已备份原版状态（当前原版无 dbdata.dll，已记录 Origin 注册表原值）";
+            }
         }
 
         if (string.IsNullOrWhiteSpace(snap.GameDirectory))
@@ -622,10 +638,12 @@ public sealed class OfflineEnvironmentService
                 snap.NextStepHint = "离线环境完整，可直接点击「启动并注入」开始游戏，或随时一键切回原版。";
             }
         }
-        else if (snap.DbdataState == DbdataFileState.Vanilla && !snap.HasOfflineExe && !snap.HasLsxDll)
+        else if ((snap.DbdataState == DbdataFileState.Vanilla || snap.DbdataState == DbdataFileState.Missing) && !snap.HasOfflineExe && !snap.HasLsxDll)
         {
             snap.Mode = GameEnvironmentMode.Vanilla;
-            snap.StatusSummary = $"纯净原版 ({snap.Storefront})";
+            snap.StatusSummary = snap.DbdataState == DbdataFileState.Vanilla
+                ? $"纯净原版 ({snap.Storefront})"
+                : $"纯净原版 ({snap.Storefront} · 无 dbdata.dll)";
             snap.NextStepHint = snap.IsDatapackImported
                 ? "步骤 3：点击「安装并切换至离线版」即可自动备份原版并接管运行。"
                 : "步骤 2：请先导入离线基础数据包 (.fcdatapack / 离线补丁压缩包)。";
@@ -878,31 +896,38 @@ public sealed class OfflineEnvironmentService
 
         if (HasValidVanillaBackup(out _))
         {
-            return new EnvOperationResult(true, "已存在有效的原版 dbdata.dll 与注册表备份");
+            return new EnvOperationResult(true, "已存在有效的原版环境与注册表备份");
         }
 
         string gameDb = Path.Combine(gameDir, DbdataName);
-        if (!File.Exists(gameDb))
-        {
-            return new EnvOperationResult(false, "游戏目录缺少 dbdata.dll，无法创建原版备份（请先通过 Steam / EA App 验证游戏完整性）");
-        }
-
-        string currentSha = ComputeSha256(gameDb);
-        if (IsOfflineDbdataSha256(currentSha))
-        {
-            return new EnvOperationResult(
-                false,
-                "当前游戏目录的 dbdata.dll 已经是离线版，无法作为原版备份（如需切回原版，请先在 Steam / EA App 验证一次游戏文件完整性以抓取原版 dbdata.dll）");
-        }
+        string backupDb = Path.Combine(VanillaBackupDir, DbdataName);
+        long dbSize = 0;
+        string verifySha = "";
 
         Directory.CreateDirectory(VanillaBackupDir);
-        string backupDb = Path.Combine(VanillaBackupDir, DbdataName);
-        File.Copy(gameDb, backupDb, overwrite: true);
 
-        string verifySha = ComputeSha256(backupDb);
-        if (!string.Equals(verifySha, currentSha, StringComparison.OrdinalIgnoreCase))
+        if (File.Exists(gameDb))
         {
-            return new EnvOperationResult(false, "原版 dbdata.dll 备份后哈希校验不一致，已中止");
+            string currentSha = ComputeSha256(gameDb);
+            if (IsOfflineDbdataSha256(currentSha))
+            {
+                return new EnvOperationResult(
+                    false,
+                    "当前游戏目录的 dbdata.dll 已经是离线版，无法作为原版备份（如需切回原版，请先在 Steam / EA App 验证一次游戏文件完整性以抓取原版 dbdata.dll）");
+            }
+
+            File.Copy(gameDb, backupDb, overwrite: true);
+
+            verifySha = ComputeSha256(backupDb);
+            if (!string.Equals(verifySha, currentSha, StringComparison.OrdinalIgnoreCase))
+            {
+                return new EnvOperationResult(false, "原版 dbdata.dll 备份后哈希校验不一致，已中止");
+            }
+            dbSize = new FileInfo(backupDb).Length;
+        }
+        else if (File.Exists(backupDb))
+        {
+            File.Delete(backupDb);
         }
 
         string curOriginPath = _registry.ReadOriginClientPath();
@@ -917,7 +942,7 @@ public sealed class OfflineEnvironmentService
             CreatedAt = DateTimeOffset.Now.ToString("O"),
             GameDirectory = gameDir,
             Storefront = DetectStorefront(gameDir),
-            VanillaDbdataSize = new FileInfo(backupDb).Length,
+            VanillaDbdataSize = dbSize,
             VanillaDbdataSha256 = verifySha,
             OriginalOriginClientPath = savedOriginPath
         };
@@ -926,7 +951,11 @@ public sealed class OfflineEnvironmentService
             JsonSerializer.Serialize(manifest, JsonOpts),
             new UTF8Encoding(false));
 
-        return new EnvOperationResult(true, $"已备份原版 dbdata.dll（{manifest.VanillaDbdataSize:N0} B）与 Origin 注册表原值");
+        return new EnvOperationResult(
+            true,
+            dbSize > 0
+                ? $"已备份原版 dbdata.dll（{manifest.VanillaDbdataSize:N0} B）与 Origin 注册表原值"
+                : "已备份原版状态（当前原版无 dbdata.dll，已记录 Origin 注册表原值）");
     }
 
     public Task<EnvOperationResult> SwitchToOfflineAsync(string gameDir, CancellationToken ct = default)
@@ -1043,7 +1072,7 @@ public sealed class OfflineEnvironmentService
         {
             return new EnvOperationResult(
                 false,
-                "未找到原版 dbdata.dll 备份，无法自动恢复原版；请先在 Steam / EA App 中运行「验证游戏文件完整性」恢复原版。");
+                "未找到原版备份记录，无法自动恢复原版；请先在 Steam / EA App 中运行「验证游戏文件完整性」恢复原版。");
         }
 
         var warnings = new List<string>();
@@ -1062,14 +1091,21 @@ public sealed class OfflineEnvironmentService
             }
         }
 
-        // 3. Restore vanilla dbdata.dll and verify SHA-256
+        // 3. Restore vanilla dbdata.dll if vanilla originally had one; otherwise remove deployed offline dbdata.dll
         string backupDb = Path.Combine(VanillaBackupDir, DbdataName);
         string gameDb = Path.Combine(gameDir, DbdataName);
-        File.Copy(backupDb, gameDb, overwrite: true);
-        string restoredSha = ComputeSha256(gameDb);
-        if (!string.Equals(restoredSha, backup.VanillaDbdataSha256, StringComparison.OrdinalIgnoreCase))
+        if (backup.HasVanillaDbdata)
         {
-            return new EnvOperationResult(false, "恢复原版 dbdata.dll 后哈希校验失败，请检查磁盘或使用平台验证完整性");
+            File.Copy(backupDb, gameDb, overwrite: true);
+            string restoredSha = ComputeSha256(gameDb);
+            if (!string.Equals(restoredSha, backup.VanillaDbdataSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                return new EnvOperationResult(false, "恢复原版 dbdata.dll 后哈希校验失败，请检查磁盘或使用平台验证完整性");
+            }
+        }
+        else if (File.Exists(gameDb))
+        {
+            File.Delete(gameDb);
         }
 
         // 4. Restore Origin ClientPath registry
@@ -1095,7 +1131,9 @@ public sealed class OfflineEnvironmentService
 
         return new EnvOperationResult(
             true,
-            $"已切回纯净原版（{DetectStorefront(gameDir)}，已恢复原版 dbdata.dll 与注册表，离线账号缓存已安全暂存）",
+            backup.HasVanillaDbdata
+                ? $"已切回纯净原版（{DetectStorefront(gameDir)}，已恢复原版 dbdata.dll 与注册表，离线账号缓存已安全暂存）"
+                : $"已切回纯净原版（{DetectStorefront(gameDir)}，已移除离线 dbdata.dll 并恢复注册表，离线账号缓存已安全暂存）",
             warnings);
     }
 
