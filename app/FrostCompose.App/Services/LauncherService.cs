@@ -7,6 +7,16 @@ namespace FrostCompose.App.Services;
 
 public sealed record GameProcessInfo(bool IsRunning, int Pid, string ProcessName, string ExecutablePath);
 public sealed record LauncherExecResult(bool Ok, int ExitCode, string Output);
+public sealed record GameInstance(int Pid, DateTime StartedUtc, string ExecutablePath)
+{
+    public string Title => $"{Path.GetFileName(ExecutablePath)}  ·  PID {Pid}  ·  {StartedUtc.ToLocalTime():HH:mm:ss}";
+
+    public bool Matches(GameInstance current) => IsGame && Pid == current.Pid && StartedUtc == current.StartedUtc &&
+        string.Equals(ExecutablePath, current.ExecutablePath, StringComparison.OrdinalIgnoreCase);
+    public bool IsGame => Pid > 0 && Path.IsPathFullyQualified(ExecutablePath) &&
+        (string.Equals(Path.GetFileName(ExecutablePath), "bf1.exe", StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(Path.GetFileName(ExecutablePath), OfflineEnvironmentService.OfflineExeName, StringComparison.OrdinalIgnoreCase));
+}
 public sealed record RuntimeLogTailSnapshot(
     IReadOnlyList<string> Lines,
     long FileSizeBytes,
@@ -68,6 +78,45 @@ public sealed class LauncherService
         return startDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
     }
 
+    public static List<GameInstance> FindGameInstances()
+    {
+        var result = new List<GameInstance>();
+        using var self = Process.GetCurrentProcess();
+        foreach (var name in new[] { "BF1OFFLINE", "bf1" })
+        {
+            foreach (var process in Process.GetProcessesByName(name))
+            {
+                using (process)
+                {
+                    try
+                    {
+                        if (process.SessionId != self.SessionId) continue;
+                        var game = ReadGameInstance(process);
+                        if (game.IsGame && !process.HasExited) result.Add(game);
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+                }
+            }
+        }
+        return result.OrderByDescending(p => p.StartedUtc).ToList();
+    }
+
+    private static GameInstance ReadGameInstance(Process p) =>
+        new(p.Id, p.StartTime.ToUniversalTime(), p.MainModule?.FileName ?? "");
+
+    public static async Task StopGameAsync(GameInstance target)
+    {
+        using var process = Process.GetProcessById(target.Pid);
+        using var self = Process.GetCurrentProcess();
+        // Keep the same process handle open from identity validation through termination.
+        _ = process.SafeHandle;
+        if (process.SessionId != self.SessionId || !target.Matches(ReadGameInstance(process)))
+            throw new InvalidOperationException("实例已变化，请刷新后重新选择。");
+        process.Kill(entireProcessTree: false);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+    }
+
     public static GameProcessInfo ProbeGameProcess(string processName = "BF1OFFLINE")
     {
         string bare = processName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
@@ -82,12 +131,23 @@ public sealed class LauncherService
                 return new GameProcessInfo(false, 0, bare + ".exe", "");
             }
 
-            var p = procs[0];
-            string path = "";
-            try { path = p.MainModule?.FileName ?? ""; } catch { /* access denied or exited */ }
-            int pid = p.Id;
-            foreach (var proc in procs) proc.Dispose();
-            return new GameProcessInfo(true, pid, bare + ".exe", path);
+            try
+            {
+                foreach (var p in procs)
+                {
+                    string path = "";
+                    try
+                    {
+                        if (p.HasExited) continue;
+                        path = p.MainModule?.FileName ?? "";
+                    }
+                    catch (InvalidOperationException) { continue; }
+                    catch (System.ComponentModel.Win32Exception) { /* visible but inaccessible */ }
+                    return new GameProcessInfo(true, p.Id, bare + ".exe", path);
+                }
+                return new GameProcessInfo(false, 0, bare + ".exe", "");
+            }
+            finally { foreach (var proc in procs) proc.Dispose(); }
         }
         catch
         {

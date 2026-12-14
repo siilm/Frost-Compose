@@ -17,6 +17,7 @@ public enum AppPage
     Home,
     Mods,
     Logs,
+    Tools,
     Theme,
     Advanced
 }
@@ -91,6 +92,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             OobeDatapackFeedback = "";
             IsOobeVisible = true;
         });
+        RefreshInstancesCommand = new AsyncRelayCommand(RefreshInstancesAsync, () => !IsBusy);
+        StopInstanceCommand = new AsyncRelayCommand(StopInstanceAsync, () => !IsBusy && SelectedInstance is not null);
         PrimaryActionCommand = new AsyncRelayCommand(ExecutePrimaryActionAsync, () => CanExecutePrimaryAction);
         ForceLaunchCommand = new AsyncRelayCommand(() => LaunchOfflineAsync(forceLaunch: true), () => CanForceLaunch);
         SwitchToVanillaCommand = new AsyncRelayCommand(SwitchToVanillaAsync, () => ShowSwitchToVanilla && !IsBusy && !IsGameRunning);
@@ -123,18 +126,49 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             RebuildFilteredLogs();
         };
 
-        RefreshEnvironmentSnapshot(logErrors: false);
-        RefreshModCatalogLocal();
-        AddLog("INFO", IsDevMode ? "启动器已就绪（--dev-mode：已跳过数据包可信校验）" : "启动器已就绪");
-
         _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
-        _pollTimer.Tick += async (_, _) => await PollRuntimeStatusAsync();
-        _pollTimer.Start();
+        _pollTimer.Tick += async (_, _) => { if (!IsBusy) await PollRuntimeStatusAsync(); };
+    }
 
-        _ = PollRuntimeStatusAsync();
-        if (!IsDevMode)
+    private bool _initialized;
+    private string _startupStatus = "正在检查游戏环境…";
+    public string StartupStatus
+    {
+        get => _startupStatus;
+        private set
         {
-            _ = SyncTrustedCatalogOnStartupAsync();
+            if (SetProperty(ref _startupStatus, value)) OnPropertyChanged(nameof(IsStarting));
+        }
+    }
+    public bool IsStarting => StartupStatus.Length > 0;
+
+    public async Task InitializeAsync()
+    {
+        if (_initialized || _disposed) return;
+        _initialized = true;
+        try
+        {
+            await RefreshEnvironmentAsync();
+            if (_disposed) return;
+            StartupStatus = "正在检查模组与依赖…";
+            await RefreshModCatalogInBackgroundAsync();
+            if (_disposed) return;
+            StartupStatus = "正在检测运行中的游戏…";
+            await PollRuntimeStatusAsync();
+            if (_disposed) return;
+            AddLog("INFO", IsDevMode ? "启动器已就绪（--dev-mode：已跳过数据包可信校验）" : "启动器已就绪");
+            if (!IsDevMode) _ = SyncTrustedCatalogOnStartupAsync();
+        }
+        catch (Exception ex)
+        {
+            AddLog("ERR", $"初始化失败：{ex.Message}");
+            SetFeedback("初始化失败，请查看日志。", "error");
+        }
+        finally
+        {
+            StartupStatus = "";
+            IsBusy = false;
+            if (!_disposed) _pollTimer.Start();
         }
     }
 
@@ -147,7 +181,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (res.Ok)
             {
                 AddLog("INFO", res.Message);
-                RefreshEnvironmentSnapshot(logErrors: false);
+                if (!IsBusy) await RefreshEnvironmentAsync();
             }
             else
             {
@@ -317,6 +351,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref _selectedPage, value))
             {
+                if (value == AppPage.Tools && RefreshInstancesCommand.CanExecute(null))
+                    RefreshInstancesCommand.Execute(null);
                 if (value == AppPage.Logs && LogSourceIndex == 1)
                 {
                     _ = LoadRuntimeLogsAsync();
@@ -325,7 +361,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private bool _isBusy;
+    private bool _isBusy = true;
     public bool IsBusy
     {
         get => _isBusy;
@@ -1268,8 +1304,32 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private async Task LaunchOfflineAsync(bool forceLaunch)
     {
-        RefreshEnvironmentSnapshot(logErrors: false);
-        RefreshModCatalogLocal();
+        if (IsBusy || IsGameRunning || _disposed) return;
+        IsBusy = true;
+        StartupStatus = "正在校验游戏环境与离线数据包…";
+        try
+        {
+            await RefreshEnvironmentAsync();
+            if (_disposed || IsGameRunning) return;
+            StartupStatus = "正在核对模组与冲突…";
+            await RefreshModCatalogInBackgroundAsync();
+            if (_disposed || IsGameRunning) return;
+            await StartCheckedGameAsync(forceLaunch);
+        }
+        catch (Exception ex)
+        {
+            AddLog("ERR", $"启动失败：{ex.Message}");
+            SetFeedback("启动失败，请查看日志了解详情", "error");
+        }
+        finally
+        {
+            StartupStatus = "";
+            IsBusy = false;
+        }
+    }
+
+    private async Task StartCheckedGameAsync(bool forceLaunch)
+    {
 
         if (!EnvironmentSnapshot.CanLaunchOffline)
         {
@@ -1289,17 +1349,17 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        IsBusy = true;
-        try
+        StartupStatus = "正在校验离线启动文件…";
+        var dpCheck = await Task.Run(_envService.VerifyInstalledDatapackIntegrity);
+        if (!dpCheck.Ok)
         {
-            var dpCheck = _envService.VerifyInstalledDatapackIntegrity();
-            if (!dpCheck.Ok)
-            {
-                AddLog("ERR", dpCheck.Message);
-                SetFeedback("数据包完整性校验失败，无法进入离线启动", "error");
-                return;
-            }
-
+            AddLog("ERR", dpCheck.Message);
+            SetFeedback("数据包完整性校验失败，无法进入离线启动", "error");
+            return;
+        }
+        if (_disposed || IsGameRunning) return;
+        StartupStatus = "正在启动 Battlefield 1…";
+        {
             string exePath = _envService.OfflineHostExePath;
             var (expectExeSha, expectDbSha) = IsDevMode ? ("", "") : _envService.GetExpectedInstalledHashes();
             string eaAuthFile = File.Exists(_envService.EncryptedAuthPath) ? _envService.EncryptedAuthPath : "";
@@ -1340,11 +1400,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 SetFeedback("启动失败，请查看日志了解详情", "error");
             }
 
+            if (res.Ok) StartupStatus = "正在确认游戏进程与运行时连接…";
             await PollRuntimeStatusAsync();
-        }
-        finally
-        {
-            IsBusy = false;
         }
     }
 
@@ -1422,9 +1479,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void RefreshEnvironmentSnapshot(bool logErrors)
+    private async Task RefreshEnvironmentAsync()
     {
-        var snap = _envService.InspectEnvironment(GameDirectory);
+        var directory = GameDirectory;
+        var snapshot = await Task.Run(() => _envService.InspectEnvironment(directory));
+        if (!_disposed && directory == GameDirectory) ApplyEnvironment(snapshot, false);
+    }
+
+    private void RefreshEnvironmentSnapshot(bool logErrors) =>
+        ApplyEnvironment(_envService.InspectEnvironment(GameDirectory), logErrors);
+
+    private void ApplyEnvironment(Bf1EnvironmentSnapshot snap, bool logErrors)
+    {
         EnvironmentSnapshot = snap;
 
         if (!string.IsNullOrWhiteSpace(snap.ConfiguredEmail))
@@ -1499,7 +1565,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             _runtimeLoadedMods.Clear();
         }
-        RefreshModCatalogLocal();
+        await RefreshModCatalogInBackgroundAsync();
     }
 
     private void OpenModsFolder()
@@ -1513,6 +1579,76 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             AddLog("ERR", $"打开模组目录失败：{ex.Message}");
         }
+    }
+
+    public AsyncRelayCommand RefreshInstancesCommand { get; }
+    public AsyncRelayCommand StopInstanceCommand { get; }
+    public ObservableCollection<GameInstance> GameInstances { get; } = [];
+    private GameInstance? _selectedInstance;
+    public GameInstance? SelectedInstance
+    {
+        get => _selectedInstance;
+        set
+        {
+            if (SetProperty(ref _selectedInstance, value)) StopInstanceCommand.RaiseCanExecuteChanged();
+        }
+    }
+    private string _toolsStatus = "";
+    public string ToolsStatus { get => _toolsStatus; private set => SetProperty(ref _toolsStatus, value); }
+
+    private async Task RefreshInstancesAsync()
+    {
+        IsBusy = true;
+        try { await LoadInstancesAsync(); }
+        catch (Exception ex) { ToolsStatus = $"无法刷新游戏实例：{ex.Message}"; }
+        finally { IsBusy = false; }
+    }
+
+    private async Task LoadInstancesAsync(GameInstance? stopped = null)
+    {
+        var list = await Task.Run(LauncherService.FindGameInstances);
+        if (stopped is not null) list.RemoveAll(stopped.Matches);
+        var previous = SelectedInstance;
+        GameInstances.Clear();
+        foreach (var game in list) GameInstances.Add(game);
+        SelectedInstance = list.FirstOrDefault(p => p == previous) ?? (list.Count == 1 ? list[0] : null);
+        ToolsStatus = list.Count switch
+        {
+            0 => "未检测到可操作的 Battlefield 1 实例。",
+            1 => "已检测到 1 个实例。",
+            _ => $"已检测到 {list.Count} 个实例，请核对 PID 后选择。"
+        };
+    }
+
+    private async Task StopInstanceAsync()
+    {
+        var target = SelectedInstance;
+        if (target is null || IsBusy) return;
+        IsBusy = true;
+        try
+        {
+            if (MessageBox.Show(Application.Current.MainWindow,
+                $"强制停止以下游戏实例？\n\n{target.Title}\n{target.ExecutablePath}\n\n未保存的进度会丢失，主持的房间也会关闭。",
+                "确认强制停止", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+            ToolsStatus = "正在等待游戏进程退出…";
+            await Task.Run(() => LauncherService.StopGameAsync(target));
+            if (_targetGamePid == target.Pid)
+            {
+                _earlyExitChecked = true;
+                _targetGamePid = 0;
+                _ipc.SetTarget(FrostIpcClient.DefaultPipeName);
+            }
+            AddLog("INFO", $"已强制停止 {target.Title}");
+            await LoadInstancesAsync(target);
+            ToolsStatus = $"已停止 PID {target.Pid}。{ToolsStatus}";
+            await PollRuntimeStatusAsync();
+        }
+        catch (Exception ex)
+        {
+            ToolsStatus = ex is OperationCanceledException ? "等待退出超时，请刷新确认。" : $"无法完成操作：{ex.Message} 请刷新实例列表。";
+            AddLog("WARN", ToolsStatus);
+        }
+        finally { IsBusy = false; }
     }
 
     // ==================== Polling & Runtime Control ====================
@@ -2049,6 +2185,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void RaiseAllCanExecute()
     {
+        RefreshInstancesCommand.RaiseCanExecuteChanged();
+        StopInstanceCommand.RaiseCanExecuteChanged();
         PrimaryActionCommand.RaiseCanExecuteChanged();
         ForceLaunchCommand.RaiseCanExecuteChanged();
         SwitchToVanillaCommand.RaiseCanExecuteChanged();

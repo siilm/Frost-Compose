@@ -1,146 +1,108 @@
-# Level 2 — Architecture Contracts & Module Rules
+# Level 2 — Architecture contracts and module rules
 
-> **Load Condition**: Read this file whenever creating a new module, altering directory structure, touching `runtime/sdk/`, changing Hook/IPC contracts, or refactoring `runtime/core/` vs `runtime/bf1/`.
+Read after [Level 1](../../AGENTS.md) when changing module boundaries, startup, storage, SDK, hooks, IPC, scheduling or conflict handling. These are design constraints. Confirm what the checkout actually implements before relying on a capability. Do not turn a migration plan or a prior host's implementation into a permanent requirement.
 
----
+## 1. Ownership and sources of truth
 
-## 1. Repository Layout & Strict Dependency DAG
+| Area | Owner and boundary |
+|---|---|
+| `launcher/` | Windows process lifecycle, preflight, isolated launch environment and startup barrier. May use generic core services, never engine internals. |
+| `runtime/core/` | Engine-independent IPC, memory primitives, hook and resource ownership, conflict resolution and mod audit. Must build and test without BF1 headers, binaries or mods. |
+| `runtime/bf1/` | Host-specific platform and engine services. Depends on core, never the reverse. Keep raw Frostbite pointer interpretation here. |
+| `runtime/runtime_host.cpp` | Coordinates services, readiness, SDK dispatch, mod loading, diagnostics and rollback. Do not place game-specific object layouts or mod policies here. |
+| `runtime/sdk/` | Public C ABI only. No STL, compiler-specific C++ objects or private implementation headers. |
+| `app/` | WPF, public UI contracts, configuration and orchestration. No references to concrete mod projects or direct engine access. |
+| External mods | Consume the public SDK and UI contracts; declare inter-mod relationships. Never add their payloads or special cases to core. |
 
-```text
-launcher/       -> depends on Windows API + runtime/core/conflict_solver & mod_audit (CREATE_SUSPENDED Stage 0 barrier, Datapack pre-launch SHA-256 check, NTFS junctions; never links bf1 internals)
-runtime/core/   -> engine-agnostic kernel (zero BF1 headers, zero Frostbite structs; owns HookHub, InlineHookManager, ResourceRegistry, ConflictSolver, ModAudit)
-runtime/bf1/    -> depends on runtime/core/ (BF1-specific lsx, typeinfo, settings, world, camera, factory, assets)
-runtime/sdk/    -> pure C11/C ABI headers (fc_sdk.h v3); zero C++ STL, zero internal core/bf1 headers
-app/            -> .NET 10 (net10.0-windows) WPF console & ModUI.Contracts; communicates via Named Pipe IPC, trusted Datapack catalog & mod.json v3 manifests (zero csproj references to mods/)
-mods/           -> [EXTERNAL / GITIGNORED] runtime mod packages (mods/<id>/ or .fcmod zip); depends ONLY on runtime/sdk/ & FrostCompose.ModUI.Contracts; NEVER committed to core repo
-```
+Look up values in the checkout instead of copying them into Agent instructions:
 
-### Dependency Invariants
-- `runtime/core/` must compile and unit-test cleanly without any BF1 binary or Frostbite headers.
-- Circular dependencies between `runtime/bf1/` subsystems are prohibited:
-  - `typeinfo/` is the leaf dependency (depends only on `core/`).
-  - `settings/`, `world/`, `camera/`, `factory/`, and `assets/` may depend on `typeinfo/` and `core/`.
-  - `factory/` and `camera/` may consume read-only services from `world/`, never vice versa.
-- No module outside `runtime/bf1/` may dereference raw Frostbite pointers directly.
+| Contract | Check together |
+|---|---|
+| Native ABI, layouts, results and callbacks | [`fc_sdk.h`](../../runtime/sdk/fc_sdk.h) (`FC_SDK_ABI_VERSION`) and [C consumer check](../../tests/sdk_c11_check.c) |
+| Manifest compatibility and lifecycle | [`conflict_solver.hpp`](../../runtime/core/conflict_solver.hpp) (`kRequiredManifestSchemaVersion`, `LifecycleState`), [`ModManifest.cs`](../../app/FrostCompose.ModUI.Contracts/ModManifest.cs) (`RequiredSchemaVersion`) and [shared test vectors](../../tests/conflict_solver_vectors.json) |
+| Payload identity and network classification | [Native audit](../../runtime/core/mod_audit.cpp) and [desktop audit](../../app/FrostCompose.App/Services/ModAuditService.cs) |
+| Datapack contract and host acceptance | [Desktop import and validation](../../app/FrostCompose.App/Services/OfflineEnvironmentService.cs), [native preflight](../../launcher/main.cpp) and [release catalog](../../official_datapack_releases.json) |
+| IPC framing, limits and errors | [Native server](../../runtime/core/ipc_server.hpp), [wire implementation](../../runtime/core/ipc_server.cpp) and [desktop client](../../app/FrostCompose.App/Services/FrostIpcClient.cs) |
+| Startup, readiness and cleanup | [Runtime host](../../runtime/runtime_host.cpp), [DLL entry point](../../runtime/dllmain.cpp) and [launcher](../../launcher/main.cpp) |
 
----
+If consumers disagree, reproduce the mismatch with a shared positive or negative case. Do not accept extra versions, invent a default protocol number or treat an unknown value as compatible. Framework release, package format, native ABI, asset build, host fingerprint and network protocol have different meanings.
 
-## 2. Core Runtime Contracts (`runtime/core/`)
+## 2. Core runtime contracts
 
-### 2.1 Pattern Scanner
-- Scan executable sections of the target module (`bf1.exe`) using IDA-style masked byte patterns (`48 8B 05 ? ? ? ?`).
-- Require **unique match** (match count == 1) by default. Ambiguous matches (count > 1) or misses (count == 0) must fail closed, log the pattern name and count, and disable only the dependent subsystem rather than writing to an invalid address.
+### 2.1 Host trust and startup
 
-### 2.2 Hook Hub, Inline Hook Engine, ResourceRegistry & Byte Audit
-- Engine and mod hooks are owned centrally by `HookHub` (`runtime/core/`) or typed primitives (`VTableHook`, `StubHook`), never installed ad-hoc by multiple subsystems on the same target address.
-- The near-address inline hook / trampoline engine lives in `runtime/core/` and is exposed to mods through `FcHostApi::hook_inline` (supporting `EXCLUSIVE` and `SHARED_CHAIN` modes with deterministic priority ordering), eliminating duplicated per-mod hook allocators.
-- Installation must perform:
-  1. Address & alignment validation (plus module-bounds validation for `VTableHook`);
-  2. Prologue / expected-byte check (`EXPECT`) when patching inline call sites or `.link` `E9` stubs (`StubHook`);
-  3. Conflict arbitration against `ResourceRegistry` (rejecting unwaived `EXCLUSIVE` collisions with `FC_ERR_CONFLICT` and automatic rollback of the failing mod's claims);
-  4. Atomic registration / slot swap (`InterlockedExchangePointer`) with in-flight `ScopedCall` reference counting.
-- **External Byte Integrity Audit**: After each mod-loading wave (`early` and `runtime`), `fc_runtime` verifies managed hook entry bytes against expected snapshots to detect unmanaged/closed-source modules overwriting managed hooks and immediately surfaces an `ExternalMemoryCollision` diagnostic.
-- Every hook must support clean uninstallation in reverse order during `DLL_PROCESS_DETACH` / manual unload, waiting for in-flight hook invocations to drain before freeing trampolines or unloading external mod DLLs.
+- The offline Datapack is an independently distributed, integrity-verified input. Do not construct it from an installed third-party patch. Enforce the current catalog, manifest and preflight requirements in both CLI and desktop flows. Replacing this document does not change which files or versions the application accepts.
+- Check trusted identity, declared paths and actual content before activation. Reject path escapes and untrusted substitutions. Stage changes separately and preserve the last working installation on failure. A matching name, size, timestamp or game build alone does not establish binary equivalence or permission to redistribute.
+- Keep vanilla and offline launches separate. Core owns deterministic suspended startup and the readiness barrier, local platform services, identity, registry virtualization and instance isolation. Initialize required services before releasing the host. A process existing, a pipe responding and an engine accepting work are different observations.
+- Scope events, endpoints, logs and workspaces to the intended instance. Validate identity again before stopping a process. Release only resources the framework owns. Do not make a mod responsible for bringing up or relaunching the platform.
 
-### 2.3 Memory Safety & Logging
-- Wrap untrusted game pointer reads in a dedicated SEH helper (`fc::mem::safe_read<T>`) that validates canonical user-mode x64 address bounds before dereferencing.
-- Never throw C++ exceptions across engine callbacks, Hook trampolines, or C ABI boundaries.
-- Structured log format: `[ISO-8601 UTC] [LEVEL] [subsystem] message | key=value ...` written to a dedicated runtime log file (never inside BF1's protected install folders unless explicitly configured; default next to Frost Compose runtime directory).
+### 2.2 Memory, hooks and rollback
 
-### 2.4 Named Pipe IPC (`\\.\pipe\FrostCompose` / Instance-Isolated `FC_IPC_PIPE`)
-- Framing: 4-byte little-endian unsigned length prefix + UTF-8 JSON-RPC 2.0 payload (cap max message size at 4 MiB).
-- **Instance Isolation**: Each launched instance receives a unique `FC_INSTANCE_ID` and optional `FC_IPC_PIPE` (defaulting to `\\.\pipe\FrostCompose` for single-instance mode, or `\\.\pipe\FrostCompose_<instance_id>` for multi-instance / dual-open LAN) plus an isolated `Local\FC_Stage0Ready_<instance_id>` sync event.
-- Threading invariant:
-  - Pipe I/O runs exclusively on a dedicated background worker thread.
-  - Commands that touch Frostbite engine state (`GameWorld`, `EntityIterator`, `PhysicsRayQuery`, `RenderView`) **must** enqueue into a thread-safe command queue drained on a known safe engine tick/render hook, then return serialized snapshots to the I/O thread.
-  - Never invoke Havok raycasts or Frostbite virtual methods directly from the IPC worker thread.
-- **Diagnostics IPC & Mod-Scoped Routing Contract**: `fc_runtime` starts the Named Pipe server during Stage 0 (before `ResumeThread` and before loading `early`/`runtime` mods), exposes `status` (including `offline_platform` and `lifecycle_qpc` ordering telemetry), `get_mod_diagnostics`, and supports mod-scoped IPC routing (`mod:<mod_id>.<method>`) via `FcHostApi::register_ipc_handler` with automatic cleanup on mod unload/rollback.
+- Use checked, SEH-protected reads for untrusted memory. Validate bounds, alignment, type, ownership and lifetime. Never let exceptions escape across callbacks, hook boundaries or the C ABI.
+- Require unique matches in the intended module and region. A match is a candidate, not proof of calling convention, object layout or thread safety. Verify the expected bytes and target against the actual fingerprint. Report zero or ambiguous matches; disable only genuinely optional dependents. Block startup when a required capability cannot be safely established.
+- Use central hook ownership (`HookHub`, `InlineHookManager`, typed hook primitives) and `ResourceRegistry`. Claim resources before installation, honor exclusive ownership and deterministic chain order, publish callable state before enabling entry, and count in-flight calls. Audit managed bytes after each loading wave. External modifications are physical conflicts, not semantic waivers.
+- On failure or explicit unload, stop accepting work, invalidate queued callbacks, quiesce active calls and unwind owned changes in reverse dependency order before freeing code or state. Do not wait for workers or perform blocking teardown under the Windows loader lock. Process termination is not an ordinary unload; do not depend on other threads still running in `DllMain`. Verify the actual shutdown path rather than assuming it already meets these requirements.
 
----
+### 2.3 Payloads, state and diagnostics
 
-## 3. BF1 Engine Layer Contracts (`runtime/bf1/`)
+- Keep installed manifests, defaults, code, rules, assets and UI immutable during use. Resolve writable state separately per mod and isolate temporary work per instance. A mount or junction is not a write barrier. Never recursively traverse a mounted game tree during cleanup. No logging override may write into protected trees.
+- Keep installed payload identity separate from explicitly synchronized effective configuration. UI, CLI and runtime must agree on defaults, overrides and hashing. Preserve user state on update; do not silently relocate it or change hash semantics without migration and regression coverage.
+- If content is external, verify its identity before use and include required shared content in consistency decisions. Never trust file size or a format marker alone. Bound I/O and memory; prefer verified snapshots over repeating full-file work on every join or frame. Invalidate or revalidate when the backing identity is uncertain.
+- Log stage, instance, subsystem and actionable failure context. Redact secrets. Distinguish unsupported, unavailable, pending, partial and failed behavior using the actual API's representations; do not fabricate success.
 
-0. **`lsx/` (White-Box Offline Platform & Stage 0 Bootstrap)**
-   - Owns `lsx_crypto` (Windows CNG AES-128-ECB + PKCS#7 & OriginSDK v3 LCG session key derivation), `NativeLsxServer` (dynamic `127.0.0.1:0` TCP server with configurable `PlayerName`/`PersonaId`/`UserId` and private local license cache `%LOCALAPPDATA%\FrostCompose\licenses\1026023.lic`), and `OfflineBootstrap` (`ws2_32!connect` loopback redirection + `OriginRegistryVirtualizer` for `SOFTWARE\Wow6432Node\Origin\ClientPath` via `InlineHookManager`).
-   - Runs synchronously in Stage 0 before `fc_launcher` calls `ResumeThread(pi.hThread)`; paired official `dbdata.dll` resolves natively from the same isolated Datapack directory without `LoadLibraryExW` interception.
-   - Replaces `2042LSX.dll` and `_FUCK_EA_App.reg` completely; `cap:bf1.bootstrap.relaunch` is retired.
-1. **`typeinfo/` (RTTI Foundation)**
-   - Discovers `FirstTypeInfo` via AOB scan, walks the linked list once on attach, and builds an immutable lookup table (`name -> TypeInfo*`, `class_id -> ClassInfo*`).
-   - Exposes read-only reflection views (`FcTypeInfoView`, `FcFieldInfoView`) to mods via `FcHostApi::find_type_info` / `find_type_field`.
-   - Supports dumping the full catalog to JSON for offline inspection and regression diffs.
-1. **`settings/` (Generic `SettingsManager` Reflection Service)**
-   - Discovers `g_SettingsManager` via unique AOB (`SettingsManager_GetSettings`) and safely traverses its SEH-guarded `TypeInfo* -> SystemSettings*` hash map (`+0xA8`) without invoking internal game functions.
-   - Exposes generic `get_settings_object` (C ABI v3) and read-only IPC diagnostics `list_settings` / `inspect_settings` (zero mod-specific logic).
-2. **`world/` (Entity & Physics Observation)**
-   - Resolves `ClientGameContext` -> `ClientLevel` -> `GameWorld` dynamically on each tick; gracefully handles null pointers during menus, map transitions, and round resets.
-   - Exposes value-type snapshots (`FcEntitySnapshot`: id, type name, team, health, world transform 4x4, velocity, flags) so consumers never hold raw `Entity*` across frames.
-   - Wraps `IPhysicsRayCaster::PhysicsRayQuery` strictly for game-thread callers.
-3. **`camera/` (Camera Override, Frame-Tick & Input Suppression Primitives)**
-   - Exposes pure framework primitives ONLY (zero mod-specific keybinds or flight controls): `get_current_camera_pose`, `set_camera_override`, `clear_camera_override`, `set_input_suppressed`, and engine-thread `register_frame_callback`.
-   - Hooks `GameRenderer::vtable[8]` (draining `EngineCommandQueue` & mod frame callbacks) and `RenderView::CopyToWorldView` (`StubHook`) so overrides apply uniformly to both UI/HUD (`GR+0x60`) and 3D World GPU views (`GR+0x7720`).
-   - Input suppression (`WndProc` subclassing) is scoped and reversible (auto-released on level transition, mod unload, or runtime detach).
-   - Experimental/local mods (such as local FreeCam) live outside the tracked framework in gitignored `tools/local/local_mods/` and consume `FcHostApi` exclusively through `runtime/sdk/fc_sdk.h`.
-4. **`factory/` (World Composition / Entity Interception)**
-   - Intercepts entity creation (`EntityFactory` / `SubWorldData`) and `StaticModelGroupEntityData` instance loading against declarative match rules (blueprint/type name + spatial bounds).
-   - **Physics parity rule**: Deleting a map component must suppress or remove its corresponding Havok collision body/instance as well as its visual mesh; never leave invisible collision walls.
-   - **Bundle safety rule**: Replacements must verify the target asset/blueprint is loaded in the active level bundle before substituting pointers.
-5. **`assets/` (Asset Composition)**
-   - **L1 (Runtime Redirection)**: Swaps asset references (`SkinnedMeshAsset`, weapon/soldier customization containers) with skeleton-compatibility validation and fallback to stock asset on mismatch.
-   - **L2 (VFS Bridge)**: Read-only overlay mounting for externally compiled Frostbite asset bundles; never mutates original `.cas`/`.cat`/`.toc`/`.sb` files on disk.
+### 2.4 IPC and execution contexts
 
----
+Keep named-pipe framing, bounds, request correlation and diagnostics consistent across clients and server. Reject invalid lengths before allocation. Keep instance routing and mod-scoped handler ownership explicit; unregister handlers on rollback and unload. Early diagnostics must not imply gameplay readiness.
 
-## 4. C ABI Plugin Boundary (`runtime/sdk/fc_sdk.h`)
+| Context | Responsibility |
+|---|---|
+| IPC / network I/O | Frame, validate, route, cancel and return serialized results. Never directly walk live world objects, invoke physics queries or assume engine thread affinity. |
+| Engine logic | Execute stateful work only at a verified safe point for that operation. Bound queue work, preserve ordering and return value snapshots. |
+| Render | Camera, presentation and render-affine callbacks. Never wait on work that requires this thread to make progress. |
+| Resource work | Use an explicitly verified non-render context for blocking loads, with bounded waits and lifetime checks. An observed IPC-handler exception is not permission to run arbitrary engine calls on I/O threads. |
 
-- Pure C11 compatible (`#ifdef __cplusplus extern "C" { #endif`).
-- Every exported table and struct begins with `uint32_t struct_size;` and `uint32_t abi_version;`.
-- **Strict Major Contract Policy**: `FC_SDK_ABI_VERSION = 3u` and `mod.json` `schema_version = 3` are strictly enforced without unbounded legacy fallback; outdated manifests fail closed as `OutdatedMod` before loading, and contradictory `network` declarations fail closed as `AuditBlocked` (`ManifestAuditViolation`).
-- **v3 Generic Platform Primitives**: `register_ipc_handler` / `unregister_ipc_handler`, `get_loaded_mods_manifest` (objective `FcNetworkTier` + deterministic SHA-256 `package_sha256` / `gameplay_config_sha256`), `find_type_info` / `find_type_field`, `get_settings_object`, and `enqueue_engine_task`.
-- All engine objects crossing the boundary use opaque typed handles (`typedef struct FcEntityHandle* FcEntity;`) or plain POD structs (`FcRuntimeInfo`, `FcCameraPose`, `FcHostApi`, `FcConflictInfo`)—never C++ classes, `std::string`, `std::vector`, or compiler-specific allocator ownership.
-- Every function returns an explicit `FcResult` status enum (`FC_OK = 0`, negative error codes, including `FC_ERR_CONFLICT = -9`).
-- External/local C-ABI mod DLLs export `fc_mod_init(const FcHostApi* host)` and `fc_mod_shutdown(void)`, loaded via `RuntimeHost` in **deterministic topological order** (never filesystem alphabetical order). On shutdown, `fc_mod_shutdown()` runs in reverse load order before engine hooks drain and before `FreeLibrary()`.
-- **Startup Synchronous Claim & Probe-then-Claim Contract**:
-  - Mods must claim all logical resources / hooks synchronously inside `fc_mod_init()` via `claim_resource` / `hook_inline` (even if a late native hook attaches once a delayed DLL like `JavaScriptCore.dll` loads, its logical resource key must be claimed during `fc_mod_init()`).
-  - Mods adapting to another mod may probe via `is_mod_enabled` / `is_resource_claimed` during `fc_mod_init()`, claim only non-conflicting resources, and report `partial` state explicitly via `set_mod_runtime_state`.
+Trace each request through dispatch, execution, cancellation and completion. Avoid synchronous waits between mutually dependent threads. Give each queue a single active consumer; invalidate stale work on level change, owner removal or shutdown. Never move an operation to a generic worker merely because it blocks.
 
----
+## 3. BF1 engine boundaries
 
-## 5. Unified Mod Morphology & Conflict Detection Contract
+### 3.1 Reflection and readiness
 
-> Full Chinese specification & schemas: [`docs/mod-architecture-and-conflicts.md`](../mod-architecture-and-conflicts.md).
+Keep dependencies acyclic. Type information may depend on core, not higher-level engine services. Settings, world, camera, factory and asset services may consume reflection. Camera and factory can observe world state; world must not depend on them.
 
-1. **Unified Package Morphology (`mods/<mod-id>/` & `.fcmod` zip)**
-   - A single `mod.json` (`schema_version = 3` strictly enforced) governs up to 4 composable payloads:
-     1. **Code** (`runtime_dll`): C-ABI native DLL using `fc_sdk.h`.
-     2. **Rules** (`rules/`): Zero-code declarative JSON rules consumed directly by `WorldComposer` and `AssetComposer`.
-     3. **Assets** (`assets/`): Frost Compose native static asset overlays and future native VFS overlays (Frost Compose is strictly `.fcmod`-native and does **not** support Frosty `.fbmod` formats in core).
-     4. **UI** (`config_schema` Tier-1 or `ui_assembly` Tier-2): Declarative or `.NET 10` WPF config plugin.
-2. **Four-in-One `ResourceClaim` Conflict Model**
-   - Every conflict source—semantic capabilities (`cap:*`), auto-extracted declarative rules (`rule:*`), native asset overlay paths (`vfs:*`), and native runtime hooks (`hook:*`)—lowers into one tuple: `(ResourceKey, AccessMode, OwnerMod, Priority, CompatibleWith)`.
-   - **Access Modes** prevent false positives:
-     - `observe` (read-only): never conflicts.
-     - `layer` / `lease` (priority-chained or dynamic focus-stack rental, e.g., `freecam` + `camrecord` camera usage): never hard-blocked.
-     - `replace` (resident global replacement, e.g., offline host stack): triggers default conflict unless waived.
-   - **Single-Sided `compatible_with` Waiver**: An adapting mod declares `{ "mod", "version", "on": [...], "load_after", "mode": "cooperate" | "yield" }` without modifying the target mod; version mismatch expires the waiver automatically.
-3. **5-State Mod Lifecycle & Enforcement Policy**
-   - States: `Active`, `Partial`, `Yielded` (pre-launch resolved `yield` skips loading the yielded DLL cleanly), `ConflictBlocked`, `Failed`.
-   - **Physical/Fatal conflicts** (unwaived `EXCLUSIVE` native hook collision, missing hard `depends`, ABI mismatch, external byte tampering) fail closed at startup with automatic rollback.
-   - **Semantic `replace` conflicts** (unwaived) are highlighted prominently pre-launch while **always permitting explicit user-initiated Force Launch**.
-   - **SSOT**: Static resolution rules are identical across C# (WPF) and C++ (`fc_runtime`), verified by shared JSON test vectors.
+Inspect the actual startup and callback paths. A render callback may drive engine tasks or gate mod loading. Do not extend that dependency or assume it has been removed. When changing scheduling, check queue draining, rule and mod activation, world/asset transitions, readiness reporting and shutdown together. Test missing or delayed rendering without treating a simulation fixture as proof of a supported host mode.
 
----
+### 3.2 World and physics
 
-## 6. Toolchain & Build Conventions
+Validate type ancestry and object lifetime. Reacquire level-scoped objects after transitions. Return snapshots rather than live pointers to asynchronous consumers. Keep simulation cadence, frame rate and network delivery separate in measurements.
 
-- **Runtime & Launcher**: C++20, Windows x64, Unicode (`UNICODE` / `_UNICODE`).
-  - Target binary (`bf1.exe`) uses **MSVC x64 ABI**. When building with MinGW-w64 UCRT64 (`g++`), be explicit about calling conventions (`__fastcall` / standard Win64 ABI), struct packing (`#pragma pack` / `static_assert(sizeof(...))` & `offsetof(...)`), and **never** rely on compiler-specific C++ name mangling or MSVC-only RTTI layouts when interfacing with `bf1.exe`—use explicit vtable index wrappers and raw offset accessors.
-  - Keep third-party dependencies minimal and vendored/pinned (e.g., MinHook or SafetyHook; optional lightweight JSON parser).
-- **Desktop GUI**: `.NET 10 (LTS)` targeting `net10.0-windows` with WPF native Fluent styling (`TreatWarningsAsErrors=true`, zero third-party NuGet). Do not use EOL `.NET 8`/`.NET 9` or WebUI shells.
+### 3.3 Camera and input
 
----
+Keep overrides scoped, restore input on transitions and unload, and avoid embedding keybindings or mod behavior in the framework. A presentation callback is not a guaranteed simulation clock.
 
-## 7. Change & Documentation Synchronization Rules
+### 3.4 World composition
 
-- Any newly discovered AOB pattern, binary fingerprint, or verified struct offset must be recorded in `docs/reverse-engineering-notes.md` in the same change set.
-- Any structural change to module boundaries, IPC protocol, or `fc_sdk.h` ABI must update this file (`docs/agents/level-2-architecture.md`) and `docs/architecture.md`.
-- Deep, hard-won debugging discoveries must be distilled into `docs/agents/level-3-pitfalls.md` using the terse `Symptom -> Root Cause -> Fix / Rule` format.
+Preserve visual and physics consistency. Do not leave invisible collision bodies after removing scene objects. Validate replacement resources against the active level and verify that rollback restores both rendering and collision.
+
+### 3.5 Asset composition
+
+Verify target assets and skeleton compatibility in the active bundle. Use reversible overlays, never modify original files. Unavailable optional replacements must not invalidate the original scene.
+
+## 4. SDK and mod lifecycle
+
+- Follow the exact public header for structure sizes, ABI markers, return types, callback signatures, buffer capacities and ownership. Do not assume every function returns a status code. Use C-compatible values, opaque handles and explicit lifetimes; never transfer compiler-specific ownership.
+- Validate manifest, dependencies and compatibility before loading code wherever possible. Load deterministically in dependency order. During `fc_mod_init`, synchronously declare logical claims even when a physical resource appears later. Probe before claiming shared resources. Report partial activation explicitly; do not execute yielded or blocked code.
+- Track the owner of each claim, callback and handler. Reverse initialization on failure and shut down dependents before providers. Ensure callbacks cannot re-enter unloaded code. Use the lifecycle enum and its actual mappings, not a fixed count or inferred numeric order.
+
+## 5. Composition and conflict policy
+
+- A manifest coordinates native code, declarative rules, assets and optional schema-driven or custom UI. Model dependencies, capabilities, conflicts, ordering and compatibility through declared contracts, never package names.
+- Resolve capabilities, rules, asset paths and hooks through resource claims. Observation does not replace ownership. Layering and leases require compatible arbitration; a semantic declaration cannot waive a physical collision.
+- Honor scoped, version-matched `compatible_with` declarations and cooperative or yielding behavior. Detect conflicts before launch or, for dynamic claims, during startup. Fail closed and roll back for missing hard dependencies, incompatible contracts, unsafe native collisions or integrity failures. Explicit Force Launch remains available for warned semantic replacement conflicts only.
+- Keep native and managed diagnostics consistent. Exercise matching, mismatching, unavailable and rollback paths; do not hide a disagreement by loosening one consumer.
+
+## 6. Build and documentation checks
+
+- Target Windows x64 and the host calling convention. Use the [native build](../../scripts/build.ps1), [desktop build](../../scripts/build_app.ps1), project files and CI for toolchain settings. Preserve Unicode, layout checks, public C compatibility and the WPF desktop boundary. Keep dependencies minimal and pinned; do not introduce a new UI stack or package dependency by default.
+- Build and run the affected tests without relying on installed mods. For public contract changes update native and managed consumers, tests, examples and the matching `docs/dev/api/` mirrors in the same change. Run [CI gates](../../scripts/verify_ci_gates.ps1) for isolation, mirror parity and companion SDK checks.
+- Keep [architecture](../architecture.md), [authoring guidance](../mod-authoring-guide.md) and [developer references](../dev/README.md) aligned. Record host-specific evidence in tracked tests or technical notes before adopting it. Do not require a private archive to understand or reproduce a contract.
+- Change Agent guidance when an enduring rule, verification source or ownership boundary changes, not for routine releases. Keep confirmed diagnostic lessons in [Level 3](./level-3-pitfalls.md), not a roadmap or work log.

@@ -149,6 +149,25 @@ await RunTestAsync("DtoDeserialization_WorldAndAssetSnapshots", () =>
     return Task.CompletedTask;
 });
 
+await RunTestAsync("Tools_RequireExactGameInstance", async () =>
+{
+    var target = new GameInstance(123, DateTime.UtcNow, @"C:\Test\BF1OFFLINE.exe");
+    Assert(target.Matches(target), "valid offline instance");
+    var vanilla = target with { ExecutablePath = @"C:\Test\bf1.exe" };
+    Assert(vanilla.Matches(vanilla), "valid vanilla instance");
+    Assert(!target.Matches(vanilla), "changed executable");
+    Assert(!target.Matches(target with { Pid = 124 }), "different PID");
+    Assert(!target.Matches(target with { StartedUtc = target.StartedUtc.AddSeconds(1) }), "recycled PID");
+    var other = target with { ExecutablePath = @"C:\Test\other.exe" };
+    Assert(!other.Matches(other), "other apps excluded");
+    var missing = target with { ExecutablePath = "" };
+    Assert(!missing.Matches(missing), "reject missing path");
+    Assert(LauncherService.FindGameInstances().All(g => g.Matches(g)), "enumeration filters unknown instances");
+    try { await LauncherService.StopGameAsync(target with { Pid = int.MaxValue }); }
+    catch (ArgumentException) { return; }
+    throw new Exception("Expected unavailable process to be rejected");
+});
+
 await RunTestAsync("LauncherService_DiscoverRepoRoot", () =>
 {
     string root = LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory);
