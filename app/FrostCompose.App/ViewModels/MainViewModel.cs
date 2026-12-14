@@ -156,7 +156,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             StartupStatus = "正在检测运行中的游戏…";
             await PollRuntimeStatusAsync();
             if (_disposed) return;
-            AddLog("INFO", IsDevMode ? "启动器已就绪（--dev-mode：已跳过数据包可信校验）" : "启动器已就绪");
+            AddLog("INFO", IsDevMode ? "启动器已就绪（--dev-mode：使用独立的开发数据包目录，仍须通过可信校验）" : "启动器已就绪");
             if (!IsDevMode) _ = SyncTrustedCatalogOnStartupAsync();
         }
         catch (Exception ex)
@@ -538,8 +538,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 OnPropertyChanged(nameof(VanillaBackupStatusText));
                 OnPropertyChanged(nameof(HasForeignFiles));
                 OnPropertyChanged(nameof(ForeignFilesSummary));
-                OnPropertyChanged(nameof(CredentialsStatusText));
-                OnPropertyChanged(nameof(HasSavedCredentials));
                 RaiseAllCanExecute();
             }
         }
@@ -654,31 +652,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         : $"检测到 {EnvironmentSnapshot.ForeignFiles.Count} 个非托管文件：{string.Join("、", EnvironmentSnapshot.ForeignFiles.Take(4))}" +
           (EnvironmentSnapshot.ForeignFiles.Count > 4 ? " 等" : "");
 
-    // Denuvo / Offline Auth
-    private string _credentialsEmail = "";
-    public string CredentialsEmail
-    {
-        get => _credentialsEmail;
-        set => SetProperty(ref _credentialsEmail, value);
-    }
-
+    // Offline player identity
     private string _credentialsPlayerName = "FrostPlayer";
     public string CredentialsPlayerName
     {
         get => _credentialsPlayerName;
         set => SetProperty(ref _credentialsPlayerName, value);
-    }
-
-    public bool HasSavedCredentials => EnvironmentSnapshot.HasConfiguredCredentials;
-    public string CredentialsStatusText => EnvironmentSnapshot.HasLicenseCache
-        ? (!string.IsNullOrWhiteSpace(EnvironmentSnapshot.ConfiguredEmail) ? "已授权 · 已保存账号" : "已授权")
-        : (!string.IsNullOrWhiteSpace(EnvironmentSnapshot.ConfiguredEmail) ? "已保存账号（启动时自动授权）" : "未授权");
-
-    private bool _isAuthExpanded;
-    public bool IsAuthExpanded
-    {
-        get => _isAuthExpanded;
-        set => SetProperty(ref _isAuthExpanded, value);
     }
 
     // Inline feedback banner
@@ -1048,7 +1027,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public bool SaveCredentials(string password)
+    public bool SaveOfflinePlayerName()
     {
         if (string.IsNullOrWhiteSpace(GameDirectory))
         {
@@ -1056,27 +1035,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return false;
         }
 
-        var res = _envService.SaveOfflineCredentials(GameDirectory, CredentialsEmail, password, CredentialsPlayerName);
+        var res = _envService.SaveOfflinePlayerName(GameDirectory, CredentialsPlayerName);
         if (res.Ok)
         {
             AddLog("OK", res.Message);
             SetFeedback(res.Message, "success");
             RefreshEnvironmentSnapshot(logErrors: false);
-            IsAuthExpanded = false;
             return true;
         }
 
         AddLog("ERR", res.Message);
         SetFeedback(res.Message, "error");
         return false;
-    }
-
-    public void ClearLicenseCache()
-    {
-        var res = _envService.ClearLicenseCache();
-        AddLog(res.Ok ? "OK" : "ERR", res.Message);
-        SetFeedback(res.Message, res.Ok ? "success" : "error");
-        RefreshEnvironmentSnapshot(logErrors: false);
     }
 
     private bool _isImportingMod;
@@ -1360,22 +1330,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (_disposed || IsGameRunning) return;
         StartupStatus = "正在启动 Battlefield 1…";
         {
-            string exePath = _envService.OfflineHostExePath;
-            var (expectExeSha, expectDbSha) = IsDevMode ? ("", "") : _envService.GetExpectedInstalledHashes();
-            string eaAuthFile = File.Exists(_envService.EncryptedAuthPath) ? _envService.EncryptedAuthPath : "";
             AddLog("INFO", forceLaunch ? "正在强制启动离线版（数据包隔离模式）..." : "正在启动离线版（数据包隔离模式）...");
-            var res = await _launcher.LaunchAndInjectAsync(
-                exePath,
-                LaunchArgs,
-                LaunchDelayMs,
-                LaunchEarlyInject,
-                forceLaunch,
-                gameAssetsDir: GameDirectory,
-                playerName: EnvironmentSnapshot.ConfiguredPlayerName,
-                devMode: IsDevMode,
-                expectExeSha256: expectExeSha,
-                expectDbdataSha256: expectDbSha,
-                eaAuthFile: eaAuthFile);
+            _earlyExitChecked = true;
+            _targetGamePid = 0;
+            var res = await _launcher.LaunchAndInjectAsync(_envService.DatapackDir, GameDirectory,
+                EnvironmentSnapshot.ConfiguredPlayerName, LaunchArgs, forceLaunch, IsDevMode);
 
             if (res.Ok)
             {
@@ -1391,13 +1350,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 }
                 _lastOfflineLaunchUtc = DateTime.UtcNow;
                 _earlyExitChecked = false;
-                AddLog("OK", "离线版已启动");
-                SetFeedback("离线版已启动", "success");
+                AddLog("OK", $"离线进程已启动（PID {_targetGamePid}），等待游戏初始化");
+                SetFeedback("离线进程已启动，等待游戏初始化", "success");
+                _ = ObserveHostExitAsync(_targetGamePid, _lastOfflineLaunchUtc);
             }
             else
             {
                 AddLog("ERR", string.IsNullOrWhiteSpace(res.Output) ? $"启动失败 (退出码 {res.ExitCode})" : res.Output);
-                SetFeedback("启动失败，请查看日志了解详情", "error");
+                SetFeedback(res.ExitCode == 8 ? $"BF1 提前退出：{res.Output}" : "启动失败，请查看日志了解详情", "error");
             }
 
             if (res.Ok) StartupStatus = "正在确认游戏进程与运行时连接…";
@@ -1446,37 +1406,29 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void ReportEarlyExitLicenseFailureIfAny()
+    private async Task ObserveHostExitAsync(int pid, DateTime launch)
     {
+        string? detail = null;
         try
         {
-            var snap = _launcher.ReadRuntimeLogTailFast(maxLines: 80);
-            if (!snap.Exists || snap.Lines.Count == 0) return;
-
-            string? errLine = snap.Lines.LastOrDefault(l =>
-                l.Contains("online license acquisition failed", StringComparison.OrdinalIgnoreCase) ||
-                l.Contains("ERR_OFFLINE_LICENSE_MISSING", StringComparison.OrdinalIgnoreCase));
-            if (string.IsNullOrWhiteSpace(errLine)) return;
-
-            string detail = "";
-            var m = System.Text.RegularExpressions.Regex.Match(errLine, @"(?:error|detail)=([^\r\n]+)$");
-            if (m.Success) detail = m.Groups[1].Value.Trim();
-
-            string msg = string.IsNullOrEmpty(detail)
-                ? "离线启动中止：缺少本地 D 加密授权缓存，请在「D 加密授权」中填写 EA 账号密码后重试"
-                : detail.Contains("INVALID_PASSWORD", StringComparison.OrdinalIgnoreCase)
-                    ? $"离线启动中止：EA 授权被拒绝（{detail}），请检查账号密码（若开启了两步验证/无密码登录请先通过 Origin/EA 客户端激活一次）"
-                    : $"离线启动中止：EA 在线授权失败（{detail}），请检查账号密码或网络设置";
-
-            AddLog("ERR", msg);
-            SetFeedback(msg, "error");
-            IsAuthExpanded = true;
-            RefreshEnvironmentSnapshot(logErrors: false);
+            using var process = Process.GetProcessById(pid);
+            _ = process.SafeHandle;
+            if (process.StartTime.ToUniversalTime() > launch) return;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            await process.WaitForExitAsync(timeout.Token);
+            detail = $"退出码 0x{process.ExitCode:X8}，运行 {(process.ExitTime - process.StartTime).TotalSeconds:F2} 秒";
         }
-        catch
+        catch (OperationCanceledException) { return; }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
-            // Ignore diagnostic log read errors
+            if (ex is System.ComponentModel.Win32Exception) return;
+            detail = "进程已结束，未能取得退出码";
         }
+        if (_disposed || launch != _lastOfflineLaunchUtc || _earlyExitChecked) return;
+        _earlyExitChecked = true;
+        string message = $"BF1 启动后提前退出（PID {pid}，{detail}）";
+        AddLog("WARN", message);
+        SetFeedback(message, "warning");
     }
 
     private async Task RefreshEnvironmentAsync()
@@ -1493,10 +1445,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         EnvironmentSnapshot = snap;
 
-        if (!string.IsNullOrWhiteSpace(snap.ConfiguredEmail))
-        {
-            CredentialsEmail = snap.ConfiguredEmail;
-        }
         if (!string.IsNullOrWhiteSpace(snap.ConfiguredPlayerName))
         {
             CredentialsPlayerName = snap.ConfiguredPlayerName;
@@ -1606,7 +1554,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private async Task LoadInstancesAsync(GameInstance? stopped = null)
     {
-        var list = await Task.Run(LauncherService.FindGameInstances);
+        var list = await Task.Run(() => LauncherService.FindGameInstances(_envService.OfflineHostExePath, _envService.StateDir));
         if (stopped is not null) list.RemoveAll(stopped.Matches);
         var previous = SelectedInstance;
         GameInstances.Clear();
@@ -1661,8 +1609,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             var proc = await Task.Run(() =>
             {
-                var off = LauncherService.ProbeGameProcess("BF1OFFLINE");
-                if (off.IsRunning) return off;
+                var host = _envService.OfflineHostExePath;
+                if (host.Length > 0)
+                {
+                    var off = LauncherService.ProbeGameProcess(Path.GetFileName(host));
+                    if (off.IsRunning && LauncherService.IsWorkspaceHost(off.ExecutablePath, host, _envService.StateDir)) return off;
+                }
                 return LauncherService.ProbeGameProcess("bf1");
             });
 
@@ -1683,12 +1635,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     RefreshModCatalogLocal();
                 }
 
-                if (!_earlyExitChecked && _lastOfflineLaunchUtc != DateTime.MinValue &&
-                    (DateTime.UtcNow - _lastOfflineLaunchUtc).TotalSeconds is >= 1.5 and <= 45.0)
-                {
-                    _earlyExitChecked = true;
-                    ReportEarlyExitLicenseFailureIfAny();
-                }
                 return;
             }
 
@@ -1747,7 +1693,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         IsBusy = true;
         try
         {
-            string target = string.IsNullOrWhiteSpace(GameProcessName) ? "BF1OFFLINE.exe" : GameProcessName;
+            if (string.IsNullOrWhiteSpace(GameProcessName)) return;
+            string target = GameProcessName;
             AddLog("INFO", $"正在附加运行时至 {target}...");
             var res = await _launcher.AttachAsync(target);
             AddLog(res.Ok ? "OK" : "ERR", string.IsNullOrWhiteSpace(res.Output) ? (res.Ok ? "附加成功" : "附加失败") : res.Output);
@@ -1764,7 +1711,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         IsBusy = true;
         try
         {
-            string target = string.IsNullOrWhiteSpace(GameProcessName) ? "BF1OFFLINE.exe" : GameProcessName;
+            if (string.IsNullOrWhiteSpace(GameProcessName)) return;
+            string target = GameProcessName;
             AddLog("INFO", $"正在卸载运行时 ({target})...");
             var res = await _launcher.EjectAsync(target);
             AddLog(res.Ok ? "OK" : "ERR", string.IsNullOrWhiteSpace(res.Output) ? (res.Ok ? "卸载成功" : "卸载失败") : res.Output);

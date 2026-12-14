@@ -90,7 +90,7 @@ Add only confirmed, non-obvious lessons in `Symptom → Root cause → Fix / Rul
 
 - **Symptom:** An isolated launch fails to find assets although its working directory is correct.
 - **Root cause:** The host resolved some resources relative to the executable, not the working directory.
-- **Fix / Rule:** Verify actual path resolution and the accepted isolated layout. Validate link targets and remove only owned links, never their contents. A junction does not enforce read-only access.
+- **Fix / Rule:** Verify actual path resolution and the accepted isolated layout. Validate link targets and remove only owned links, never their contents. On Windows, a cross-volume junction and its target can compare unequal with `std::filesystem::equivalent` on some toolchains. Follow each directory with a handle and compare the volume and file ID, failing closed when identity cannot be established. A junction does not enforce read-only access.
 
 ## 15. Host-dependent — Local platform traffic and framework IPC use different framing
 

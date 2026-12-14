@@ -4,6 +4,8 @@
 
 #include "bf1/lsx/offline_bootstrap.hpp"
 #include "core/log.hpp"
+#include "core/memory.hpp"
+#include "core/pattern_scanner.hpp"
 
 #include <atomic>
 #include <cstdlib>
@@ -31,12 +33,40 @@ using RegOpenKeyExWFn  = LSTATUS(WINAPI*)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY);
 using RegQueryValueWFn = LSTATUS(WINAPI*)(HKEY, LPCWSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
 using RegCloseKeyFn    = LSTATUS(WINAPI*)(HKEY);
 using CreateMutexExWFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+using PlatformLaunchCheckFn = void(__fastcall*)(void*);
 
-ConnectFn        g_orig_connect   = nullptr;
-RegOpenKeyExWFn  g_orig_reg_open  = nullptr;
-RegQueryValueWFn g_orig_reg_query = nullptr;
-RegCloseKeyFn    g_orig_reg_close = nullptr;
-CreateMutexExWFn g_orig_mutex_ex  = nullptr;
+ConnectFn             g_orig_connect        = nullptr;
+RegOpenKeyExWFn       g_orig_reg_open       = nullptr;
+RegQueryValueWFn      g_orig_reg_query      = nullptr;
+RegCloseKeyFn         g_orig_reg_close      = nullptr;
+CreateMutexExWFn      g_orig_mutex_ex       = nullptr;
+PlatformLaunchCheckFn g_orig_platform_check = nullptr;
+
+void __fastcall detour_platform_launch_check(void* /*self*/) {
+    // Offline launcher identity is already verified by Stage 0 datapack + process checks.
+}
+
+bool verify_platform_launch_check_body(uintptr_t fn_addr) {
+    // Verify the expected distribution-platform error string reference inside the matched function.
+    constexpr size_t kScanSpan = 0x274;
+    uint8_t body[kScanSpan]{};
+    if (!fc::mem::safe_read_bytes(fn_addr, body, sizeof(body))) return false;
+    constexpr const char kExpectedPrefix[] = "Please launch the game from your distribution platform.";
+    constexpr size_t kPrefixLen = sizeof(kExpectedPrefix) - 1;
+    for (size_t i = 0; i + 7 <= sizeof(body); ++i) {
+        if (body[i] == 0x48 && body[i + 1] == 0x8D && body[i + 2] == 0x15) {
+            uintptr_t target = 0;
+            if (fc::scan::resolve_rip_rel(fn_addr + i, 3, 7, target)) {
+                char msg[kPrefixLen]{};
+                if (fc::mem::safe_read_bytes(target, msg, sizeof(msg)) &&
+                    std::memcmp(msg, kExpectedPrefix, kPrefixLen) == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 
 int64_t now_qpc() {
     LARGE_INTEGER li{};
@@ -224,20 +254,6 @@ NativeLsxConfig OfflineBootstrap::load_config_from_env(std::string& out_instance
 
     const std::string cid = narrow_utf8(get_env_w(L"ContentId"));
     if (!cid.empty()) cfg.content_id = cid;
-
-    const std::wstring lic = get_env_w(L"FC_LICENSE_CACHE_PATH");
-    if (!lic.empty()) {
-        cfg.license_cache_path = lic;
-    } else {
-        cfg.license_cache_path = NativeLsxServer::default_license_cache_path(cfg.content_id);
-    }
-
-    const std::wstring ea_auth = get_env_w(L"FC_EA_AUTH_PATH");
-    if (!ea_auth.empty()) {
-        cfg.ea_auth_path = ea_auth;
-    } else {
-        cfg.ea_auth_path = NativeLsxServer::default_ea_auth_path();
-    }
     return cfg;
 }
 
@@ -245,7 +261,8 @@ bool OfflineBootstrap::start_stage0(
     fc::core::InlineHookManager& hook_mgr,
     const NativeLsxConfig& cfg,
     const std::string& instance_id,
-    std::string& out_error) {
+    std::string& out_error,
+    const fc::pe::ModuleFingerprint* host_fp) {
     if (active_.load(std::memory_order_acquire)) return true;
 
     instance_id_ = instance_id;
@@ -337,6 +354,55 @@ bool OfflineBootstrap::start_stage0(
         });
     }
 
+    // 5. BF1 5161504 parent-process distribution-platform check (reversible unique AOB + string xref verification).
+    // BF1 5161504 verifies that its parent process is signed by "Electronic Arts, Inc." (EA App/Origin),
+    // which rejects fc_launcher.exe with a MessageBox + TerminateProcess(0x32).
+    if (host_fp != nullptr && host_fp->image_base != 0) {
+        constexpr std::string_view kPlatformCheckSig =
+            "48 8B C4 55 41 54 41 55 41 56 41 57 "
+            "48 8D 68 A1 48 81 EC 90 00 00 00 "
+            "48 C7 45 C7 FE FF FF FF "
+            "48 89 58 08 48 89 70 18 48 89 78 20 "
+            "45 33 E4 44 89 65 6F "
+            "8B 05 ? ? ? ? 85 C0 75 0D E8 ? ? ? ? 85 C0 0F 84";
+        fc::scan::CompiledPattern pat{};
+        if (fc::scan::parse_ida_pattern(kPlatformCheckSig, pat)) {
+            const auto hits = fc::scan::scan_module_exec(*host_fp, pat);
+            if (hits.size() == 1) {
+                const uintptr_t fn_addr = hits[0];
+                if (verify_platform_launch_check_body(fn_addr)) {
+                    static constexpr uint8_t kExpectedPrologue[12] = {
+                        0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54,
+                        0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+                    };
+                    std::string p_err;
+                    if (hook_mgr.install("fc_core_lsx", fn_addr,
+                                         reinterpret_cast<void*>(&detour_platform_launch_check),
+                                         reinterpret_cast<void**>(&g_orig_platform_check),
+                                         kExpectedPrologue, sizeof(kExpectedPrologue), -1000,
+                                         hook_platform_check_, p_err)) {
+                        char rva_hex[32]{};
+                        std::snprintf(rva_hex, sizeof(rva_hex), "0x%llX",
+                                      static_cast<unsigned long long>(fn_addr - host_fp->image_base));
+                        fc::log::info("lsx", "installed offline distribution-platform launch hook", {
+                            {"rva", rva_hex}
+                        });
+                    } else {
+                        out_error = "distribution-platform launch hook failed: " + p_err;
+                        shutdown(hook_mgr);
+                        return false;
+                    }
+                } else {
+                    fc::log::warn("lsx", "distribution-platform check signature matched but string xref verification failed");
+                }
+            } else if (hits.size() > 1) {
+                fc::log::warn("lsx", "distribution-platform check signature non-unique; skipping hook", {
+                    {"matches", std::to_string(hits.size())}
+                });
+            }
+        }
+    }
+
     g_reg_virt_enabled.store(true, std::memory_order_release);
     stage0_ready_qpc_ = now_qpc();
     active_.store(true, std::memory_order_release);
@@ -354,7 +420,8 @@ void OfflineBootstrap::shutdown(fc::core::InlineHookManager& hook_mgr) {
     g_reg_virt_enabled.store(false, std::memory_order_release);
     g_redirect_port.store(0, std::memory_order_release);
 
-    if (hook_mutex_ex_  != 0) { hook_mgr.uninstall(hook_mutex_ex_);  hook_mutex_ex_  = 0; }
+    if (hook_platform_check_ != 0) { hook_mgr.uninstall(hook_platform_check_); hook_platform_check_ = 0; }
+    if (hook_mutex_ex_       != 0) { hook_mgr.uninstall(hook_mutex_ex_);       hook_mutex_ex_       = 0; }
     if (hook_reg_close_ != 0) { hook_mgr.uninstall(hook_reg_close_); hook_reg_close_ = 0; }
     if (hook_reg_query_ != 0) { hook_mgr.uninstall(hook_reg_query_); hook_reg_query_ = 0; }
     if (hook_reg_open_  != 0) { hook_mgr.uninstall(hook_reg_open_);  hook_reg_open_  = 0; }
@@ -370,13 +437,12 @@ OfflineBootstrapTelemetry OfflineBootstrap::telemetry() const {
     t.lsx_port = s.listen_port;
     t.ws2_hooked = (hook_connect_ != 0);
     t.reg_virtualizer_ready = (hook_reg_open_ != 0 && hook_reg_query_ != 0);
+    t.platform_check_hooked = (hook_platform_check_ != 0);
     t.stage0_ready_qpc = stage0_ready_qpc_;
     t.first_reg_query_qpc = g_first_reg_query_qpc.load(std::memory_order_acquire);
     t.first_lsx_connect_qpc = g_first_lsx_connect_qpc.load(std::memory_order_acquire);
     t.lsx_connections = s.connections_accepted;
     t.lsx_requests = s.requests_handled;
-    t.license_served = s.license_served;
-    t.license_missing = s.license_missing;
     t.persona_id = s.persona_id;
     t.user_id = s.user_id;
     t.player_name = s.player_name;

@@ -40,6 +40,8 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/build.ps1 -Config Release -Clean
+          ./tests/inspect_bf1_host.ps1
+          python ./tests/datapack_smoke.py
 
       - name: Build WPF App & Run .NET Tests
         shell: pwsh

@@ -21,7 +21,7 @@ Look up values in the checkout instead of copying them into Agent instructions:
 | Native ABI, layouts, results and callbacks | [`fc_sdk.h`](../../runtime/sdk/fc_sdk.h) (`FC_SDK_ABI_VERSION`) and [C consumer check](../../tests/sdk_c11_check.c) |
 | Manifest compatibility and lifecycle | [`conflict_solver.hpp`](../../runtime/core/conflict_solver.hpp) (`kRequiredManifestSchemaVersion`, `LifecycleState`), [`ModManifest.cs`](../../app/FrostCompose.ModUI.Contracts/ModManifest.cs) (`RequiredSchemaVersion`) and [shared test vectors](../../tests/conflict_solver_vectors.json) |
 | Payload identity and network classification | [Native audit](../../runtime/core/mod_audit.cpp) and [desktop audit](../../app/FrostCompose.App/Services/ModAuditService.cs) |
-| Datapack contract and host acceptance | [Desktop import and validation](../../app/FrostCompose.App/Services/OfflineEnvironmentService.cs), [native preflight](../../launcher/main.cpp) and [release catalog](../../official_datapack_releases.json) |
+| Datapack contract and host acceptance | [Desktop import](../../app/FrostCompose.App/Services/DatapackV3.cs), [catalog sources](../../app/FrostCompose.App/Services/OfflineEnvironmentService.cs), [native verification](../../runtime/core/datapack.cpp) and [launcher](../../launcher/main.cpp) |
 | IPC framing, limits and errors | [Native server](../../runtime/core/ipc_server.hpp), [wire implementation](../../runtime/core/ipc_server.cpp) and [desktop client](../../app/FrostCompose.App/Services/FrostIpcClient.cs) |
 | Startup, readiness and cleanup | [Runtime host](../../runtime/runtime_host.cpp), [DLL entry point](../../runtime/dllmain.cpp) and [launcher](../../launcher/main.cpp) |
 

@@ -88,6 +88,7 @@ Invoke-Tool $Gcc @("-std=c11", "-m64", "-Wall", "-Wextra", "-Werror", "-I$RepoRo
 Write-Host "[2/6] Compiling runtime/core (engine-agnostic)..."
 $CoreSources = @(
     "runtime\core\log.cpp",
+    "runtime\core\datapack.cpp",
     "runtime\core\memory.cpp",
     "runtime\core\pe_info.cpp",
     "runtime\core\pattern_scanner.cpp",
@@ -147,23 +148,23 @@ foreach ($src in $RuntimeSources) {
     $RuntimeObjs += $fullObj
 }
 $RuntimeDll = Join-Path $BuildDir "fc_runtime.dll"
-Invoke-Tool $Gxx (@("-shared", "-m64") + $CoreObjs + $Bf1Objs + $RuntimeObjs + $StaticLinkFlags + @("-lbcrypt", "-lcrypt32", "-lwinhttp", "-lpsapi", "-luser32", "-lws2_32", "-ladvapi32", "-o", $RuntimeDll))
+Invoke-Tool $Gxx (@("-shared", "-m64") + $CoreObjs + $Bf1Objs + $RuntimeObjs + $StaticLinkFlags + @("-lbcrypt", "-lpsapi", "-luser32", "-lws2_32", "-ladvapi32", "-o", $RuntimeDll))
 
 Write-Host "[5/6] Building build\fc_launcher.exe..."
 $LauncherSrc = Join-Path $RepoRoot "launcher\main.cpp"
 $LauncherExe = Join-Path $BuildDir "fc_launcher.exe"
 $ConflictSolverObj = Join-Path $ObjDir "runtime_core_conflict_solver.cpp.o"
 $ModAuditObj = Join-Path $ObjDir "runtime_core_mod_audit.cpp.o"
-Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $LauncherSrc, $ConflictSolverObj, $ModAuditObj) + $StaticLinkFlags + @("-lbcrypt", "-lshell32", "-o", $LauncherExe))
+Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $LauncherSrc, $ConflictSolverObj, $ModAuditObj, (Join-Path $ObjDir "runtime_core_datapack.cpp.o")) + $StaticLinkFlags + @("-lbcrypt", "-lshell32", "-o", $LauncherExe))
 
 Write-Host "[6/6] Building test binaries..."
 $TestExe = Join-Path $BuildDir "fc_core_tests.exe"
 $TestSrc = Join-Path $RepoRoot "tests\core_tests.cpp"
-Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $TestSrc) + $CoreObjs + $Bf1Objs + $StaticLinkFlags + @("-lbcrypt", "-lcrypt32", "-lwinhttp", "-lpsapi", "-luser32", "-lws2_32", "-ladvapi32", "-o", $TestExe))
+Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $TestSrc) + $CoreObjs + $Bf1Objs + $StaticLinkFlags + @("-lbcrypt", "-lpsapi", "-luser32", "-lws2_32", "-ladvapi32", "-o", $TestExe))
 
 $DummyExe = Join-Path $BuildDir "fc_dummy_host.exe"
 $DummySrc = Join-Path $RepoRoot "tests\dummy_host.cpp"
-Invoke-Tool $Gxx ($CommonCxxFlags + @($DummySrc) + $StaticLinkFlags + @("-o", $DummyExe))
+Invoke-Tool $Gxx ($CommonCxxFlags + @($DummySrc) + $StaticLinkFlags + @("-luser32", "-o", $DummyExe))
 
 Write-Host "Verifying fc_runtime.dll import table (must have zero MSYS2 DLL dependencies)..."
 $Imports = & $Objdump -p $RuntimeDll | Select-String -Pattern "DLL Name:"

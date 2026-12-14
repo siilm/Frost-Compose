@@ -86,6 +86,7 @@ private:
     HMODULE                          self_module_ = nullptr;
     std::wstring                     runtime_dir_;
     std::string                      instance_id_;
+    std::string                      host_profile_, host_build_, datapack_version_, runtime_profile_;
     std::wstring                     ipc_pipe_name_;
     std::atomic<bool>                initialized_{false};
     std::atomic<bool>                shutting_down_{false};

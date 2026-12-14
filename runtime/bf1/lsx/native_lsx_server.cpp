@@ -1,12 +1,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#include <dpapi.h>
-#include <winhttp.h>
 
 #include "bf1/lsx/native_lsx_server.hpp"
 #include "bf1/lsx/lsx_crypto.hpp"
-#include "core/json_mini.hpp"
 #include "core/log.hpp"
 
 #include <algorithm>
@@ -14,9 +11,6 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <vector>
 
 namespace fc::bf1::lsx {
@@ -165,121 +159,6 @@ std::string make_get_config_response(const std::string& id, const std::string& s
         "</Response></LSX>";
 }
 
-} // namespace
-
-NativeLsxServer::~NativeLsxServer() {
-    stop();
-}
-
-std::wstring NativeLsxServer::default_license_cache_path(const std::string& content_id) {
-    wchar_t buf[MAX_PATH * 2]{};
-    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
-    std::filesystem::path base = (n > 0 && n < std::size(buf))
-        ? std::filesystem::path(std::wstring(buf, n))
-        : std::filesystem::temp_directory_path();
-    const std::string cid = content_id.empty() ? "1026023" : content_id;
-    return (base / L"FrostCompose" / L"licenses" / (std::wstring(cid.begin(), cid.end()) + L".lic")).wstring();
-}
-
-std::wstring NativeLsxServer::default_ea_auth_path() {
-    wchar_t buf[MAX_PATH * 2]{};
-    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
-    std::filesystem::path base = (n > 0 && n < std::size(buf))
-        ? std::filesystem::path(std::wstring(buf, n))
-        : std::filesystem::temp_directory_path();
-    return (base / L"FrostCompose" / L"state" / L"ea_auth.dpapi").wstring();
-}
-
-namespace {
-
-std::string url_encode_ascii(const std::string& raw) {
-    static const char kHex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(raw.size() * 3u);
-    for (unsigned char c : raw) {
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '_' || c == '.' || c == '~') {
-            out.push_back(static_cast<char>(c));
-        } else {
-            out.push_back('%');
-            out.push_back(kHex[(c >> 4) & 0xFu]);
-            out.push_back(kHex[c & 0xFu]);
-        }
-    }
-    return out;
-}
-
-bool load_dpapi_ea_credentials(
-    const std::wstring& path,
-    std::string& out_email,
-    std::string& out_password) {
-    out_email.clear();
-    out_password.clear();
-    if (path.empty()) return false;
-
-    std::ifstream ifs(std::filesystem::path(path), std::ios::binary);
-    if (!ifs.is_open()) {
-        fc::log::warn("lsx", "DPAPI EA auth file open failed", {
-            {"path_len", std::to_string(path.size())}
-        });
-        return false;
-    }
-    std::vector<uint8_t> cipher((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (cipher.empty() || cipher.size() > 64u * 1024u) {
-        fc::log::warn("lsx", "DPAPI EA auth file invalid size", {
-            {"size", std::to_string(cipher.size())}
-        });
-        return false;
-    }
-
-    DATA_BLOB in_blob{};
-    in_blob.cbData = static_cast<DWORD>(cipher.size());
-    in_blob.pbData = cipher.data();
-    DATA_BLOB out_blob{};
-    if (!CryptUnprotectData(&in_blob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
-        fc::log::warn("lsx", "CryptUnprotectData failed on EA auth blob", {
-            {"win32_err", std::to_string(GetLastError())}
-        });
-        return false;
-    }
-
-    std::string plain;
-    if (out_blob.pbData && out_blob.cbData > 0) {
-        plain.assign(reinterpret_cast<const char*>(out_blob.pbData), out_blob.cbData);
-        SecureZeroMemory(out_blob.pbData, out_blob.cbData);
-    }
-    if (out_blob.pbData) LocalFree(out_blob.pbData);
-
-    const bool ok_e = fc::json::extract_string_param(plain, "email", out_email);
-    const bool ok_p = fc::json::extract_string_param(plain, "password", out_password);
-    if (!plain.empty()) SecureZeroMemory(plain.data(), plain.size());
-    if (!ok_e || !ok_p || out_email.empty() || out_password.empty()) {
-        fc::log::warn("lsx", "DPAPI EA auth JSON missing email or password", {
-            {"ok_e", ok_e ? "true" : "false"},
-            {"ok_p", ok_p ? "true" : "false"}
-        });
-        return false;
-    }
-    return true;
-}
-
-bool save_cached_license_token(
-    const std::wstring& path,
-    const std::string& content_id,
-    const std::string& token) {
-    if (path.empty() || token.empty()) return false;
-    std::error_code ec;
-    const std::filesystem::path p(path);
-    if (!p.parent_path().empty()) {
-        std::filesystem::create_directories(p.parent_path(), ec);
-    }
-    std::ofstream ofs(p, std::ios::out | std::ios::trunc);
-    if (!ofs.is_open()) return false;
-    const std::string cid = content_id.empty() ? "1026023" : content_id;
-    ofs << cid << "||" << token << "\n";
-    return ofs.good();
-}
-
 std::string extract_xml_element_text(const std::string& xml, const char* tag_name) {
     const std::string open = std::string("<") + tag_name + ">";
     const std::string close = std::string("</") + tag_name + ">";
@@ -290,174 +169,10 @@ std::string extract_xml_element_text(const std::string& xml, const char* tag_nam
     return trim_copy(xml.substr(s + open.size(), e - (s + open.size())));
 }
 
-bool acquire_ea_license_online_once(
-    const std::string& content_id,
-    const std::string& request_ticket_param,
-    const std::string& email,
-    const std::string& password,
-    std::string& out_token,
-    std::string& out_err,
-    std::string& out_ea_code) {
-    out_token.clear();
-    out_err.clear();
-    out_ea_code.clear();
-
-    const std::string cid = content_id.empty() ? "1026023" : content_id;
-    std::string query_utf8 =
-        "/licenses?contentId=" + url_encode_ascii(cid) +
-        "&machineHash=1&ea_email=" + url_encode_ascii(email) +
-        "&ea_password=" + url_encode_ascii(password) +
-        "&requestToken=" + request_ticket_param +
-        "&requestType=0";
-
-    std::wstring query_w(query_utf8.begin(), query_utf8.end());
-    SecureZeroMemory(query_utf8.data(), query_utf8.size());
-
-    HINTERNET hSession = WinHttpOpen(L"EACTransaction", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) {
-        SecureZeroMemory(query_w.data(), query_w.size() * sizeof(wchar_t));
-        out_err = "WinHttpOpen failed";
-        return false;
-    }
-    WinHttpSetTimeouts(hSession, 15000, 15000, 15000, 15000);
-
-    HINTERNET hConnect = WinHttpConnect(hSession, L"proxy.novafusion.ea.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
-    HINTERNET hRequest = hConnect
-        ? WinHttpOpenRequest(hConnect, L"GET", query_w.c_str(), nullptr,
-                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
-        : nullptr;
-    SecureZeroMemory(query_w.data(), query_w.size() * sizeof(wchar_t));
-
-    static constexpr wchar_t kExtraHeaders[] = L"X-Requester-Id: Origin Online Activation\r\n";
-
-    std::string body;
-    DWORD status_code = 0;
-    DWORD last_win32_err = 0;
-    bool http_ok = false;
-    if (hRequest &&
-        WinHttpSendRequest(hRequest, kExtraHeaders, static_cast<DWORD>(-1L),
-                           WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-        WinHttpReceiveResponse(hRequest, nullptr)) {
-        DWORD sc_len = sizeof(status_code);
-        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &sc_len, WINHTTP_NO_HEADER_INDEX);
-        DWORD avail = 0;
-        while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0 && body.size() < 256u * 1024u) {
-            std::string chunk(avail, '\0');
-            DWORD got = 0;
-            if (!WinHttpReadData(hRequest, chunk.data(), avail, &got) || got == 0) break;
-            body.append(chunk.data(), got);
-        }
-        http_ok = (status_code == 200u);
-    } else {
-        last_win32_err = GetLastError();
-    }
-
-    if (hRequest) WinHttpCloseHandle(hRequest);
-    if (hConnect) WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-
-    if (!http_ok) {
-        if (status_code == 0 && last_win32_err != 0) {
-            out_err = "WinHTTP transport error " + std::to_string(last_win32_err);
-        } else {
-            out_ea_code = extract_xml_attr(body, "code");
-            if (!out_ea_code.empty()) {
-                out_err = "HTTP " + std::to_string(status_code) + " (" + out_ea_code + ")";
-            } else {
-                out_err = "HTTP status " + std::to_string(status_code);
-            }
-        }
-        return false;
-    }
-
-    std::string xml_body;
-    if (!decrypt_ea_license_response(
-            reinterpret_cast<const uint8_t*>(body.data()), body.size(), xml_body)) {
-        out_err = "failed to decrypt EA license response (len=" + std::to_string(body.size()) + ")";
-        return false;
-    }
-    out_token = extract_xml_element_text(xml_body, "GameToken");
-    if (out_token.empty()) {
-        out_err = "GameToken element missing in decrypted license response";
-        return false;
-    }
-    return true;
-}
-
-bool acquire_ea_license_online(
-    const std::string& content_id,
-    const std::string& request_ticket,
-    const std::string& email,
-    const std::string& password,
-    std::string& out_token,
-    std::string& out_err) {
-    out_token.clear();
-    out_err.clear();
-    if (request_ticket.empty() || email.empty() || password.empty()) {
-        out_err = "missing ticket or credentials";
-        return false;
-    }
-
-    // Match EA EACTransaction client: pass RequestTicket verbatim first (avoids double-encoding %XX).
-    std::string ea_code;
-    if (acquire_ea_license_online_once(content_id, request_ticket, email, password, out_token, out_err, ea_code)) {
-        return true;
-    }
-    // If ticket was unencoded Base64 containing '+'/'/'/'=' without '%' and EA reported VALIDATION_FAILED,
-    // retry once with standard percent-encoding.
-    if (ea_code == "VALIDATION_FAILED" && request_ticket.find('%') == std::string::npos) {
-        const std::string encoded = url_encode_ascii(request_ticket);
-        if (encoded != request_ticket) {
-            std::string ea_code2;
-            if (acquire_ea_license_online_once(content_id, encoded, email, password, out_token, out_err, ea_code2)) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 } // namespace
 
-bool NativeLsxServer::load_cached_license_token(
-    const std::wstring& path,
-    const std::string& expected_content_id,
-    std::string& out_token) {
-    out_token.clear();
-    if (path.empty()) return false;
-
-    std::ifstream in(std::filesystem::path(path), std::ios::in);
-    if (!in.is_open()) return false;
-
-    std::string line;
-    std::string fallback_token;
-    while (std::getline(in, line)) {
-        line = trim_copy(line);
-        if (line.empty() || line[0] == '#') continue;
-
-        const size_t sep = line.find("||");
-        if (sep != std::string::npos) {
-            const std::string cid = trim_copy(line.substr(0, sep));
-            const std::string tok = trim_copy(line.substr(sep + 2u));
-            if (tok.empty()) continue;
-            if (expected_content_id.empty() || cid == expected_content_id) {
-                out_token = tok;
-                return true;
-            }
-            if (fallback_token.empty()) fallback_token = tok;
-        } else {
-            // Raw single-line token format
-            out_token = line;
-            return true;
-        }
-    }
-    if (!fallback_token.empty()) {
-        out_token = fallback_token;
-        return true;
-    }
-    return false;
+NativeLsxServer::~NativeLsxServer() {
+    stop();
 }
 
 bool NativeLsxServer::start(const NativeLsxConfig& cfg, std::string& out_error) {
@@ -476,12 +191,6 @@ bool NativeLsxServer::start(const NativeLsxConfig& cfg, std::string& out_error) 
     if (cfg_.user_id == 0) {
         const uint64_t pid = static_cast<uint64_t>(GetCurrentProcessId());
         cfg_.user_id = 1001006900000ULL + (pid % 90000ULL);
-    }
-    if (cfg_.license_cache_path.empty()) {
-        cfg_.license_cache_path = default_license_cache_path(cfg_.content_id);
-    }
-    if (cfg_.ea_auth_path.empty()) {
-        cfg_.ea_auth_path = default_ea_auth_path();
     }
 
     WSADATA wsa{};
@@ -529,8 +238,6 @@ bool NativeLsxServer::start(const NativeLsxConfig& cfg, std::string& out_error) 
     connections_accepted_.store(0, std::memory_order_release);
     requests_handled_.store(0, std::memory_order_release);
     first_accept_qpc_.store(0, std::memory_order_release);
-    license_served_.store(false, std::memory_order_release);
-    license_missing_.store(false, std::memory_order_release);
     ready_qpc_.store(now_qpc(), std::memory_order_release);
     running_.store(true, std::memory_order_release);
 
@@ -538,9 +245,7 @@ bool NativeLsxServer::start(const NativeLsxConfig& cfg, std::string& out_error) 
 
     fc::log::info("lsx", "NativeLsxServer listening", {
         {"port", std::to_string(listen_port_.load())},
-        {"player_name", cfg_.player_name},
-        {"persona_id", std::to_string(cfg_.persona_id)},
-        {"user_id", std::to_string(cfg_.user_id)}
+        {"identity_configured", !cfg_.player_name.empty() && cfg_.persona_id && cfg_.user_id ? "true" : "false"}
     });
     return true;
 }
@@ -593,8 +298,6 @@ NativeLsxStats NativeLsxServer::stats() const {
     st.requests_handled = requests_handled_.load(std::memory_order_acquire);
     st.ready_qpc = ready_qpc_.load(std::memory_order_acquire);
     st.first_accept_qpc = first_accept_qpc_.load(std::memory_order_acquire);
-    st.license_served = license_served_.load(std::memory_order_acquire);
-    st.license_missing = license_missing_.load(std::memory_order_acquire);
     st.persona_id = cfg_.persona_id;
     st.user_id = cfg_.user_id;
     st.player_name = cfg_.player_name;
@@ -672,7 +375,7 @@ void NativeLsxServer::handle_client(uintptr_t client_sock_raw) {
             const std::string client_key = extract_xml_attr(frame, "key");
             const std::string peer_cid = extract_xml_element_text(frame, "ContentId");
             if (!peer_cid.empty()) {
-                std::lock_guard<std::mutex> cid_lk(license_acq_mtx_);
+                std::lock_guard<std::mutex> cid_lk(cfg_mtx_);
                 cfg_.content_id = peer_cid;
             }
             if (client_key.empty()) {
@@ -705,9 +408,6 @@ void NativeLsxServer::handle_client(uintptr_t client_sock_raw) {
         }
 
         requests_handled_.fetch_add(1u, std::memory_order_relaxed);
-        fc::log::info("lsx", "LSX request received", {
-            {"snippet", request_xml.substr(0, 120)}
-        });
         const std::string response_xml = build_response_xml(request_xml);
         if (response_xml.empty()) continue;
 
@@ -731,11 +431,19 @@ std::string NativeLsxServer::build_response_xml(const std::string& request_xml) 
     const std::string rid = id.empty() ? "0" : xml_escape(id);
     const std::string sender = recipient.empty() ? "EbisuSDK" : xml_escape(recipient);
 
-    if (request_xml.find("<GetConfig") != std::string::npos) {
+    // Log the selected handler, never the received XML, attributes or unknown tag names.
+    const auto find_handler = [&](const char* tag) {
+        const auto pos = request_xml.find(tag);
+        if (pos != std::string::npos) {
+            fc::log::info("lsx", "LSX request received", {{"handler", tag + 1}});
+        }
+        return pos;
+    };
+    if (find_handler("<GetConfig") != std::string::npos) {
         return make_get_config_response(rid, sender);
     }
 
-    if (request_xml.find("<GetProfile") != std::string::npos) {
+    if (find_handler("<GetProfile") != std::string::npos) {
         return
             "<LSX><Response id=\"" + rid + "\" sender=\"" + sender + "\">"
             "<GetProfileResponse PersonaId=\"" + std::to_string(cfg_.persona_id) +
@@ -747,7 +455,7 @@ std::string NativeLsxServer::build_response_xml(const std::string& request_xml) 
             "</Response></LSX>";
     }
 
-    if (request_xml.find("<GetSetting") != std::string::npos) {
+    if (find_handler("<GetSetting") != std::string::npos) {
         const std::string sid = extract_xml_attr(request_xml, "SettingId");
         std::string val = "false";
         if (sid == "ENVIRONMENT") {
@@ -763,76 +471,7 @@ std::string NativeLsxServer::build_response_xml(const std::string& request_xml) 
             "</Response></LSX>";
     }
 
-    if (request_xml.find("<RequestLicense") != std::string::npos) {
-        std::lock_guard<std::mutex> acq_lk(license_acq_mtx_);
-        std::string token;
-        if (load_cached_license_token(cfg_.license_cache_path, cfg_.content_id, token)) {
-            license_served_.store(true, std::memory_order_release);
-            fc::log::info("lsx", "served cached machine license token", {
-                {"content_id", cfg_.content_id}
-            });
-            return
-                "<LSX><Response sender=\"" + sender + "\" id=\"" + rid + "\">"
-                "<RequestLicenseResponse License=\"" + xml_escape(token) + "\" />"
-                "</Response></LSX>";
-        }
-
-        const std::string req_ticket = extract_xml_attr(request_xml, "RequestTicket");
-        if (!license_acq_terminal_failed_) {
-            std::string ea_email, ea_password;
-            bool has_creds = load_dpapi_ea_credentials(cfg_.ea_auth_path, ea_email, ea_password);
-            if (!has_creds) {
-                has_creds = load_dpapi_ea_credentials(default_ea_auth_path(), ea_email, ea_password);
-            }
-            if (has_creds && !req_ticket.empty()) {
-                std::string acq_err;
-                const bool acquired = acquire_ea_license_online(
-                    cfg_.content_id, req_ticket, ea_email, ea_password, token, acq_err);
-                if (!ea_password.empty()) SecureZeroMemory(ea_password.data(), ea_password.size());
-                if (!ea_email.empty()) SecureZeroMemory(ea_email.data(), ea_email.size());
-                if (acquired && !token.empty()) {
-                    (void)save_cached_license_token(cfg_.license_cache_path, cfg_.content_id, token);
-                    license_served_.store(true, std::memory_order_release);
-                    last_license_error_.clear();
-                    fc::log::info("lsx", "acquired & cached machine license token online via configured EA credentials", {
-                        {"content_id", cfg_.content_id}
-                    });
-                    return
-                        "<LSX><Response sender=\"" + sender + "\" id=\"" + rid + "\">"
-                        "<RequestLicenseResponse License=\"" + xml_escape(token) + "\" />"
-                        "</Response></LSX>";
-                }
-                last_license_error_ = acq_err;
-                if (acq_err.rfind("HTTP 4", 0) == 0 || acq_err.rfind("HTTP status 4", 0) == 0) {
-                    // Avoid spamming EA's endpoint on dbdata.dll's 5 rapid retries for a terminal 4xx auth rejection.
-                    license_acq_terminal_failed_ = true;
-                }
-                fc::log::warn("lsx", "online license acquisition failed; falling back to missing error", {
-                    {"content_id", cfg_.content_id},
-                    {"error", acq_err}
-                });
-            } else {
-                if (!ea_password.empty()) SecureZeroMemory(ea_password.data(), ea_password.size());
-                if (!ea_email.empty()) SecureZeroMemory(ea_email.data(), ea_email.size());
-                fc::log::warn("lsx", "RequestLicense skipped online acquisition", {
-                    {"has_creds", has_creds ? "true" : "false"},
-                    {"req_ticket_empty", req_ticket.empty() ? "true" : "false"}
-                });
-            }
-        }
-
-        license_missing_.store(true, std::memory_order_release);
-        fc::log::error("lsx", "ERR_OFFLINE_LICENSE_MISSING: no cached machine license token found", {
-            {"content_id", cfg_.content_id},
-            {"detail", last_license_error_}
-        });
-        return
-            "<LSX><Response sender=\"" + sender + "\" id=\"" + rid + "\">"
-            "<ErrorSuccess Code=\"-1610612735\" Description=\"ERR_OFFLINE_LICENSE_MISSING\" />"
-            "</Response></LSX>";
-    }
-
-    if (request_xml.find("<GetGameInfo") != std::string::npos) {
+    if (find_handler("<GetGameInfo") != std::string::npos) {
         const std::string gid = extract_xml_attr(request_xml, "GameInfoId");
         std::string val;
         if (gid == "FREETRIAL") {
@@ -856,7 +495,7 @@ std::string NativeLsxServer::build_response_xml(const std::string& request_xml) 
             "</Response></LSX>";
     }
 
-    if (request_xml.find("<GetAllGameInfo") != std::string::npos) {
+    if (find_handler("<GetAllGameInfo") != std::string::npos) {
         return
             "<LSX><Response id=\"" + rid + "\" sender=\"" + sender + "\">"
             "<GetAllGameInfoResponse InstalledVersion=\"1.0.0.0\""
@@ -870,48 +509,42 @@ std::string NativeLsxServer::build_response_xml(const std::string& request_xml) 
             "</Response></LSX>";
     }
 
-    if (request_xml.find("<IsProgressiveInstallationAvailable") != std::string::npos) {
+    if (find_handler("<IsProgressiveInstallationAvailable") != std::string::npos) {
         return
             "<LSX><Response id=\"" + rid + "\" sender=\"" + sender + "\">"
             "<IsProgressiveInstallationAvailableResponse Available=\"false\" ItemId=\"Origin.OFR.50.0001455\" />"
             "</Response></LSX>";
     }
 
-    if (request_xml.find("<GetInternetConnectedState") != std::string::npos) {
+    if (find_handler("<GetInternetConnectedState") != std::string::npos) {
         return
             "<LSX><Response id=\"" + rid + "\" sender=\"" + sender + "\">"
             "<InternetConnectedState connected=\"1\" />"
             "</Response></LSX>";
     }
 
-    if (request_xml.find("<GetAuthCode") != std::string::npos) {
+    if (find_handler("<GetAuthCode") != std::string::npos) {
         return
             "<LSX><Response id=\"" + rid + "\" sender=\"" + sender + "\">"
             "<GetAuthCodeResponse AuthCode=\"FC_OFFLINE_LOCAL_AUTH\" />"
             "</Response></LSX>";
     }
 
-    if (request_xml.find("<QueryEntitlements") != std::string::npos) {
-        fc::log::info("lsx", "QueryEntitlements request", {
-            {"xml", request_xml}
-        });
+    if (find_handler("<QueryEntitlements") != std::string::npos) {
         return
             "<LSX><Response id=\"" + rid + "\" sender=\"" + sender + "\">"
             "<QueryEntitlementsResponse />"
             "</Response></LSX>";
     }
 
-    if (request_xml.find("<GetPresence") != std::string::npos) {
+    if (find_handler("<GetPresence") != std::string::npos) {
         return
             "<LSX><Response id=\"" + rid + "\" sender=\"" + sender + "\">"
             "<GetPresenceResponse UserId=\"" + std::to_string(cfg_.user_id) + "\" Presence=\"ONLINE\" />"
             "</Response></LSX>";
     }
 
-    fc::log::debug("lsx", "generic OK fallback for LSX request", {
-        {"id", rid},
-        {"sender", sender}
-    });
+    fc::log::info("lsx", "LSX request received", {{"handler", "unknown"}});
     return
         "<LSX><Response id=\"" + rid + "\" sender=\"" + sender + "\">"
         "<ErrorSuccess Code=\"0\" Description=\"OK\" />"

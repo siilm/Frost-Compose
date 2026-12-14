@@ -1,4 +1,5 @@
 #include "runtime_host.hpp"
+#include "core/datapack.hpp"
 
 #include "core/json_mini.hpp"
 #include "core/log.hpp"
@@ -24,7 +25,7 @@ namespace {
 #ifdef FC_RUNTIME_VERSION_RAW
 constexpr const char* kRuntimeVersion = FC_STR(FC_RUNTIME_VERSION_RAW);
 #else
-constexpr const char* kRuntimeVersion = "0.2.0";
+constexpr const char* kRuntimeVersion = "0.3.0";
 #endif
 
 std::string fmt_vec3(const float v[3]) {
@@ -452,6 +453,28 @@ void RuntimeHost::initialize_worker() {
         fp_copy = host_fingerprint_;
     }
 
+    const bool is_bf1_offline = get_env_wstr(L"FC_OFFLINE_MODE") == L"1";
+    if (is_bf1_offline || !get_env_wstr(L"FC_STAGE0_READY_EVENT").empty()) {
+        fc::datapack::Snapshot pack;
+        std::string error;
+        wchar_t exe[32768]{};
+        const DWORD length = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+        if (!is_bf1_offline || !length || length >= std::size(exe) ||
+            !fc::datapack::verify(rt_path, std::filesystem::path(exe).parent_path(), get_env_wstr(L"FC_GAME_ASSETS"),
+                get_env_wstr(L"FC_DATAPACK_DEV") == L"1", pack, error, true) ||
+            _wcsicmp(exe, pack.executable.c_str()) || get_env_wstr(L"FC_RUNTIME_PROFILE") != L"standard" ||
+            get_env_wstr(L"FC_HOST_PROFILE") != fc::pe::utf8_to_wide(pack.profile) ||
+            get_env_wstr(L"FC_HOST_BUILD") != fc::pe::utf8_to_wide(pack.build) ||
+            get_env_wstr(L"FC_DATAPACK_VERSION") != fc::pe::utf8_to_wide(pack.version)) {
+            fc::log::error("runtime", "Stage 0 host identity rejected", {{"reason", error.empty() ? "process mismatch" : error}});
+            return;
+        }
+        host_profile_ = pack.profile;
+        host_build_ = pack.build;
+        datapack_version_ = pack.version;
+        runtime_profile_ = "standard";
+    }
+
     // Optional deterministic fault-injection delay for Stage 0 timeout/recovery tests.
     const std::wstring delay_env = get_env_wstr(L"FC_STAGE0_TEST_DELAY_MS");
     if (!delay_env.empty()) {
@@ -476,13 +499,11 @@ void RuntimeHost::initialize_worker() {
     }
 
     // Stage 0: White-box offline platform bootstrap (NativeLsxServer + OriginRegistryVirtualizer).
-    const bool is_bf1_offline = (to_lower_ascii(fp_copy.module_name) == "bf1offline.exe");
-    const bool force_offline_env = (get_env_wstr(L"FC_OFFLINE_MODE") == L"1");
-    if (is_bf1_offline || force_offline_env) {
+    if (is_bf1_offline) {
         std::string lsx_inst;
         const auto lsx_cfg = fc::bf1::lsx::OfflineBootstrap::load_config_from_env(lsx_inst);
         std::string stage0_err;
-        if (!offline_bootstrap_.start_stage0(inline_hooks_, lsx_cfg, instance_id_, stage0_err)) {
+        if (!offline_bootstrap_.start_stage0(inline_hooks_, lsx_cfg, instance_id_, stage0_err, &fp_copy)) {
             fc::log::error("runtime", "Stage 0 offline bootstrap FAILED (failing closed; Stage0Ready NOT signaled)", {
                 {"instance_id", instance_id_},
                 {"error", stage0_err}
@@ -516,8 +537,7 @@ void RuntimeHost::initialize_worker() {
                 stage1_unpacked_qpc_.store(query_qpc_now(), std::memory_order_release);
                 fc::log::info("runtime", "Stage 1 host executable unpacked in memory", {
                     {"instance_id", instance_id_},
-                    {"waited_ms", std::to_string(attempt * 100)},
-                    {"dbdata_path", query_loaded_module_path_utf8(L"dbdata.dll")}
+                    {"waited_ms", std::to_string(attempt * 100)}
                 });
                 break;
             }
@@ -535,7 +555,7 @@ void RuntimeHost::initialize_worker() {
         return;
     }
 
-    if ((is_bf1_offline || force_offline_env) && !unpacked) {
+    if (is_bf1_offline && !unpacked) {
         return;
     }
 
@@ -1366,17 +1386,19 @@ void RuntimeHost::register_ipc_methods() {
             mod_count = loaded_mods_.size();
         }
         const auto lsx_tel = offline_bootstrap_.telemetry();
-        const std::string dbdata_path = query_loaded_module_path_utf8(L"dbdata.dll");
         const std::string lsx2042_path = query_loaded_module_path_utf8(L"2042LSX.dll");
         std::lock_guard<std::mutex> lk(state_mu_);
         out_res = "{"
             "\"version\":" + fc::json::quote(kRuntimeVersion) + ","
             "\"instance_id\":" + fc::json::quote(instance_id_) + ","
+            "\"host_profile\":" + fc::json::quote(host_profile_) + ","
+            "\"host_build\":" + fc::json::quote(host_build_) + ","
+            "\"datapack_version\":" + fc::json::quote(datapack_version_) + ","
+            "\"runtime_profile\":" + fc::json::quote(runtime_profile_) + ","
             "\"ipc_pipe\":" + fc::json::quote(fc::pe::wide_to_utf8(ipc_pipe_name_)) + ","
             "\"pid\":" + std::to_string(GetCurrentProcessId()) + ","
             "\"module\":" + fc::json::quote(host_fingerprint_.module_name) + ","
             "\"module_path\":" + fc::json::quote(host_fingerprint_.file_path_utf8) + ","
-            "\"dbdata_path\":" + fc::json::quote(dbdata_path) + ","
             "\"legacy_2042lsx_loaded\":" + std::string(lsx2042_path.empty() ? "false" : "true") + ","
             "\"file_size\":" + std::to_string(host_fingerprint_.file_size) + ","
             "\"sha256\":" + fc::json::quote(host_fingerprint_.sha256_hex) + ","
@@ -1396,10 +1418,9 @@ void RuntimeHost::register_ipc_methods() {
                 "\"player_name\":" + fc::json::quote(lsx_tel.player_name) + ","
                 "\"ws2_hooked\":" + std::string(lsx_tel.ws2_hooked ? "true" : "false") + ","
                 "\"reg_virtualized\":" + std::string(lsx_tel.reg_virtualizer_ready ? "true" : "false") + ","
+                "\"platform_check_hooked\":" + std::string(lsx_tel.platform_check_hooked ? "true" : "false") + ","
                 "\"lsx_connections\":" + std::to_string(lsx_tel.lsx_connections) + ","
-                "\"lsx_requests\":" + std::to_string(lsx_tel.lsx_requests) + ","
-                "\"license_served\":" + std::string(lsx_tel.license_served ? "true" : "false") + ","
-                "\"license_missing\":" + std::string(lsx_tel.license_missing ? "true" : "false") +
+                "\"lsx_requests\":" + std::to_string(lsx_tel.lsx_requests) +
             "},"
             "\"lifecycle_qpc\":{"
                 "\"stage0_ready\":" + std::to_string(stage0_ready_qpc_.load(std::memory_order_acquire)) + ","

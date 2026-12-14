@@ -15,8 +15,6 @@ struct NativeLsxConfig {
     uint64_t     user_id            = 0;             // 0 => deterministic PID-derived unique 64-bit ID
     std::string  language           = "zh_CN";
     std::string  content_id         = "1026023";
-    std::wstring license_cache_path;                 // default: %LOCALAPPDATA%\FrostCompose\licenses\1026023.lic
-    std::wstring ea_auth_path;                       // optional DPAPI-encrypted EA auth blob (%LOCALAPPDATA%\FrostCompose\state\ea_auth.dpapi)
 };
 
 struct NativeLsxStats {
@@ -26,8 +24,6 @@ struct NativeLsxStats {
     uint32_t requests_handled     = 0;
     int64_t  ready_qpc            = 0;
     int64_t  first_accept_qpc     = 0;
-    bool     license_served       = false;
-    bool     license_missing      = false;
     uint64_t persona_id           = 0;
     uint64_t user_id              = 0;
     std::string player_name;
@@ -37,9 +33,7 @@ struct NativeLsxStats {
  * White-box C++20 Origin LSX v3 TCP Server (replaces closed-source 2042LSX.dll).
  * - Binds 127.0.0.1:0 (OS dynamic ephemeral port) so multiple BF1 instances never collide.
  * - Supports configurable PlayerName / PersonaId / UserId per instance for dual-open LAN.
- * - Implements the M1-verified NUL-terminated XML + AES-128-ECB/PKCS#7 protocol.
- * - Reads machine-bound Denuvo <GameToken> strictly from FC's private user license cache
- *   (never stores EA credentials on disk, never writes into the game directory).
+ * - Implements the NUL-terminated XML + AES-128-ECB/PKCS#7 local platform protocol.
  */
 class NativeLsxServer {
 public:
@@ -55,18 +49,6 @@ public:
     uint16_t port() const { return listen_port_.load(std::memory_order_acquire); }
     bool is_running() const { return running_.load(std::memory_order_acquire); }
     NativeLsxStats stats() const;
-
-    // Resolve default FC private license cache path (%LOCALAPPDATA%\FrostCompose\licenses\<content_id>.lic).
-    static std::wstring default_license_cache_path(const std::string& content_id = "1026023");
-
-    // Resolve default DPAPI-encrypted EA auth blob path (%LOCALAPPDATA%\FrostCompose\state\ea_auth.dpapi).
-    static std::wstring default_ea_auth_path();
-
-    // Load cached <GameToken> from a local license file (supports "<content_id>||<token>" or raw "<token>").
-    static bool load_cached_license_token(
-        const std::wstring& path,
-        const std::string& expected_content_id,
-        std::string& out_token);
 
     // Pure XML request handler exposed for deterministic unit testing.
     std::string build_response_xml(const std::string& request_xml);
@@ -87,11 +69,7 @@ private:
     std::atomic<uint32_t>  requests_handled_{0};
     std::atomic<int64_t>   ready_qpc_{0};
     std::atomic<int64_t>   first_accept_qpc_{0};
-    std::atomic<bool>      license_served_{false};
-    std::atomic<bool>      license_missing_{false};
-    std::mutex             license_acq_mtx_;
-    bool                   license_acq_terminal_failed_ = false;
-    std::string            last_license_error_;
+    std::mutex             cfg_mtx_;
 
     std::thread            accept_thread_;
     mutable std::mutex     clients_mtx_;

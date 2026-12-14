@@ -261,6 +261,8 @@ void test_ipc_server() {
 
     // Client 4: oversized framing (>4 MiB) rejected cleanly
     {
+        // The previous client can close before the server has recycled its single pipe instance.
+        EXPECT_TRUE(WaitNamedPipeW(pipe_name.c_str(), 2000));
         HANDLE hPipe = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         EXPECT_TRUE(hPipe != INVALID_HANDLE_VALUE);
         const uint32_t bad_len = fc::ipc::kMaxMessageBytes + 128;
@@ -1023,24 +1025,20 @@ void test_native_lsx_server_loopback_and_dual_instance() {
     using namespace fc::bf1::lsx;
     namespace fs = std::filesystem;
 
-    // Create isolated temporary license cache file
-    const fs::path lic_path = fs::temp_directory_path() / L"fc_test_lsx_lic_1026023.lic";
-    {
-        std::ofstream ofs(lic_path, std::ios::trunc);
-        ofs << "1026023||TEST_MACHINE_GAME_TOKEN_XYZ_12345\n";
-    }
+    const auto base = fs::temp_directory_path() / (L"fc_test_lsx_" + std::to_wstring(GetCurrentProcessId()) +
+                                                  L"_" + std::to_wstring(GetTickCount64()));
+    const fs::path log_path = base.wstring() + L".log";
+    EXPECT_TRUE(fc::log::Logger::instance().init(log_path.wstring(), false));
 
     NativeLsxConfig cfg_a{};
     cfg_a.player_name = "HostAlpha";
     cfg_a.persona_id = 1201610001ULL;
     cfg_a.user_id = 1001006900001ULL;
-    cfg_a.license_cache_path = lic_path.wstring();
 
     NativeLsxConfig cfg_b{};
     cfg_b.player_name = "ClientBeta";
     cfg_b.persona_id = 1201610002ULL;
     cfg_b.user_id = 1001006900002ULL;
-    cfg_b.license_cache_path = lic_path.wstring();
 
     NativeLsxServer srv_a;
     NativeLsxServer srv_b;
@@ -1051,7 +1049,7 @@ void test_native_lsx_server_loopback_and_dual_instance() {
     EXPECT_TRUE(srv_a.port() != srv_b.port()); // Simultaneous dynamic ports never collide
 
     auto run_client_handshake = [](uint16_t port, const std::string& expected_name,
-                                   uint64_t expected_persona, bool check_license) -> bool {
+                                   uint64_t expected_persona) -> bool {
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET) return false;
         sockaddr_in addr{};
@@ -1107,27 +1105,37 @@ void test_native_lsx_server_loopback_and_dual_instance() {
             return false;
         }
 
-        if (check_license) {
-            if (!encrypt_lsx_hex(skey, R"(<LSX><Request recipient="EbisuSDK" id="5"><RequestLicense UserId="1" RequestTicket="abc" TicketEngine="0" version="3"/></Request></LSX>)", enc)) { closesocket(s); return false; }
-            if (!send_nul(enc) || !recv_nul(raw) || !decrypt_lsx_hex(skey, raw, dec)) { closesocket(s); return false; }
-            if (dec.find("License=\"TEST_MACHINE_GAME_TOKEN_XYZ_12345\"") == std::string::npos) {
-                closesocket(s);
-                return false;
-            }
+        for (const auto* request : {
+                R"(<LSX><Request id="4"><GetGameInfo GameInfoId="DISPLAY_NAME"/></Request></LSX>)",
+                R"(<LSX><Request id="5"><QueryEntitlements UserId="private-user"/></Request></LSX>)",
+                R"(<LSX><Request id="private-id" recipient="private-recipient"><PrivateOperation/></Request></LSX>)"}) {
+            if (!encrypt_lsx_hex(skey, request, enc) || !send_nul(enc) || !recv_nul(raw) ||
+                !decrypt_lsx_hex(skey, raw, dec)) { closesocket(s); return false; }
         }
         closesocket(s);
         return true;
     };
 
-    EXPECT_TRUE(run_client_handshake(srv_a.port(), "HostAlpha", 1201610001ULL, true));
-    EXPECT_TRUE(run_client_handshake(srv_b.port(), "ClientBeta", 1201610002ULL, true));
-    EXPECT_TRUE(srv_a.stats().license_served && !srv_a.stats().license_missing);
-    EXPECT_TRUE(srv_b.stats().license_served && !srv_b.stats().license_missing);
+    EXPECT_TRUE(run_client_handshake(srv_a.port(), "HostAlpha", 1201610001ULL));
+    EXPECT_TRUE(run_client_handshake(srv_b.port(), "ClientBeta", 1201610002ULL));
+    EXPECT_TRUE(srv_a.stats().connections_accepted == 1 && srv_a.stats().requests_handled == 4);
+    EXPECT_TRUE(srv_b.stats().connections_accepted == 1 && srv_b.stats().requests_handled == 4);
 
     srv_a.stop();
     srv_b.stop();
+    fc::log::Logger::instance().shutdown();
+    std::ifstream log_file(log_path);
+    const std::string logs{std::istreambuf_iterator<char>(log_file), {}};
+    log_file.close();
     std::error_code ec;
-    fs::remove(lic_path, ec);
+    fs::remove(log_path, ec);
+    for (const auto* handler : {"GetProfile", "GetGameInfo", "QueryEntitlements", "unknown"}) {
+        EXPECT_TRUE(logs.find(std::string("handler=") + handler) != std::string::npos);
+    }
+    for (const auto* sensitive : {"<LSX", "private-",
+                                  "PrivateOperation", "HostAlpha", "ClientBeta", "1201610001", "1001006900001"}) {
+        EXPECT_TRUE(logs.find(sensitive) == std::string::npos);
+    }
 }
 
 void test_offline_bootstrap_registry_virtualizer() {
@@ -1193,37 +1201,6 @@ void test_json_unicode_unescape() {
     EXPECT_TRUE(tag == "\xE4\xB8\xAD\xE6\x96\x87");
 }
 
-void test_ea_license_cbc_decrypt() {
-    // Encrypt a synthetic <GameToken> XML with AES-128-CBC (zero IV, zero-padded to 16B) and verify decryption
-    const std::string xml = "<License><GameToken>TOKEN_ABC_123456</GameToken></License>";
-    std::vector<uint8_t> plain(xml.begin(), xml.end());
-    while ((plain.size() % 16u) != 0u) plain.push_back(0u);
-
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_KEY_HANDLE key = nullptr;
-    EXPECT_TRUE(BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, nullptr, 0) == 0);
-    EXPECT_TRUE(BCryptSetProperty(
-        alg, BCRYPT_CHAINING_MODE,
-        reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_CBC)),
-        static_cast<ULONG>(sizeof(BCRYPT_CHAIN_MODE_CBC)), 0) == 0);
-    EXPECT_TRUE(BCryptGenerateSymmetricKey(
-        alg, &key, nullptr, 0,
-        const_cast<PUCHAR>(fc::bf1::lsx::kEaLicenseResponseKey.data()),
-        static_cast<ULONG>(fc::bf1::lsx::kEaLicenseResponseKey.size()), 0) == 0);
-    uint8_t iv[16]{};
-    std::vector<uint8_t> ct(plain.size());
-    ULONG out_len = 0;
-    EXPECT_TRUE(BCryptEncrypt(
-        key, plain.data(), static_cast<ULONG>(plain.size()), nullptr,
-        iv, sizeof(iv), ct.data(), static_cast<ULONG>(ct.size()), &out_len, 0) == 0);
-    BCryptDestroyKey(key);
-    BCryptCloseAlgorithmProvider(alg, 0);
-
-    std::string decoded;
-    EXPECT_TRUE(fc::bf1::lsx::decrypt_ea_license_response(ct.data(), out_len, decoded));
-    EXPECT_TRUE(decoded == xml);
-}
-
 } // namespace
 
 int main() {
@@ -1250,8 +1227,7 @@ int main() {
         {"lsx_crypto_m1_vectors", test_lsx_crypto_m1_vectors},
         {"native_lsx_server_loopback_and_dual_instance", test_native_lsx_server_loopback_and_dual_instance},
         {"offline_bootstrap_registry_virtualizer", test_offline_bootstrap_registry_virtualizer},
-        {"json_unicode_unescape", test_json_unicode_unescape},
-        {"ea_license_cbc_decrypt", test_ea_license_cbc_decrypt}
+        {"json_unicode_unescape", test_json_unicode_unescape}
     };
 
     for (const auto& c : cases) {

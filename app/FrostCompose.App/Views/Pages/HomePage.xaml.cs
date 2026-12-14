@@ -49,18 +49,9 @@ public partial class HomePage : UserControl
     private void ImportDatapack_Click(object sender, RoutedEventArgs e)
         => PromptImportDatapack();
 
-    private void SaveCredentials_Click(object sender, RoutedEventArgs e)
+    private void SavePlayerName_Click(object sender, RoutedEventArgs e)
     {
-        if (Vm is null) return;
-        if (Vm.SaveCredentials(AuthPasswordBox.Password))
-        {
-            AuthPasswordBox.Clear();
-        }
-    }
-
-    private void ClearLicenseCache_Click(object sender, RoutedEventArgs e)
-    {
-        Vm?.ClearLicenseCache();
+        Vm?.SaveOfflinePlayerName();
     }
 
     private void OpenModsPage_Click(object sender, RoutedEventArgs e)

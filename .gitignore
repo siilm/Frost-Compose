@@ -4,6 +4,8 @@ dist/
 dumps/
 logs/
 datapack/
+datapacks-v3/
+datapacks-v3-dev/
 backups/
 state/
 *.o

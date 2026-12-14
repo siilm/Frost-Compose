@@ -26,6 +26,36 @@
 
 ---
 
+### 1.4 宿主指纹证据（非可信目录）
+
+2026-12-14，在 `9ee278c` 基线上使用 [只读检查脚本](../scripts/inspect_bf1_host.ps1) 对照本机 Steam 安装和第三方 Alpha 0.4 样本。使用 Windows x64 PowerShell 7.4+ 执行 `./scripts/inspect_bf1_host.ps1 -GameDir <游戏目录> -CandidateExe <对照文件>`。脚本读取安装目录的 `version.json`、PE 头、全文件 SHA-256 和 Windows 签名状态，不执行待检文件。`-ProcessId` 仅采样路径匹配的已运行实例，不证明实际内存内容、完整模块历史或已到主菜单。
+
+安装目录资产构建为 `5161504`。两文件均为 61,269,352 字节，PE `TimeDateStamp` 均为 `0x6B04315C`：
+
+| 来源 | SHA-256 | Authenticode |
+|---|---|---|
+| Steam `bf1.exe` | `5fa39cf7c3191af8a8858c364714441ed5b2b3d3590b72b179c82019c06e67be` | `Valid` |
+| 第三方 `bf1_no_drm.exe`（仅静态对照） | `9191665b7e8221e9ffd759a5474ab75f68d5e421c8ad3f7a03b574e92cee3373` | `HashMismatch` |
+
+相同大小与时间戳不能证明二进制等价。样本旁存在 `dinput8.dll`、`2042LSX.dll`，不能据此推断实际加载。上述记录不授权启动、分发或复用宿主兼容性标识。隔离环境中宿主自身与 FC 服务的无模组冷启动、主菜单、退出及重开须分组验证，分别记录指纹、模块、身份是否就绪、写入范围和失败阶段。FC 的 `handler` 日志仅表示所选处理分支；`unknown` 或未见日志不能证明平台依赖已消失。再分发条件另行核实。
+
+---
+
+**本地开发验证补充（2026-12-14）**：经用户确认，仅对上表第三方样本原指纹做本机对照，不据此签发正式目录（运行可行不等于发行与再分发许可）。
+- **根因定位**：`bf1_no_drm.exe`（`5161504`）在 `RVA 0x133A6E0` 新增发行平台父进程签名校验（通过 `CreateToolhelp32Snapshot` + `QueryFullProcessImageNameW` + `CertGetNameStringW` 验证父进程组织名哈希 `0x05DEE01F` 即 `"Electronic Arts, Inc."`，失败则弹窗并退出 `0x32`）；另在主菜单启动时通过 `LoadLibraryW` 动态加载 `Extension.Twinkle.JavaScriptCore_Win64_retail.dll` 与 `EAWebKit64.dll`（缺少时仅渲染黑屏与右上角转圈）。
+- **本机实测（零模组、无旧授权缓存、原版目录只读未变）**：在 Stage 0 加入唯一 AOB + 字符串 xref + 12 字节序言校验的可逆内联 Hook，并以原版游戏目录作为子进程工作目录与 `PATH` 尾部回退后，单实例与双开均稳定进入主菜单 `Levels/Frontend/Frontend`（`Extension.Twinkle.JavaScriptCore_Win64_retail.dll`、`EAWebKit64.dll` 加载正常，3D 主菜单与离线阻塞界面完整渲染，双实例 PID / IPC 管道 / LSX 端口 / PersonaId 均独立，`stop --pipe` 优雅退出）。全程记录 1 次 LSX 连接、10 次请求（`GetConfig` / `GetProfile`×2 / `GetSetting`×3 / `GetGameInfo`×2 / `GetAllGameInfo` / `IsProgressiveInstallationAvailable`），零 `RequestLicense`、零 `dbdata.dll`、零 `2042LSX.dll`。据此已在 Phase 1A 成组退场旧 Denuvo 授权与 EA 凭据路径（不删除既有用户文件）。
+
+### 1.5 离线安装与预检（Datapack v3）
+
+- 独立归档只包含 `datapack.json` 及其声明的文件。清单必填 `schema_version: 3`、`format: fc-bf1-offline-datapack`、`target_game: bf1`、`target_game_build: "5161504"`、`id`、`version`、`min_framework_version`、`host_profile`、`host_exe`、`files`。入口为根目录下唯一 `host_executable`。文件项为 `path`、`role`、`size`、`sha256`。相对路径使用 `/`，不占用挂载目录。
+- `official_datapack_releases_v3.json` 是对象数组，每项包含 `archive_sha256` 与 `manifest_sha256`（小写十六进制）。前者固定归档原始字节，后者固定清单原始 UTF-8 字节及其声明的完整文件集合；不重新序列化后计算。GitHub 优先，超时 10 秒或失败再尝试 Gitee。旧目录不覆盖、不合并。当前信任边界包含本地状态目录；摘要不等于发布者签名。
+- 桌面端在 `datapacks-v3/<generation>` 中完成解压和逐文件校验，最后原子替换 `state/v3/installed_datapack.json`。旧代不原地覆盖。开发模式分别使用 `datapacks-v3-dev/` 和 `state/v3-dev/`，不跳过校验。安装记录与清单均不是独立的信任来源。
+- `fc_launcher preflight --datapack-dir <当前代目录> --game-assets-dir <资产根目录> --json` 只检查，不创建挂载或启动进程。将 `preflight` 换为 `launch` 启动；仅启用 `--profile standard`。Runtime 在 Stage 0 对照进程路径、资产构建、宿主身份和版本复验。启动器在互斥锁保护下将声明载荷同步到按安装代固定的 `state/v3[-dev]/runtime/<generation>/`，在其旁映射 `Core/Data/Patch` 联接点，避免每次启动更换可执行路径触发 Windows 防火墙重复放行，同时保持 `datapacks-v3[-dev]/<generation>/` 不可变；子进程工作目录设为资产根目录并追加至 `PATH` 尾部，以只读加载原版辅助 DLL。启动前与 Runtime 初始化时均复验运行工作区文件摘要与挂载目标，不遍历挂载内容。路径映射本身不能防写。
+- `status --pipe <管道>` 查询实例；`stop --pipe <管道>` 请求窗口正常关闭，等待最多 5 秒，失败不强杀。退出码：参数或系统错误 1、致命依赖 2、语义冲突 3、预检 4、启动屏障 5、IPC 6、关闭未完成 7。`ipc=ready` 不代表引擎或模组就绪。CLI 可用 `launch --observe-ms <0..60000>` 延长 IPC 握手后的进程观察期，默认 0，桌面端使用 2500 ms。观察到进程提前退出时 CLI 返回 8，即使宿主退出码为 0；真实退出码和最后阶段另记在 `state/v3[-dev]/runs/run_*.jsonl`。`elapsed_ms` 从创建进程前开始计时，到启动器观测事件时为止。
+- [双实例测试](../tests/datapack_smoke.py) 仅使用本机构建的测试宿主，不产生正式发布记录。真实宿主的跨机与发行再分发条件仍须单独核实。
+
+---
+
 ## 2. 技术栈决策
 
 ### 2.1 游戏内核心 Runtime & 引导层：**C++20 (Windows x64)**

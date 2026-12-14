@@ -80,7 +80,7 @@ if (Test-Path $OutDir) {
 
 $BinDir      = Join-Path $OutDir "bin"
 $ModsDir     = Join-Path $OutDir "mods"
-$DatapackDir = Join-Path $OutDir "datapack"
+$DatapackDir = Join-Path $OutDir "datapacks-v3"
 $BackupsDir  = Join-Path $OutDir "backups"
 $StateDir    = Join-Path $OutDir "state"
 $LogsDir     = Join-Path $OutDir "logs"

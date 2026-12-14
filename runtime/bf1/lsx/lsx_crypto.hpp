@@ -41,16 +41,4 @@ bool decrypt_lsx_hex(
     const std::string& ciphertext_hex,
     std::string& out_plaintext);
 
-// EA EACTransaction license response key (AES-128-CBC, zero IV, no padding / NUL-stripped XML).
-inline constexpr std::array<uint8_t, 16> kEaLicenseResponseKey = {
-    0x41, 0x32, 0x72, 0x2D, 0xD0, 0x82, 0xEF, 0xB0,
-    0xDC, 0x64, 0x57, 0xC5, 0x76, 0x68, 0xCA, 0x09
-};
-
-// Decrypts an HTTP 200 payload from EA's /licenses endpoint into UTF-8 XML (supports plaintext fallback).
-bool decrypt_ea_license_response(
-    const uint8_t* data,
-    size_t len,
-    std::string& out_xml);
-
 } // namespace fc::bf1::lsx
