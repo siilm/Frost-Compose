@@ -462,6 +462,30 @@ bool create_asset_junction(
     return true;
 }
 
+struct WorkspaceLease {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    WorkspaceLease() = default;
+    WorkspaceLease(const WorkspaceLease&) = delete;
+    WorkspaceLease& operator=(const WorkspaceLease&) = delete;
+    ~WorkspaceLease() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+
+    bool open(const std::filesystem::path& path, bool exclusive) {
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        handle = CreateFileW(path.c_str(), GENERIC_READ, exclusive ? 0 : FILE_SHARE_READ,
+                             nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (handle != INVALID_HANDLE_VALUE && GetFileInformationByHandle(handle, &info) &&
+            !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+            info.nNumberOfLinks == 1) return true;
+        const DWORD err = handle == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_INVALID_DATA;
+        std::cerr << "[ERROR] [Stage=PreLaunch] "
+                  << (err == ERROR_SHARING_VIOLATION ? "Workspace in use; close all instances before repair or changing game directory"
+                                                     : "Cannot acquire workspace lease")
+                  << " (err=" << err << ")\n";
+        return false;
+    }
+};
+
 std::wstring build_child_env_block(const std::vector<std::pair<std::wstring, std::wstring>>& overrides) {
     std::vector<std::wstring> entries;
     LPWCH raw = GetEnvironmentStringsW();
@@ -673,8 +697,13 @@ int cmd_launch(const LaunchOptions& opt) {
     }
     prep_guard.locked = true;
 
+    const auto run_id = std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+    const auto lease_path = runs / (pack.generation + ".lease");
+    WorkspaceLease lease;
+    if (!lease.open(lease_path, false)) return 4;
     std::string ws_check_err;
     if (!fc::datapack::verify_workspace(pack, work_dir, assets, ws_check_err)) {
+        if (!lease.open(lease_path, true)) return 4;
         const DWORD wd_attrs = GetFileAttributesW(work_dir.c_str());
         if (wd_attrs != INVALID_FILE_ATTRIBUTES && (wd_attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
             std::cerr << "[ERROR] [Stage=PreLaunch] Runtime workspace path is a reparse point\n";
@@ -694,34 +723,40 @@ int cmd_launch(const LaunchOptions& opt) {
                     std::cerr << "[ERROR] [Stage=PreLaunch] Non-junction directory occupies asset mount point\n";
                     return 4;
                 }
-                RemoveDirectoryW(mp.c_str());
+                if (!RemoveDirectoryW(mp.c_str())) {
+                    std::cerr << "[ERROR] [Stage=PreLaunch] Cannot detach stale asset mount\n";
+                    return 4;
+                }
             }
         }
-        // Remove any undeclared regular files/dirs in work_dir (skipping junctions).
-        std::unordered_set<std::wstring> expected_lower;
-        for (const auto& relative : pack.files) {
-            std::wstring rel = (work_dir / relative).lexically_normal().wstring();
-            for (auto& c : rel) c = static_cast<wchar_t>(towlower(c));
-            expected_lower.insert(std::move(rel));
-        }
-        std::vector<std::filesystem::path> scan_stack{work_dir};
-        while (!scan_stack.empty()) {
-            auto cur = scan_stack.back();
-            scan_stack.pop_back();
-            for (const auto& entry : std::filesystem::directory_iterator(cur, ec)) {
-                const auto p = entry.path();
+        // Only unlink entries in FC's cache. Never overwrite a hard link or descend into a redirected parent.
+        std::vector<std::filesystem::path> dirs{work_dir};
+        for (size_t i = 0; i < dirs.size(); ++i) {
+            std::filesystem::directory_iterator it(dirs[i], ec), end;
+            for (; !ec && it != end; it.increment(ec)) {
+                const auto& p = it->path();
                 const DWORD a = GetFileAttributesW(p.c_str());
-                if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
-                if (a & FILE_ATTRIBUTE_DIRECTORY) {
-                    scan_stack.push_back(p);
-                    continue;
+                if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    std::cerr << "[ERROR] [Stage=PreLaunch] Unsafe workspace entry; refusing repair\n";
+                    return 4;
                 }
-                std::wstring norm = p.lexically_normal().wstring();
-                for (auto& c : norm) c = static_cast<wchar_t>(towlower(c));
-                if (!expected_lower.count(norm)) {
-                    DeleteFileW(p.c_str());
+                if (a & FILE_ATTRIBUTE_DIRECTORY) dirs.push_back(p);
+                else if (!DeleteFileW(p.c_str())) {
+                    std::cerr << "[ERROR] [Stage=PreLaunch] Cannot clear stale workspace file\n";
+                    return 4;
                 }
             }
+            if (ec) {
+                std::cerr << "[ERROR] [Stage=PreLaunch] Cannot inspect workspace: " << ec.message() << "\n";
+                return 4;
+            }
+        }
+        while (dirs.size() > 1) {
+            if (!RemoveDirectoryW(dirs.back().c_str())) {
+                std::cerr << "[ERROR] [Stage=PreLaunch] Cannot clear stale workspace directory\n";
+                return 4;
+            }
+            dirs.pop_back();
         }
         // Stage declared payload files from the immutable installed generation.
         for (const auto& relative : pack.files) {
@@ -732,13 +767,9 @@ int cmd_launch(const LaunchOptions& opt) {
                 std::cerr << "[ERROR] [Stage=PreLaunch] Failed to create workspace subdirectory: " << ec.message() << "\n";
                 return 4;
             }
-            if (!std::filesystem::copy_file(src, dest, std::filesystem::copy_options::overwrite_existing, ec)) {
-                // If another live instance is already holding the identical executable, verify_workspace below will validate it.
-                if (!std::filesystem::exists(dest)) {
-                    std::cerr << "[ERROR] [Stage=PreLaunch] Failed to stage workspace payload: " << ec.message() << "\n";
-                    return 4;
-                }
-                ec.clear();
+            if (!std::filesystem::copy_file(src, dest, ec)) {
+                std::cerr << "[ERROR] [Stage=PreLaunch] Failed to stage workspace payload: " << ec.message() << "\n";
+                return 4;
             }
         }
         for (auto name : {L"Core", L"Data", L"Patch"}) {
@@ -747,6 +778,7 @@ int cmd_launch(const LaunchOptions& opt) {
                 return 4;
             }
         }
+        if (!lease.open(lease_path, false)) return 4;
         if (!fc::datapack::verify_workspace(pack, work_dir, assets, reason)) {
             std::cerr << "[ERROR] [Stage=PreLaunch] Workspace integrity check failed: " << reason << "\n";
             return 4;
@@ -825,19 +857,21 @@ int cmd_launch(const LaunchOptions& opt) {
     if (!opt.language.empty())           env_ov.emplace_back(L"FC_LSX_LANGUAGE", opt.language);
     if (!opt.mods_dir_override.empty())  env_ov.emplace_back(L"FC_MODS_DIR", opt.mods_dir_override);
 
-    // Append game assets dir to child PATH and use it as CWD so Windows loads vanilla helper DLLs
-    // (Extension.Twinkle.JavaScriptCore_Win64_retail.dll, EAWebKit64.dll, etc.) read-only from the
-    // game installation while host-relative Core/Data/Patch junctions resolve inside work_dir.
-    {
-        std::wstring path_val;
-        const DWORD plen = GetEnvironmentVariableW(L"PATH", nullptr, 0);
-        if (plen > 0) {
-            path_val.resize(plen - 1);
-            GetEnvironmentVariableW(L"PATH", path_val.data(), plen);
-        }
-        if (!path_val.empty() && path_val.back() != L';') path_val.push_back(L';');
-        path_val += assets.wstring();
-        env_ov.emplace_back(L"PATH", std::move(path_val));
+    // Non-system helper DLLs belong in the verified manifest, not in a search path.
+    wchar_t system_dir[MAX_PATH]{}, windows_dir[MAX_PATH]{};
+    const UINT sys_len = GetSystemDirectoryW(system_dir, MAX_PATH);
+    const UINT win_len = GetWindowsDirectoryW(windows_dir, MAX_PATH);
+    if (!sys_len || sys_len >= MAX_PATH || !win_len || win_len >= MAX_PATH) {
+        CloseHandle(ready_ev);
+        std::cerr << "[ERROR] [Stage=PreLaunch] Cannot resolve Windows search path\n";
+        return 4;
+    }
+    env_ov.emplace_back(L"PATH", std::wstring(system_dir) + L";" + windows_dir);
+    const auto cwd = runs / (L"cwd_" + run_id);
+    if (!CreateDirectoryW(cwd.c_str(), nullptr)) {
+        CloseHandle(ready_ev);
+        std::cerr << "[ERROR] [Stage=PreLaunch] Cannot create private working directory\n";
+        return 4;
     }
 
     std::wstring env_block = build_child_env_block(env_ov);
@@ -865,15 +899,16 @@ int cmd_launch(const LaunchOptions& opt) {
 
     if (!CreateProcessW(exe_p.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
                         CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
-                        env_block.data(), assets.c_str(), &si, &pi)) {
+                        env_block.data(), cwd.c_str(), &si, &pi)) {
         const DWORD err = GetLastError();
+        RemoveDirectoryW(cwd.c_str());
         CloseHandle(ready_ev);
         std::cerr << "[ERROR] [instance=" << wide_to_utf8(inst_id)
                   << "][stage=Stage0] CreateProcessW(CREATE_SUSPENDED) failed (err=" << err << ")\n";
         return 1;
     }
 
-    const auto trace_path = runs / (L"run_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()) + L".jsonl");
+    const auto trace_path = runs / (L"run_" + run_id + L".jsonl");
     std::ofstream trace(trace_path, std::ios::out | std::ios::app);
     auto record = [&](const char* stage, const char* event, std::string detail = {}) {
         LARGE_INTEGER now{};
@@ -915,6 +950,13 @@ int cmd_launch(const LaunchOptions& opt) {
         CloseHandle(ready_ev);
         return 5;
     };
+
+    // The suspended host takes its own non-inheritable share before handoff. Windows releases
+    // it on exit, including crashes; no PID bookkeeping or runtime teardown is needed.
+    HANDLE host_lease = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), lease.handle, pi.hProcess, &host_lease, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        return fail_and_cleanup("Cannot retain workspace lease", GetLastError());
+    }
 
     // Keep the main thread suspended until this instance signals Stage 0.
     const std::wstring dll_w = dll_p.wstring();

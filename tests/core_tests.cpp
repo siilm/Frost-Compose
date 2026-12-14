@@ -1108,9 +1108,17 @@ void test_native_lsx_server_loopback_and_dual_instance() {
         for (const auto* request : {
                 R"(<LSX><Request id="4"><GetGameInfo GameInfoId="DISPLAY_NAME"/></Request></LSX>)",
                 R"(<LSX><Request id="5"><QueryEntitlements UserId="private-user"/></Request></LSX>)",
-                R"(<LSX><Request id="private-id" recipient="private-recipient"><PrivateOperation/></Request></LSX>)"}) {
+                R"(<LSX><Request id="private-id" recipient="private-recipient"><PrivateOperation/></Request></LSX>)",
+                R"(<LSX><Request id="private-id" recipient="private-recipient"><GetProfileExtra><GetProfile/></GetProfileExtra></Request></LSX>)"}) {
             if (!encrypt_lsx_hex(skey, request, enc) || !send_nul(enc) || !recv_nul(raw) ||
                 !decrypt_lsx_hex(skey, raw, dec)) { closesocket(s); return false; }
+            const bool unsupported = std::string_view(request).find("private-id") != std::string_view::npos;
+            if (unsupported != (dec.find("Description=\"Unsupported request\"") != std::string::npos) ||
+                (unsupported && (dec.find("id=\"private-id\"") == std::string::npos ||
+                                 dec.find("Code=\"-1\"") == std::string::npos))) {
+                closesocket(s);
+                return false;
+            }
         }
         closesocket(s);
         return true;
@@ -1118,8 +1126,8 @@ void test_native_lsx_server_loopback_and_dual_instance() {
 
     EXPECT_TRUE(run_client_handshake(srv_a.port(), "HostAlpha", 1201610001ULL));
     EXPECT_TRUE(run_client_handshake(srv_b.port(), "ClientBeta", 1201610002ULL));
-    EXPECT_TRUE(srv_a.stats().connections_accepted == 1 && srv_a.stats().requests_handled == 4);
-    EXPECT_TRUE(srv_b.stats().connections_accepted == 1 && srv_b.stats().requests_handled == 4);
+    EXPECT_TRUE(srv_a.stats().connections_accepted == 1 && srv_a.stats().requests_handled == 5);
+    EXPECT_TRUE(srv_b.stats().connections_accepted == 1 && srv_b.stats().requests_handled == 5);
 
     srv_a.stop();
     srv_b.stop();

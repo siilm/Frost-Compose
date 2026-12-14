@@ -52,11 +52,15 @@ def smoke(root):
     write(state / 'official_datapack_releases_v3.json', [dict(archive_sha256=digest(archive), manifest_sha256=digest(manifest))])
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('FC_')}
 
-    def run(*args, expected=0):
+    env['PATH'] = str(assets) + os.pathsep + env['PATH']
+
+    def run(*args, expected=0, error=None):
         result = subprocess.run([binary / 'fc_launcher.exe', *args], cwd=root, env=env, timeout=20,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace')
         if result.returncode != expected:
             raise RuntimeError(f'{args[0]}: {result.returncode}: {result.stderr}')
+        if error is not None:
+            assert error in result.stderr, result.stderr
         return result.stdout
 
     common = ['--datapack-dir', pack, '--game-assets-dir', assets]
@@ -102,11 +106,41 @@ def smoke(root):
         for name in ('Core', 'Data', 'Patch'):
             link = work / name
             assert link.is_junction() and link.resolve() == (assets / name).resolve()
+    deadline = time.monotonic() + 3
+    while True:
+        markers = [p.read_text().splitlines() for p in (state / 'runs').glob('cwd_*/fixture.cwd')]
+        if len(markers) == 2 and all(len(m) == 2 for m in markers):
+            break
+        assert time.monotonic() < deadline, markers
+        time.sleep(0.02)
+    assert {int(m[0]) for m in markers} == {r['pid'] for r in results}
+    assert all(str(assets).lower() not in m[1].lower() for m in markers)
+    assert not (assets / 'fixture.cwd').exists()
+    print('PASS: distinct relative writes, no vanilla PATH fallback')
+
+    work = state / 'runtime' / generation
+    stale = work / 'undeclared.txt'
+    stale.write_bytes(b'sentinel')
+    mounts = {name: (work / name).lstat().st_ino for name in ('Core', 'Data', 'Patch')}
     for n, (_, pipe) in enumerate(instances):
+        run('launch', *common, '--dev-mode', '--args', '0', expected=4, error='Workspace in use')
+        assert stale.read_bytes() == b'sentinel'
+        assert all((work / name).lstat().st_ino == inode for name, inode in mounts.items())
         assert json.loads(run('status', '--pipe', pipe))['pid'] == results[n]['pid']
         assert json.loads(run('stop', '--pipe', pipe))['pid'] == results[n]['pid']
         run('status', '--pipe', pipe, expected=6)
     print('PASS: two isolated Stage 0 instances, distinct platform and IPC, immutable fixture, graceful stops')
+
+    # Repair after the final exit must unlink, not overwrite, a hard-linked cache entry.
+    external = root / 'external.txt'
+    external.write_bytes(b'untouched')
+    actual.unlink()
+    actual.hardlink_to(external)
+    run('launch', *common, '--dev-mode', '--instance-id', 'repaired_' + generation,
+        '--args', '0', '--observe-ms', '1200', '--json', expected=8)
+    assert not stale.exists() and digest(actual) == digest(host)
+    assert external.read_bytes() == b'untouched' and not actual.samefile(external)
+    print('PASS: no live repair even with one remaining holder; idle repair preserves hard-link targets')
 
 
 if __name__ == '__main__':

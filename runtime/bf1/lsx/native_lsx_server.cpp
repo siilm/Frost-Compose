@@ -431,13 +431,15 @@ std::string NativeLsxServer::build_response_xml(const std::string& request_xml) 
     const std::string rid = id.empty() ? "0" : xml_escape(id);
     const std::string sender = recipient.empty() ? "EbisuSDK" : xml_escape(recipient);
 
-    // Log the selected handler, never the received XML, attributes or unknown tag names.
+    // Dispatch only the direct operation, not a prefix or a nested tag. Never log peer-supplied names.
+    const auto request = request_xml.find("<Request");
+    const auto end = request_xml.find('>', request);
+    const auto op = end == std::string::npos ? end : request_xml.find_first_not_of(" \t\r\n", end + 1);
     const auto find_handler = [&](const char* tag) {
-        const auto pos = request_xml.find(tag);
-        if (pos != std::string::npos) {
-            fc::log::info("lsx", "LSX request received", {{"handler", tag + 1}});
-        }
-        return pos;
+        if (op == std::string::npos || request_xml.compare(op, std::strlen(tag), tag) != 0 ||
+            request_xml.find_first_of(" \t\r\n/>", op) != op + std::strlen(tag)) return std::string::npos;
+        fc::log::info("lsx", "LSX request received", {{"handler", tag + 1}});
+        return op;
     };
     if (find_handler("<GetConfig") != std::string::npos) {
         return make_get_config_response(rid, sender);
@@ -544,10 +546,10 @@ std::string NativeLsxServer::build_response_xml(const std::string& request_xml) 
             "</Response></LSX>";
     }
 
-    fc::log::info("lsx", "LSX request received", {{"handler", "unknown"}});
+    fc::log::warn("lsx", "Unsupported LSX request", {{"handler", "unknown"}});
     return
         "<LSX><Response id=\"" + rid + "\" sender=\"" + sender + "\">"
-        "<ErrorSuccess Code=\"0\" Description=\"OK\" />"
+        "<ErrorSuccess Code=\"-1\" Description=\"Unsupported request\" />"
         "</Response></LSX>";
 }
 
