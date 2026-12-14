@@ -21,7 +21,7 @@ bool from_hex(const std::string& hex, std::vector<uint8_t>& out);
 // Generate random 32-char lowercase hex challenge key (16 random bytes via BCryptGenRandom).
 std::string generate_random_hex_key();
 
-// OriginSDK v3 session key derivation (verified bit-for-bit against dbdata.dll 0x18005509A..0x18005510A):
+// OriginSDK v3 LSX session key derivation:
 //   raw_seed = (uint16_t(accepted_response[0]) << 8) | uint16_t(accepted_response[1])
 //   s = raw_seed + 0x3D
 //   16x MSVC LCG: s = s * 214013u + 2531011u; out[i] = (s >> 16) & 0xFF

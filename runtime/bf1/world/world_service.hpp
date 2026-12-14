@@ -17,7 +17,7 @@ struct ResolvedSingletons {
     uintptr_t g_game_renderer_ptr = 0;
     uintptr_t g_dx_renderer_ptr = 0;
     uintptr_t fn_entity_iterator_next = 0;   // EntityIterator::Next(RawEntityIterator*)
-    uintptr_t stub_render_view_update = 0;   // RenderView::updateFromViewParams(RenderView*, RenderViewDesc*) .link E9 stub
+    uintptr_t fn_render_view_copy = 0;       // RenderView::CopyToWorldView(RenderView* dst, const RenderView* src)
 };
 
 /*

@@ -7,8 +7,8 @@
 namespace fc::bf1::world {
 
 /*
- * Verified BF1 (BF1OFFLINE.exe, TimeDateStamp=0x5B92A7FA) Frostbite 3 runtime offsets.
- * All dynamic pointer traversals still go through fc::mem::safe_read.
+ * BF1 (bf1_no_drm.exe 5161504) Frostbite 3 runtime offsets (see docs/reverse-engineering-notes.md).
+ * All dynamic pointer traversals go through fc::mem::safe_read.
  */
 struct VerifiedWorldOffsets {
     // ClientGameContext

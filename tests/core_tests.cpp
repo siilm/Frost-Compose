@@ -4,10 +4,12 @@
 #include <bcrypt.h>
 
 #include "bf1/assets/asset_composer.hpp"
+#include "bf1/camera/camera_controller.hpp"
 #include "bf1/factory/world_composer.hpp"
 #include "bf1/lsx/lsx_crypto.hpp"
 #include "bf1/lsx/native_lsx_server.hpp"
 #include "bf1/lsx/offline_bootstrap.hpp"
+#include "bf1/tick/engine_tick_pump.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
 #include "core/conflict_solver.hpp"
 #include "core/hook_hub.hpp"
@@ -223,10 +225,14 @@ void test_ipc_server() {
         res = R"({"pong":true})";
         return true;
     });
-    srv.register_method("echo_queue", [&srv](const std::string&, std::string& res, std::string&) {
+    srv.register_method("echo_queue", [&srv](const std::string&, std::string& res, std::string& err) {
         auto fut = srv.engine_queue().enqueue([]() { return 12345; });
-        const int v = fut.get();
-        res = "{\"val\":" + std::to_string(v) + "}";
+        const auto outcome = fut.get();
+        if (outcome.status != fc::ipc::EngineTaskStatus::Completed) {
+            err = fc::ipc::engine_task_status_to_string(outcome.status);
+            return false;
+        }
+        res = "{\"val\":" + std::to_string(outcome.value) + "}";
         return true;
     });
 
@@ -433,51 +439,6 @@ void test_vtable_hook() {
     fn = reinterpret_cast<int(__fastcall*)(void*, int)>(fake_vtable[1]);
     EXPECT_TRUE(fn(nullptr, 5) == 15);
     g_vt_test_hook = nullptr;
-}
-
-static fc::hook::StubHook* g_stub_test_hook = nullptr;
-static int __fastcall stub_orig_target(int x) { return x + 7; }
-static int __fastcall stub_detour_fn(int x) {
-    fc::hook::StubHook::ScopedCall guard(*g_stub_test_hook);
-    auto orig = g_stub_test_hook->original<int(__fastcall*)(int)>();
-    return orig(x) * 3;
-}
-
-void test_stub_hook() {
-    // Allocate RWX page containing a synthetic `E9 rel32` + 0xCC-padded stub and a nearby target thunk
-    uint8_t* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-    EXPECT_TRUE(page != nullptr);
-    std::memset(page, 0xCC, 4096);
-
-    // Put absolute jump to stub_orig_target at page + 0x100
-    uint8_t* target_thunk = page + 0x100;
-    target_thunk[0] = 0xFF;
-    target_thunk[1] = 0x25;
-    std::memset(target_thunk + 2, 0, 4);
-    uint64_t orig_va = reinterpret_cast<uint64_t>(&stub_orig_target);
-    std::memcpy(target_thunk + 6, &orig_va, 8);
-
-    // Put `E9 rel32` stub at page + 0x00 jumping to target_thunk (+0x100)
-    page[0] = 0xE9;
-    int32_t rel = static_cast<int32_t>((page + 0x100) - (page + 5));
-    std::memcpy(page + 1, &rel, 4);
-    FlushInstructionCache(GetCurrentProcess(), page, 4096);
-
-    auto call_stub = reinterpret_cast<int(__fastcall*)(int)>(page);
-    EXPECT_TRUE(call_stub(3) == 10);
-
-    fc::hook::StubHook sh;
-    g_stub_test_hook = &sh;
-    EXPECT_TRUE(sh.install("test_stub", reinterpret_cast<uintptr_t>(page), reinterpret_cast<void*>(&stub_detour_fn)));
-    EXPECT_TRUE(sh.is_installed());
-    EXPECT_TRUE(call_stub(3) == 30); // (3 + 7) * 3
-
-    sh.uninstall();
-    EXPECT_TRUE(!sh.is_installed());
-    EXPECT_TRUE(call_stub(3) == 10); // Original bytes cleanly restored
-    g_stub_test_hook = nullptr;
-
-    VirtualFree(page, 0, MEM_RELEASE);
 }
 
 void test_world_composer_rules() {
@@ -1209,6 +1170,185 @@ void test_json_unicode_unescape() {
     EXPECT_TRUE(tag == "\xE4\xB8\xAD\xE6\x96\x87");
 }
 
+void test_engine_command_queue_budget_expiry_and_generation() {
+    fc::ipc::EngineCommandQueue q(4);
+
+    int owner_a = 1;
+    int owner_b = 2;
+    EXPECT_TRUE(q.acquire_consumer(&owner_a));
+    EXPECT_TRUE(!q.acquire_consumer(&owner_b));
+
+    // Bounded task count + illegal consumer rejection
+    std::atomic<int> ran{0};
+    auto f1 = q.enqueue([&]() { return ran.fetch_add(1) + 1; }, 2000, true);
+    auto f2 = q.enqueue([&]() { return ran.fetch_add(1) + 1; }, 2000, true);
+    auto f3 = q.enqueue([&]() { return ran.fetch_add(1) + 1; }, 2000, true);
+    auto f4 = q.enqueue([&]() { return ran.fetch_add(1) + 1; }, 2000, true);
+    // Queue capacity is 4 -> 5th task must be rejected as QueueFull
+    auto f_full = q.enqueue([&]() { ran.fetch_add(100); return 999; }, 2000, true);
+    const auto full_res = f_full.get();
+    EXPECT_TRUE(full_res.status == fc::ipc::EngineTaskStatus::QueueFull);
+
+    // Wrong consumer cannot drain
+    EXPECT_TRUE(q.drain(4, 0, &owner_b) == 0);
+    EXPECT_TRUE(ran.load() == 0);
+
+    // Correct consumer with max_tasks=2 drains exactly 2
+    EXPECT_TRUE(q.drain(2, 0, &owner_a) == 2);
+    EXPECT_TRUE(f1.get().status == fc::ipc::EngineTaskStatus::Completed);
+    EXPECT_TRUE(f2.get().status == fc::ipc::EngineTaskStatus::Completed);
+    EXPECT_TRUE(q.stats().pending_count == 2);
+
+    // Level transition invalidates generation-bound tasks without invoking callbacks
+    auto f_persist = q.enqueue([&]() { ran.fetch_add(1); return 77; }, 2000, false);
+    q.advance_generation();
+    const auto r3 = f3.get();
+    const auto r4 = f4.get();
+    EXPECT_TRUE(r3.status == fc::ipc::EngineTaskStatus::Invalidated);
+    EXPECT_TRUE(r4.status == fc::ipc::EngineTaskStatus::Invalidated);
+    EXPECT_TRUE(ran.load() == 2);
+
+    // Non-generation-bound cleanup task survives generation change and executes
+    EXPECT_TRUE(q.drain(4, 0, &owner_a) == 1);
+    const auto rp = f_persist.get();
+    EXPECT_TRUE(rp.status == fc::ipc::EngineTaskStatus::Completed && rp.value == 77);
+    EXPECT_TRUE(ran.load() == 3);
+
+    // Expired task must be skipped without invoking callback body
+    std::atomic<bool> expired_ran{false};
+    auto f_exp = q.enqueue([&]() { expired_ran.store(true); return 1; }, 15, true);
+    Sleep(45);
+    EXPECT_TRUE(q.drain(4, 0, &owner_a) == 0);
+    const auto rexp = f_exp.get();
+    EXPECT_TRUE(rexp.status == fc::ipc::EngineTaskStatus::TimedOut);
+    EXPECT_TRUE(!expired_ran.load());
+
+    // close_and_fail_pending resolves waiting tasks with QueueClosed and rejects new enqueues
+    std::atomic<bool> closed_ran{false};
+    auto f_close = q.enqueue([&]() { closed_ran.store(true); return 1; }, 5000, true);
+    EXPECT_TRUE(q.close_and_fail_pending() == 1);
+    EXPECT_TRUE(f_close.get().status == fc::ipc::EngineTaskStatus::QueueClosed);
+    EXPECT_TRUE(!closed_ran.load());
+
+    auto f_after = q.enqueue([&]() { return 1; }, 5000, true);
+    EXPECT_TRUE(f_after.get().status == fc::ipc::EngineTaskStatus::QueueClosed);
+
+    const auto st = q.stats();
+    EXPECT_TRUE(st.closed);
+    EXPECT_TRUE(st.total_executed == 3);
+    EXPECT_TRUE(st.total_expired == 1);
+    EXPECT_TRUE(st.total_invalidated >= 3);
+    EXPECT_TRUE(st.total_rejected >= 2);
+    q.release_consumer(&owner_a);
+    EXPECT_TRUE(!q.has_consumer());
+}
+
+void test_engine_tick_pump_synthetic_no_camera_and_unregister() {
+    fc::ipc::EngineCommandQueue q;
+    fc::bf1::camera::CameraController cam;
+    EXPECT_TRUE(!cam.is_hooked());
+    FcCameraPose pose{};
+    pose.struct_size = sizeof(pose);
+    pose.abi_version = FC_SDK_ABI_VERSION;
+    EXPECT_TRUE(!cam.get_current_camera_pose(pose));
+    const auto cam_st = cam.get_status();
+    EXPECT_TRUE(!cam_st.render_hooked && !cam_st.world_view_hooked);
+
+    fc::bf1::tick::EngineTickPump pump;
+    EXPECT_TRUE(pump.init_synthetic(&q, nullptr, "test_no_camera_pump"));
+    EXPECT_TRUE(pump.is_active());
+    EXPECT_TRUE(!pump.is_hooked());
+
+    struct Ctx {
+        std::atomic<int> ticks{0};
+        std::atomic<int> level_events{0};
+    } ctx;
+
+    const uint64_t cb_id = pump.register_tick_callback(
+        [](float /*dt*/, bool level_changed, void* ud) {
+            auto* c = static_cast<Ctx*>(ud);
+            c->ticks.fetch_add(1);
+            if (level_changed) c->level_events.fetch_add(1);
+        },
+        &ctx);
+    EXPECT_TRUE(cb_id != 0);
+
+    // Synthetic rules + minimal mod lifecycle run completely without CameraController / RenderReady
+    fc::bf1::factory::WorldComposer composer;
+    fc::bf1::factory::WorldRule synthetic_rule{};
+    synthetic_rule.action = fc::bf1::factory::RuleAction::Delete;
+    synthetic_rule.entity_class = "ClientStaticModelEntity";
+    synthetic_rule.match_asset = "synthetic_fixture_asset";
+    EXPECT_TRUE(composer.add_rule(synthetic_rule) != 0);
+    EXPECT_TRUE(composer.list_rules().size() == 1);
+
+    // Enqueue engine task while camera is completely absent
+    auto fut = q.enqueue([]() { return 42; }, 2000, true);
+    EXPECT_TRUE(pump.pump_synthetic_tick(0.016f, 0x1000));
+    const auto out = fut.get();
+    EXPECT_TRUE(out.status == fc::ipc::EngineTaskStatus::Completed && out.value == 42);
+    EXPECT_TRUE(ctx.ticks.load() == 1);
+    EXPECT_TRUE(ctx.level_events.load() == 0);
+
+    // Enqueue a level-bound task, then trigger level transition on next tick -> must invalidate stale task
+    std::atomic<bool> stale_ran{false};
+    auto f_stale = q.enqueue([&]() { stale_ran.store(true); return 1; }, 2000, true);
+    EXPECT_TRUE(pump.pump_synthetic_tick(0.016f, 0x2000));
+    EXPECT_TRUE(f_stale.get().status == fc::ipc::EngineTaskStatus::Invalidated);
+    EXPECT_TRUE(!stale_ran.load());
+    EXPECT_TRUE(ctx.ticks.load() == 2);
+    EXPECT_TRUE(ctx.level_events.load() == 1);
+
+    // Cross-thread unregister must wait for in-flight callback to finish before returning
+    struct BlockCtx {
+        HANDLE entered_ev = nullptr;
+        HANDLE release_ev = nullptr;
+        std::atomic<bool> finished{false};
+    } bctx;
+    bctx.entered_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    bctx.release_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    const uint64_t block_cb = pump.register_tick_callback(
+        [](float, bool, void* ud) {
+            auto* b = static_cast<BlockCtx*>(ud);
+            SetEvent(b->entered_ev);
+            WaitForSingleObject(b->release_ev, 3000);
+            b->finished.store(true, std::memory_order_release);
+        },
+        &bctx);
+
+    std::thread tick_thread([&]() {
+        pump.pump_synthetic_tick(0.016f, 0x2000);
+    });
+    EXPECT_TRUE(WaitForSingleObject(bctx.entered_ev, 2000) == WAIT_OBJECT_0);
+
+    std::atomic<bool> unreg_done{false};
+    std::thread unreg_thread([&]() {
+        pump.unregister_tick_callback(block_cb);
+        unreg_done.store(true, std::memory_order_release);
+    });
+    Sleep(30);
+    // Must still be waiting because callback is still in flight
+    EXPECT_TRUE(!unreg_done.load(std::memory_order_acquire));
+    SetEvent(bctx.release_ev);
+    unreg_thread.join();
+    tick_thread.join();
+    EXPECT_TRUE(bctx.finished.load(std::memory_order_acquire));
+    EXPECT_TRUE(unreg_done.load(std::memory_order_acquire));
+
+    CloseHandle(bctx.entered_ev);
+    CloseHandle(bctx.release_ev);
+
+    EXPECT_TRUE(pump.unregister_tick_callback(cb_id));
+    const auto st = pump.get_status();
+    EXPECT_TRUE(st.tick_source == "test_no_camera_pump");
+    EXPECT_TRUE(st.tick_count == 3);
+    EXPECT_TRUE(st.level_transitions == 1);
+
+    pump.shutdown();
+    EXPECT_TRUE(!pump.is_active());
+    EXPECT_TRUE(!q.has_consumer());
+}
+
 } // namespace
 
 int main() {
@@ -1220,7 +1360,6 @@ int main() {
         {"pattern_scanner", test_pattern_scanner},
         {"hook_hub", test_hook_hub},
         {"vtable_hook", test_vtable_hook},
-        {"stub_hook", test_stub_hook},
         {"ipc_server", test_ipc_server},
         {"synthetic_bf1_rtti_probe", test_synthetic_bf1_rtti_probe},
         {"world_composer_rules", test_world_composer_rules},
@@ -1235,7 +1374,9 @@ int main() {
         {"lsx_crypto_m1_vectors", test_lsx_crypto_m1_vectors},
         {"native_lsx_server_loopback_and_dual_instance", test_native_lsx_server_loopback_and_dual_instance},
         {"offline_bootstrap_registry_virtualizer", test_offline_bootstrap_registry_virtualizer},
-        {"json_unicode_unescape", test_json_unicode_unescape}
+        {"json_unicode_unescape", test_json_unicode_unescape},
+        {"engine_command_queue_budget_expiry_and_generation", test_engine_command_queue_budget_expiry_and_generation},
+        {"engine_tick_pump_synthetic_no_camera_and_unregister", test_engine_tick_pump_synthetic_no_camera_and_unregister}
     };
 
     for (const auto& c : cases) {

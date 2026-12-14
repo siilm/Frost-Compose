@@ -13,8 +13,7 @@
 namespace fc::bf1::factory {
 
 /*
- * Empirically verified BF1 (BF1OFFLINE.exe, TimeDateStamp=0x5B92A7FA) scene & mesh offsets.
- * Every offset below was verified via live memory inspection and disassembly on MP_Amiens.
+ * BF1 Frostbite 3 scene & mesh layout offsets (see docs/reverse-engineering-notes.md for 5161504 verification status).
  */
 struct VerifiedFactoryOffsets {
     /* SpatialEntity / ClientGameComponentEntity common layout */

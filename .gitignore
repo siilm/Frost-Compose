@@ -30,6 +30,7 @@ docs/*
 !docs/architecture.md
 !docs/dev/
 !docs/mod-authoring-guide.md
+!docs/reverse-engineering-notes.md
 
 # External/local mods live outside core framework git tracking
 mods/

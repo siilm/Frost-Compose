@@ -109,13 +109,14 @@ foreach ($src in $CoreSources) {
     $CoreObjs += $fullObj
 }
 
-Write-Host "[3/6] Compiling runtime/bf1 (BF1 RTTI, Settings, World, Factory, Assets & Camera layers)..."
+Write-Host "[3/6] Compiling runtime/bf1 (BF1 RTTI, Settings, World, Factory, Assets, Tick & Camera layers)..."
 $Bf1Sources = @(
     "runtime\bf1\typeinfo\typeinfo_scanner.cpp",
     "runtime\bf1\settings\settings_service.cpp",
     "runtime\bf1\world\world_service.cpp",
     "runtime\bf1\factory\world_composer.cpp",
     "runtime\bf1\assets\asset_composer.cpp",
+    "runtime\bf1\tick\engine_tick_pump.cpp",
     "runtime\bf1\camera\camera_controller.cpp",
     "runtime\bf1\lsx\lsx_crypto.cpp",
     "runtime\bf1\lsx\native_lsx_server.cpp",

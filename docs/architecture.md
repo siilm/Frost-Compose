@@ -54,7 +54,7 @@
 - 工作区校验通过可并发复用。`runs/<generation>.lease` 以文件共享模式在启动器及宿主进程生命周期内保持读租约，进程退出由系统释放，不以文件是否存在判断占用。重建前必须独占，否则在 `PreLaunch` 拒绝，不能重挂正在使用的资产或覆盖运行文件。
 - 每个实例在 `runs/cwd_<启动器 PID>_<tick>/` 下接收相对写入，子进程 `PATH` 仅含 Windows 系统目录和 Windows 目录。非系统辅助 DLL 由数据包在入口旁显式声明并校验，不依赖原版目录搜索。5161504 本地候选包需将 `Extension.Twinkle.JavaScriptCore_Win64_retail.dll` 与 `EAWebKit64.dll` 声明为 `host_library`；早期四文件候选包不足以验收菜单。该结论不授权再分发。
 - LSX 只按请求的直接操作名精确分派。未知操作返回非零错误并记录 `handler=unknown`，不记录原始请求或对端提供的标签名。
-- **隔离回归（本地开发，5161504，零模组）**：六文件候选包 `3.0.1` 冷启动与同代重开均由 `ipc world_status` 确认 `Levels/Frontend/Frontend`，进程模块路径确认上述两库来自工作区。重开前后工作区根条目文件标识与修改时间一致。`world_view_hooked=false`，未验收相机覆盖、主菜单交互或物理断网。
+- **隔离回归（本地开发，5161504，零模组）**：六文件候选包 `3.0.1` 冷启动与同代重开均由 `ipc world_status` 确认 `Levels/Frontend/Frontend`，进程模块路径确认上述两库来自工作区。重开前后工作区根条目文件标识与修改时间一致。Phase 1B 已在 `bf1_no_drm.exe`（`5161504`）实机复验 `EngineTickPump`（`GameLoop_Tick` `RVA 0x2F4680`）、RTTI 稳定化（`14477` 类型）、Settings（`82` 项）、3D Frontend `PhysicsRayQuery` / `AssetComposer`、`RenderView::CopyToWorldView` 内联钩子（`world_view_hooked=true`）与 `eject` 可逆热卸载；并以自动化合成夹具（`fc_core_tests`）验证无相机就绪下的队列预算、切图失效、规则注册与回调注销等待（不据此宣称真正无渲染可用）。局内实体/武器替换、真实地图切换及跨机测试留待后续阶段实机复验。详细定位证据见 [逆向验证记录](./reverse-engineering-notes.md)。
 - `status --pipe <管道>` 查询实例；`stop --pipe <管道>` 请求窗口正常关闭，等待最多 5 秒，失败不强杀。退出码：参数或系统错误 1、致命依赖 2、语义冲突 3、预检 4、启动屏障 5、IPC 6、关闭未完成 7。`ipc=ready` 不代表引擎或模组就绪。CLI 可用 `launch --observe-ms <0..60000>` 延长 IPC 握手后的进程观察期，默认 0，桌面端使用 2500 ms。观察到进程提前退出时 CLI 返回 8，即使宿主退出码为 0；真实退出码和最后阶段另记在 `state/v3[-dev]/runs/run_*.jsonl`。`elapsed_ms` 从创建进程前开始计时，到启动器观测事件时为止。
 - [双实例测试](../tests/datapack_smoke.py) 仅使用本机构建的测试宿主，不产生正式发布记录。真实宿主的跨机与发行再分发条件仍须单独核实。
 
@@ -103,9 +103,10 @@
                                    │
 +----------------------------------▼------------------------------------+
 |  Layer 2: BF1 寒霜引擎抽象层 (runtime/bf1/)                            |
-|  ├── typeinfo/   FirstTypeInfo 运行时 RTTI 反射与类型索引               |
+|  ├── typeinfo/   FirstTypeInfo 运行时 RTTI 反射与稳定化类型索引          |
+|  ├── tick/       EngineTickPump（GameLoop 主线程逻辑 Tick 与队列排空）   |
 |  ├── world/      ClientGameContext / EntityIterator / PhysicsRayQuery |
-|  ├── camera/     RenderView 矩阵接管(Lease) / 键鼠输入拦截 / HUD控制    |
+|  ├── camera/     可选 RenderReady：RenderView 覆写 / 输入拦截 / 渲染回调 |
 |  ├── factory/    EntityFactory / SubWorldData / StaticModelGroup 拦截  |
 |  └── assets/     L1 资产引用重定向 + L2 原生 VFS 覆写挂载桥接            |
 +----------------------------------┬------------------------------------+

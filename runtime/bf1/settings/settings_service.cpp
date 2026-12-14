@@ -15,7 +15,7 @@ namespace fc::bf1::settings {
 
 namespace {
 
-// Verified unique AOB on BF1OFFLINE.exe (RVA 0x2ECE57, match_count == 1):
+// Verified unique AOB on bf1_no_drm.exe (build 5161504, RVA 0x2ED177, match_count == 1):
 //   +00: 48 8D 15 ?? ?? ?? ??   lea rdx, [ServerSettings_TypeInfo]
 //   +07: 48 8B 0D ?? ?? ?? ??   mov rcx, [g_SettingsManager]
 //   +14: E8 ?? ?? ?? ??         call SettingsManager::getSettings

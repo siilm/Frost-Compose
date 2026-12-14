@@ -5,6 +5,7 @@
 #include "bf1/factory/world_composer.hpp"
 #include "bf1/lsx/offline_bootstrap.hpp"
 #include "bf1/settings/settings_service.hpp"
+#include "bf1/tick/engine_tick_pump.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
 #include "bf1/world/world_service.hpp"
 #include "core/conflict_solver.hpp"
@@ -45,6 +46,7 @@ public:
     FcResult request_async_unload();
 
     fc::bf1::camera::CameraController& camera_controller() noexcept { return camera_controller_; }
+    fc::bf1::tick::EngineTickPump&     engine_tick_pump() noexcept { return engine_tick_pump_; }
     fc::bf1::world::WorldService&      world_service() noexcept { return world_service_; }
     fc::bf1::settings::SettingsService& settings_service() noexcept { return settings_service_; }
     fc::core::ResourceRegistry&        resource_registry() noexcept { return resource_registry_; }
@@ -71,7 +73,8 @@ private:
     void shutdown_internal();
     void register_ipc_methods();
     void init_host_api();
-    bool ensure_rtti_catalog();
+    bool ensure_rtti_catalog(bool force_refresh = false);
+    std::string current_lifecycle_stage() const;
 
     bool load_mod(const std::wstring& path, std::string& out_name, std::string& out_err,
                   const std::string& manifest_mod_id = "", FcResult* out_init_rc = nullptr);
@@ -92,9 +95,11 @@ private:
     std::atomic<bool>                shutting_down_{false};
     std::atomic<bool>                unload_requested_{false};
     std::atomic<int64_t>             stage0_ready_qpc_{0};
-    std::atomic<int64_t>             stage1_unpacked_qpc_{0};
+    std::atomic<int64_t>             reflection_ready_qpc_{0};
     std::atomic<int64_t>             engine_ready_qpc_{0};
     std::atomic<int64_t>             mods_ready_qpc_{0};
+    std::atomic<int64_t>             render_ready_qpc_{0};
+    std::atomic<bool>                runtime_mods_loaded_{false};
 
     fc::bf1::lsx::OfflineBootstrap   offline_bootstrap_;
 
@@ -121,8 +126,10 @@ private:
     fc::bf1::settings::SettingsService settings_service_;
     fc::bf1::factory::WorldComposer    world_composer_;
     fc::bf1::assets::AssetComposer    asset_composer_;
+    fc::bf1::tick::EngineTickPump     engine_tick_pump_;
     fc::bf1::camera::CameraController camera_controller_;
-    uint64_t                          composer_frame_cb_id_ = 0;
+    uint64_t                          composer_tick_cb_id_ = 0;
+    std::atomic<uint64_t>             last_composer_check_ms_{0};
 };
 
 } // namespace fc

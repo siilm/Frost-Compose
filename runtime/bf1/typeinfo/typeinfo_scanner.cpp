@@ -534,6 +534,67 @@ bool discover_in_memory_range(uintptr_t range_start,
     return walk_typeinfo_list(head_va, out_catalog);
 }
 
+struct VerifiedTypeInfoAob {
+    const char* name;
+    const char* pattern;
+    size_t      disp_offset;
+    size_t      instr_size;
+};
+
+constexpr VerifiedTypeInfoAob kVerifiedTypeInfoAobs[] = {
+    // Primary (bf1_no_drm.exe 5161504): TypeInfo list walk (RVA 0x366EC9 -> g_FirstTypeInfo RVA 0x3764488)
+    {"FirstTypeInfo_Walk",  "48 8B 35 ? ? ? ? 48 8B C6 48 85 F6 0F 84 ? ? ? ? 45 33 E4", 3, 7},
+    // Secondary (bf1_no_drm.exe 5161504): GetTypeInfoCount (RVA 0x367560 -> g_FirstTypeInfo RVA 0x3764488)
+    {"FirstTypeInfo_Count", "48 8B 0D ? ? ? ? 33 C0 48 85 C9 74 0D 66 90 48 8B 49 08 FF C0", 3, 7},
+    {nullptr, nullptr, 0, 0}
+};
+
+size_t count_typeinfo_nodes_fast(uintptr_t head_va, size_t max_steps) {
+    if (!fc::mem::is_canonical_user_ptr(head_va)) return 0;
+    uintptr_t cur = head_va;
+    size_t count = 0;
+    while (cur != 0 && count < max_steps) {
+        RawTypeInfo raw{};
+        if (!fc::mem::safe_read(cur, raw) || !fc::mem::is_canonical_user_ptr(raw.info_data_ptr)) {
+            break;
+        }
+        ++count;
+        if (raw.next_ptr == cur) break;
+        cur = raw.next_ptr;
+    }
+    return count;
+}
+
+bool probe_typeinfo_list_state(const fc::pe::ModuleFingerprint& mod,
+                               uintptr_t& out_ptr_va,
+                               uintptr_t& out_head_va,
+                               size_t& out_count,
+                               size_t max_steps) {
+    out_ptr_va = 0;
+    out_head_va = 0;
+    out_count = 0;
+    if (mod.image_base == 0 || mod.size_of_image == 0) {
+        return false;
+    }
+
+    for (const auto& entry : kVerifiedTypeInfoAobs) {
+        if (!entry.pattern) break;
+        const auto scan = fc::scan::scan_module_unique(mod, entry.name, entry.pattern);
+        if (!scan.ok) continue;
+        uintptr_t ptr_va = 0;
+        if (!fc::scan::resolve_rip_rel(scan.address, entry.disp_offset, entry.instr_size, ptr_va)) {
+            continue;
+        }
+        uintptr_t head_va = 0;
+        fc::mem::safe_read(ptr_va, head_va);
+        out_ptr_va = ptr_va;
+        out_head_va = head_va;
+        out_count = head_va ? count_typeinfo_nodes_fast(head_va, max_steps) : 0;
+        return true;
+    }
+    return false;
+}
+
 bool discover_and_build_catalog(const fc::pe::ModuleFingerprint& mod,
                                 TypeInfoCatalog& out_catalog,
                                 const std::vector<std::string>& anchor_names,
@@ -549,23 +610,8 @@ bool discover_and_build_catalog(const fc::pe::ModuleFingerprint& mod,
         {"size", hex_u64_plain(mod.size_of_image)}
     });
 
-    // Step 1: Verified AOB table (populated once M0 live BF1 verification locks in unique patterns)
-    struct VerifiedPattern {
-        const char* name;
-        const char* pattern;
-        size_t      disp_offset;
-        size_t      instr_size;
-    };
-    static const VerifiedPattern kVerifiedAobs[] = {
-        // Verified on BF1OFFLINE.exe (TimeDateStamp=0x5B92A7FA, SHA256=60D78C35...)
-        // Primary: .link TypeInfo list walk (RVA 0x366229 -> g_FirstTypeInfo RVA 0x3767488)
-        {"FirstTypeInfo_Walk",  "48 8B 35 ? ? ? ? 48 8B C6 48 85 F6 0F 84 ? ? ? ? 45 33 E4", 3, 7},
-        // Secondary: GetTypeInfoCount (RVA 0x48324E0 -> g_FirstTypeInfo RVA 0x3767488)
-        {"FirstTypeInfo_Count", "48 8B 0D ? ? ? ? 31 C0 48 85 C9 74 0D 66 90 48 8B 49 08 FF C0", 3, 7},
-        {nullptr, nullptr, 0, 0}
-    };
-
-    for (const auto& entry : kVerifiedAobs) {
+    // Step 1: Verified AOB table
+    for (const auto& entry : kVerifiedTypeInfoAobs) {
         if (!entry.pattern) break;
         const auto scan = fc::scan::scan_module_unique(mod, entry.name, entry.pattern);
         if (scan.ok) {

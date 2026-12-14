@@ -107,6 +107,9 @@ FcResult host_set_camera_override(const FcCameraPose* pose) {
     if (!is_supported_abi_version(pose->abi_version)) {
         return FC_ERR_ABI_MISMATCH;
     }
+    if (!RuntimeHost::instance().camera_controller().is_hooked()) {
+        return FC_ERR_NOT_INITIALIZED;
+    }
     return RuntimeHost::instance().camera_controller().set_camera_override(*pose)
         ? FC_OK : FC_ERR_INVALID_ARG;
 }
@@ -117,6 +120,9 @@ FcResult host_clear_camera_override(void) {
 }
 
 FcResult host_set_input_suppressed(uint32_t suppressed) {
+    if (!RuntimeHost::instance().camera_controller().is_hooked()) {
+        return FC_ERR_NOT_INITIALIZED;
+    }
     RuntimeHost::instance().camera_controller().set_input_suppressed(suppressed != 0);
     return FC_OK;
 }
@@ -331,13 +337,27 @@ void signal_named_event_if_set(const wchar_t* env_name) {
     }
 }
 
-std::string query_loaded_module_path_utf8(const wchar_t* mod_name) {
-    HMODULE m = GetModuleHandleW(mod_name);
-    if (!m) return {};
-    wchar_t buf[MAX_PATH * 4]{};
-    const DWORD n = GetModuleFileNameW(m, buf, static_cast<DWORD>(std::size(buf)));
-    if (n == 0 || n >= std::size(buf)) return {};
-    return fc::pe::wide_to_utf8(std::wstring(buf, n));
+template <typename Fn>
+bool run_on_engine_thread(
+    fc::ipc::EngineCommandQueue& queue,
+    Fn&&                         fn,
+    uint32_t                     timeout_ms,
+    bool                         bind_generation,
+    decltype(fn())&              out_value,
+    std::string&                 out_err) {
+    auto fut = queue.enqueue(std::forward<Fn>(fn), timeout_ms, bind_generation);
+    if (fut.wait_for(std::chrono::milliseconds(timeout_ms)) != std::future_status::ready) {
+        out_err = "Engine task timed out waiting for engine tick";
+        return false;
+    }
+    auto outcome = fut.get();
+    if (outcome.status != fc::ipc::EngineTaskStatus::Completed) {
+        out_err = std::string("Engine task did not complete: ") +
+                  fc::ipc::engine_task_status_to_string(outcome.status);
+        return false;
+    }
+    out_value = std::move(outcome.value);
+    return true;
 }
 
 } // namespace
@@ -526,36 +546,24 @@ void RuntimeHost::initialize_worker() {
     });
     signal_named_event_if_set(L"FC_STAGE0_READY_EVENT");
 
-    // Stage 1: Wait until host executable code is unpacked in memory (with explicit 30s timeout).
-    // Fail closed for BF1 offline hosts: never proceed to Stage 2 mod initialization if unpack failed.
-    bool unpacked = false;
-    fc::scan::CompiledPattern unpack_probe{};
-    if (fc::scan::parse_ida_pattern("48 8B 05 ? ? ? ? 48 85 C0 48 8D 48 08 75 03 49 8B CF E8", unpack_probe)) {
-        for (int attempt = 0; attempt < 300 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
-            if (!fc::scan::scan_module_exec(fp_copy, unpack_probe).empty()) {
-                unpacked = true;
-                stage1_unpacked_qpc_.store(query_qpc_now(), std::memory_order_release);
-                fc::log::info("runtime", "Stage 1 host executable unpacked in memory", {
-                    {"instance_id", instance_id_},
-                    {"waited_ms", std::to_string(attempt * 100)}
-                });
-                break;
-            }
-            Sleep(100);
-        }
-        if (!unpacked && !shutting_down_.load(std::memory_order_acquire)) {
-            fc::log::error("runtime", "Stage 1 unpack probe timed out; blocking Stage 2 mod initialization (fail-closed)", {
-                {"instance_id", instance_id_},
-                {"is_bf1_offline", is_bf1_offline ? "true" : "false"}
-            });
-        }
+    // Verify host code matches BF1 5161504 executable signature (single pass; no Denuvo unpack loop).
+    // Fail closed for BF1 offline hosts; non-BF1 test hosts (e.g. fc_dummy_host) stop at Stage 0.
+    bool host_code_verified = false;
+    fc::scan::CompiledPattern host_probe{};
+    if (fc::scan::parse_ida_pattern("48 8B 05 ? ? ? ? 48 85 C0 48 8D 48 08 75 03 49 8B CF E8", host_probe)) {
+        host_code_verified = !fc::scan::scan_module_exec(fp_copy, host_probe).empty();
     }
 
     if (shutting_down_.load(std::memory_order_acquire)) {
         return;
     }
 
-    if (is_bf1_offline && !unpacked) {
+    if (!host_code_verified) {
+        if (is_bf1_offline) {
+            fc::log::error("runtime", "BF1 host executable signature probe failed; blocking Stage 2 initialization (fail-closed)", {
+                {"instance_id", instance_id_}
+            });
+        }
         return;
     }
 
@@ -569,78 +577,201 @@ void RuntimeHost::initialize_worker() {
         }
     }
 
-    // Stage 2 (early): Load enabled "early" mods right after Stage 1 unpack.
+    // Stage 2 (early): Load enabled "early" mods before Frostbite engine services initialize.
     load_manifest_mods_for_stage("early");
 
-    if (world_service_.init(fp_copy)) {
-        bool rtti_ready = ensure_rtti_catalog();
-        settings_service_.init(fp_copy);
-        world_composer_.init(fp_copy, &world_service_);
-        asset_composer_.init(fp_copy, &world_service_);
+    if (!world_service_.init(fp_copy)) {
+        fc::log::error("runtime", "WorldService initialization failed; blocking EngineReady (fail-closed)", {
+            {"instance_id", instance_id_}
+        });
+        return;
+    }
 
-        bool camera_ready = false;
-        for (int attempt = 0; attempt < 240 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
-            if (!rtti_ready && (attempt % 4) == 3) {
-                rtti_ready = ensure_rtti_catalog();
+    // ReflectionReady: wait until CRT static TypeInfo registration stabilizes (bf1_no_drm.exe 5161504).
+    // Fail closed if TypeInfo catalog fails to stabilize or build.
+    uintptr_t prev_head = 0;
+    size_t prev_count = 0;
+    int stable_hits = 0;
+    bool rtti_stabilized = false;
+    for (int attempt = 0; attempt < 150 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
+        uintptr_t ptr_va = 0, head_va = 0;
+        size_t cur_count = 0;
+        if (fc::bf1::rtti::probe_typeinfo_list_state(fp_copy, ptr_va, head_va, cur_count)) {
+            if (head_va != 0 && cur_count >= 4096 && head_va == prev_head && cur_count == prev_count) {
+                ++stable_hits;
+                if (stable_hits >= 2) {
+                    rtti_stabilized = true;
+                    break;
+                }
+            } else {
+                prev_head = head_va;
+                prev_count = cur_count;
+                stable_hits = 0;
             }
-            if (world_service_.get_game_renderer() != 0 &&
-                camera_controller_.init(fp_copy, &world_service_, &ipc_server_.engine_queue())) {
-                camera_ready = true;
+        }
+        Sleep(100);
+    }
+
+    if (shutting_down_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    if (!rtti_stabilized || !ensure_rtti_catalog(true)) {
+        fc::log::error("runtime", "ReflectionReady failed (TypeInfo did not stabilize); blocking EngineReady (fail-closed)", {
+            {"instance_id", instance_id_},
+            {"last_count", std::to_string(prev_count)}
+        });
+        return;
+    }
+
+    size_t rtti_n = 0;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        rtti_n = rtti_catalog_.types.size();
+    }
+    if (rtti_n < 4096) {
+        fc::log::error("runtime", "ReflectionReady rejected incomplete TypeInfo catalog (fail-closed)", {
+            {"instance_id", instance_id_},
+            {"rtti_type_count", std::to_string(rtti_n)}
+        });
+        return;
+    }
+
+    reflection_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
+    fc::log::info("runtime", "ReflectionReady (TypeInfo catalog stabilized)", {
+        {"instance_id", instance_id_},
+        {"rtti_type_count", std::to_string(rtti_n)}
+    });
+
+    settings_service_.init(fp_copy);
+    world_composer_.init(fp_copy, &world_service_);
+    asset_composer_.init(fp_copy, &world_service_);
+
+    // EngineReady: install non-render GameLoop tick pump and wait for first verified engine tick.
+    // Completely decoupled from GameRenderer / CameraController availability.
+    const bool tick_installed = engine_tick_pump_.init(
+        fp_copy, &inline_hooks_, &world_service_, &ipc_server_.engine_queue());
+    bool engine_ready = false;
+    if (tick_installed) {
+        for (int attempt = 0; attempt < 300 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
+            if (engine_tick_pump_.tick_count() > 0) {
+                engine_ready = true;
                 break;
             }
-            Sleep(250);
+            Sleep(100);
         }
+    }
 
-        if (!rtti_ready && !shutting_down_.load(std::memory_order_acquire)) {
-            ensure_rtti_catalog();
-        }
-
-        if (camera_ready && !shutting_down_.load(std::memory_order_acquire)) {
-            engine_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
-            composer_frame_cb_id_ = camera_controller_.register_frame_callback(
-                [](float /*dt*/, void* ud) {
-                    auto* self = static_cast<RuntimeHost*>(ud);
-                    if (!self) return;
-                    std::unique_lock<std::mutex> lk(self->state_mu_, std::try_to_lock);
-                    const fc::bf1::rtti::TypeInfoCatalog* cat =
-                        (lk.owns_lock() && !self->rtti_catalog_.types.empty()) ? &self->rtti_catalog_ : nullptr;
-                    self->world_composer_.on_level_check_engine_thread(cat);
-                    static uint32_t s_asset_lvl_div = 0;
-                    if ((++s_asset_lvl_div % 60u) == 0u) {
-                        const auto ws = self->world_service_.read_world_status();
-                        self->asset_composer_.on_level_changed_engine_thread(ws.level_name);
-                    }
-                },
-                this);
-            load_manifest_rules_if_present();
-            if (mod_headroom.base()) {
-                const bool released = mod_headroom.release();
-                fc::log::info("runtime", "runtime mod address headroom", {{"released", released ? "true" : "false"}});
-            }
-            load_manifest_mods_for_stage("runtime");
-            mods_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
-            fc::log::info("runtime", "Stage 2 engine and mods ready", {
-                {"instance_id", instance_id_}
+    if (!engine_ready || shutting_down_.load(std::memory_order_acquire)) {
+        if (!shutting_down_.load(std::memory_order_acquire)) {
+            fc::log::error("runtime", "EngineReady timed out waiting for verified GameLoop tick (fail-closed)", {
+                {"instance_id", instance_id_},
+                {"tick_installed", tick_installed ? "true" : "false"}
             });
         }
+        return;
+    }
+
+    engine_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
+    const auto tick_st = engine_tick_pump_.get_status();
+    fc::log::info("runtime", "EngineReady (non-render GameLoop tick pump verified)", {
+        {"instance_id", instance_id_},
+        {"tick_source", tick_st.tick_source},
+        {"tick_tid", std::to_string(tick_st.thread_id)},
+        {"tick_count", std::to_string(tick_st.tick_count)}
+    });
+
+    // WorldComposer & AssetComposer level checks run on engine logic tick:
+    // triggered immediately on level transitions or every 1000ms (no render frame counting).
+    last_composer_check_ms_.store(0, std::memory_order_release);
+    composer_tick_cb_id_ = engine_tick_pump_.register_tick_callback(
+        [](float /*dt*/, bool level_changed, void* ud) {
+            auto* self = static_cast<RuntimeHost*>(ud);
+            if (!self) return;
+            const uint64_t now_ms = GetTickCount64();
+            const uint64_t prev_ms = self->last_composer_check_ms_.load(std::memory_order_acquire);
+            if (!level_changed && prev_ms != 0 && (now_ms - prev_ms) < 1000u) {
+                return;
+            }
+            self->last_composer_check_ms_.store(now_ms, std::memory_order_release);
+
+            std::unique_lock<std::mutex> lk(self->state_mu_, std::try_to_lock);
+            const fc::bf1::rtti::TypeInfoCatalog* cat =
+                (lk.owns_lock() && !self->rtti_catalog_.types.empty()) ? &self->rtti_catalog_ : nullptr;
+            self->world_composer_.on_level_check_engine_thread(cat);
+            const auto ws = self->world_service_.read_world_status();
+            self->asset_composer_.on_level_changed_engine_thread(ws.level_name);
+        },
+        this);
+
+    // Rules / Runtime Mods -> ModsReady (guarded by runtime_mods_loaded_ so RenderReady changes never re-init).
+    if (!runtime_mods_loaded_.exchange(true, std::memory_order_acq_rel)) {
+        load_manifest_rules_if_present();
+        if (mod_headroom.base()) {
+            const bool released = mod_headroom.release();
+            fc::log::info("runtime", "runtime mod address headroom", {{"released", released ? "true" : "false"}});
+        }
+        load_manifest_mods_for_stage("runtime");
+        mods_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
+        fc::log::info("runtime", "ModsReady (engine and runtime mods initialized without render dependency)", {
+            {"instance_id", instance_id_}
+        });
+    }
+
+    // Optional RenderReady branch: attach CameraController when GameRenderer becomes available.
+    for (int attempt = 0; attempt < 240 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
+        if (world_service_.get_game_renderer() != 0 &&
+            camera_controller_.init(fp_copy, &world_service_, &inline_hooks_)) {
+            render_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
+            const auto cam_st = camera_controller_.get_status();
+            fc::log::info("runtime", "RenderReady (optional CameraController attached)", {
+                {"instance_id", instance_id_},
+                {"render_hook", cam_st.render_hooked ? "true" : "false"},
+                {"world_view_hook", cam_st.world_view_hooked ? "true" : "false"}
+            });
+            break;
+        }
+        Sleep(250);
     }
 }
 
-bool RuntimeHost::ensure_rtti_catalog() {
+std::string RuntimeHost::current_lifecycle_stage() const {
+    if (mods_ready_qpc_.load(std::memory_order_acquire) != 0) return "mods_ready";
+    if (engine_ready_qpc_.load(std::memory_order_acquire) != 0) return "engine_ready";
+    if (reflection_ready_qpc_.load(std::memory_order_acquire) != 0) return "reflection_ready";
+    if (stage0_ready_qpc_.load(std::memory_order_acquire) != 0) return "platform_ready";
+    return "initializing";
+}
+
+bool RuntimeHost::ensure_rtti_catalog(bool force_refresh) {
     fc::pe::ModuleFingerprint fp_copy;
+    size_t existing_count = 0;
+    uintptr_t existing_head = 0;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
-        if (!rtti_catalog_.types.empty()) return true;
+        existing_count = rtti_catalog_.types.size();
+        existing_head = rtti_catalog_.discovery.first_type_info_va;
+        if (!force_refresh && existing_count >= 4096) return true;
         fp_copy = host_fingerprint_;
+    }
+    if (!force_refresh && existing_count > 0) {
+        uintptr_t ptr_va = 0, head_va = 0;
+        size_t cur_count = 0;
+        if (fc::bf1::rtti::probe_typeinfo_list_state(fp_copy, ptr_va, head_va, cur_count) &&
+            head_va == existing_head && cur_count <= existing_count) {
+            return true;
+        }
     }
     fc::bf1::rtti::TypeInfoCatalog cat;
     if (!fc::bf1::rtti::discover_and_build_catalog(fp_copy, cat)) {
-        return false;
+        return existing_count > 0;
     }
     std::lock_guard<std::mutex> lk(state_mu_);
     rtti_probed_ = true;
-    rtti_catalog_ = std::move(cat);
-    return true;
+    if (cat.types.size() >= rtti_catalog_.types.size()) {
+        rtti_catalog_ = std::move(cat);
+    }
+    return !rtti_catalog_.types.empty();
 }
 
 bool RuntimeHost::get_local_player_pos_on_engine_thread(float out_pos[3]) {
@@ -809,15 +940,28 @@ FcResult RuntimeHost::enqueue_engine_task_abi(
     uint32_t             wait_for_completion,
     uint32_t             timeout_ms) {
     if (!fn) return FC_ERR_INVALID_ARG;
-    if (!camera_controller_.is_hooked()) return FC_ERR_NOT_INITIALIZED;
-    auto fut = ipc_server_.engine_queue().enqueue([fn, user_data]() {
-        fn(user_data);
-        return true;
-    });
+    if (!engine_tick_pump_.is_active()) return FC_ERR_NOT_INITIALIZED;
+    const uint32_t wait_ms = (timeout_ms == 0) ? 3000u : timeout_ms;
+    auto fut = ipc_server_.engine_queue().enqueue(
+        [fn, user_data]() {
+            fn(user_data);
+            return true;
+        },
+        wait_ms,
+        true);
     if (wait_for_completion) {
-        const uint32_t wait_ms = (timeout_ms == 0) ? 3000u : timeout_ms;
         if (fut.wait_for(std::chrono::milliseconds(wait_ms)) != std::future_status::ready) {
             return FC_ERR_BUSY;
+        }
+        const auto outcome = fut.get();
+        switch (outcome.status) {
+            case fc::ipc::EngineTaskStatus::Completed:   return FC_OK;
+            case fc::ipc::EngineTaskStatus::TimedOut:
+            case fc::ipc::EngineTaskStatus::QueueFull:   return FC_ERR_BUSY;
+            case fc::ipc::EngineTaskStatus::Invalidated:
+            case fc::ipc::EngineTaskStatus::QueueClosed:
+            case fc::ipc::EngineTaskStatus::NotReady:
+            default:                                     return FC_ERR_NOT_INITIALIZED;
         }
     }
     return FC_OK;
@@ -947,16 +1091,29 @@ bool RuntimeHost::unload_mod(const std::string& name, std::string& out_err) {
         return false;
     }
 
-    // Run fc_mod_shutdown on the engine thread if the frame hook is active so no frame callback
-    // can be executing concurrently when FreeLibrary unmaps the mod DLL.
+    // Run fc_mod_shutdown on the engine thread if the engine tick pump is active so no logic tick
+    // callback can be executing concurrently when FreeLibrary unmaps the mod DLL.
     if (target.shutdown_fn) {
-        if (camera_controller_.is_hooked()) {
-            auto fut = ipc_server_.engine_queue().enqueue([fn = target.shutdown_fn]() {
-                fn();
-                return true;
-            });
-            if (fut.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
-                target.shutdown_fn();
+        if (engine_tick_pump_.is_active()) {
+            bool done = false;
+            std::string task_err;
+            if (!run_on_engine_thread(
+                    ipc_server_.engine_queue(),
+                    [fn = target.shutdown_fn]() {
+                        fn();
+                        return true;
+                    },
+                    3000u,
+                    false,
+                    done,
+                    task_err)) {
+                // Re-insert mod entry so FreeLibrary is never called while engine thread may still execute it.
+                {
+                    std::lock_guard<std::mutex> lk(mods_mu_);
+                    loaded_mods_.push_back(target);
+                }
+                out_err = "Failed to run mod shutdown on engine thread: " + task_err;
+                return false;
             }
         } else {
             target.shutdown_fn();
@@ -1386,10 +1543,16 @@ void RuntimeHost::register_ipc_methods() {
             mod_count = loaded_mods_.size();
         }
         const auto lsx_tel = offline_bootstrap_.telemetry();
-        const std::string lsx2042_path = query_loaded_module_path_utf8(L"2042LSX.dll");
+        const auto tick_st = engine_tick_pump_.get_status();
+        const auto cam_st = camera_controller_.get_status();
+        const std::string stage_str = current_lifecycle_stage();
+        char dt_buf[32]{};
+        std::snprintf(dt_buf, sizeof(dt_buf), "%.3f", tick_st.last_dt_ms);
         std::lock_guard<std::mutex> lk(state_mu_);
         out_res = "{"
             "\"version\":" + fc::json::quote(kRuntimeVersion) + ","
+            "\"stage\":" + fc::json::quote(stage_str) + ","
+            "\"render_ready\":" + std::string(cam_st.render_hooked ? "true" : "false") + ","
             "\"instance_id\":" + fc::json::quote(instance_id_) + ","
             "\"host_profile\":" + fc::json::quote(host_profile_) + ","
             "\"host_build\":" + fc::json::quote(host_build_) + ","
@@ -1399,7 +1562,6 @@ void RuntimeHost::register_ipc_methods() {
             "\"pid\":" + std::to_string(GetCurrentProcessId()) + ","
             "\"module\":" + fc::json::quote(host_fingerprint_.module_name) + ","
             "\"module_path\":" + fc::json::quote(host_fingerprint_.file_path_utf8) + ","
-            "\"legacy_2042lsx_loaded\":" + std::string(lsx2042_path.empty() ? "false" : "true") + ","
             "\"file_size\":" + std::to_string(host_fingerprint_.file_size) + ","
             "\"sha256\":" + fc::json::quote(host_fingerprint_.sha256_hex) + ","
             "\"time_date_stamp\":" + fc::json::hex_u64(host_fingerprint_.time_date_stamp) + ","
@@ -1410,6 +1572,29 @@ void RuntimeHost::register_ipc_methods() {
             "\"rtti_probed\":" + std::string(rtti_probed_ ? "true" : "false") + ","
             "\"rtti_type_count\":" + std::to_string(rtti_catalog_.types.size()) + ","
             "\"first_type_info_ptr_rva\":" + fc::json::hex_u64(rtti_catalog_.discovery.first_type_info_ptr_rva) + ","
+            "\"engine_tick\":{"
+                "\"active\":" + std::string(tick_st.active ? "true" : "false") + ","
+                "\"hooked\":" + std::string(tick_st.hooked ? "true" : "false") + ","
+                "\"tick_source\":" + fc::json::quote(tick_st.tick_source) + ","
+                "\"target_rva\":" + fc::json::hex_u64(tick_st.target_rva) + ","
+                "\"tick_count\":" + std::to_string(tick_st.tick_count) + ","
+                "\"thread_id\":" + std::to_string(tick_st.thread_id) + ","
+                "\"last_dt_ms\":" + std::string(dt_buf) + ","
+                "\"level_transitions\":" + std::to_string(tick_st.level_transitions) + ","
+                "\"queue_pending\":" + std::to_string(tick_st.queue_stats.pending_count) + ","
+                "\"queue_generation\":" + std::to_string(tick_st.queue_stats.generation) + ","
+                "\"queue_executed\":" + std::to_string(tick_st.queue_stats.total_executed) + ","
+                "\"queue_expired\":" + std::to_string(tick_st.queue_stats.total_expired) + ","
+                "\"queue_invalidated\":" + std::to_string(tick_st.queue_stats.total_invalidated) + ","
+                "\"queue_rejected\":" + std::to_string(tick_st.queue_stats.total_rejected) +
+            "},"
+            "\"render\":{"
+                "\"ready\":" + std::string(cam_st.render_hooked ? "true" : "false") + ","
+                "\"camera_hooked\":" + std::string(cam_st.render_hooked ? "true" : "false") + ","
+                "\"world_view_hooked\":" + std::string(cam_st.world_view_hooked ? "true" : "false") + ","
+                "\"hooked_frames\":" + std::to_string(cam_st.hooked_frames) + ","
+                "\"thread_id\":" + std::to_string(cam_st.thread_id) +
+            "},"
             "\"offline_platform\":{"
                 "\"active\":" + std::string(lsx_tel.active ? "true" : "false") + ","
                 "\"lsx_port\":" + std::to_string(lsx_tel.lsx_port) + ","
@@ -1426,9 +1611,10 @@ void RuntimeHost::register_ipc_methods() {
                 "\"stage0_ready\":" + std::to_string(stage0_ready_qpc_.load(std::memory_order_acquire)) + ","
                 "\"first_reg_query\":" + std::to_string(lsx_tel.first_reg_query_qpc) + ","
                 "\"first_lsx_connect\":" + std::to_string(lsx_tel.first_lsx_connect_qpc) + ","
-                "\"stage1_unpacked\":" + std::to_string(stage1_unpacked_qpc_.load(std::memory_order_acquire)) + ","
+                "\"reflection_ready\":" + std::to_string(reflection_ready_qpc_.load(std::memory_order_acquire)) + ","
                 "\"engine_ready\":" + std::to_string(engine_ready_qpc_.load(std::memory_order_acquire)) + ","
-                "\"mods_ready\":" + std::to_string(mods_ready_qpc_.load(std::memory_order_acquire)) +
+                "\"mods_ready\":" + std::to_string(mods_ready_qpc_.load(std::memory_order_acquire)) + ","
+                "\"render_ready\":" + std::to_string(render_ready_qpc_.load(std::memory_order_acquire)) +
             "},"
             "\"log_path\":" + fc::json::quote(fc::pe::wide_to_utf8(fc::log::Logger::instance().log_path())) +
             "}";
@@ -1536,11 +1722,16 @@ void RuntimeHost::register_ipc_methods() {
     ipc_server_.register_method("world_status", [this](const std::string&, std::string& out_res, std::string&) {
         const auto ws = world_service_.read_world_status();
         const auto cam_st = camera_controller_.get_status();
+        const auto tick_st = engine_tick_pump_.get_status();
         char fov_buf[32]{};
         std::snprintf(fov_buf, sizeof(fov_buf), "%.4f", ws.camera.fov_y_rad * 57.2957795f);
 
         out_res = "{"
             "\"ready\":" + std::string(ws.singletons_resolved ? "true" : "false") + ","
+            "\"engine_tick_active\":" + std::string(tick_st.active ? "true" : "false") + ","
+            "\"tick_source\":" + fc::json::quote(tick_st.tick_source) + ","
+            "\"engine_ticks\":" + std::to_string(tick_st.tick_count) + ","
+            "\"queue_pending\":" + std::to_string(tick_st.queue_stats.pending_count) + ","
             "\"camera_hooked\":" + std::string(cam_st.render_hooked ? "true" : "false") + ","
             "\"world_view_hooked\":" + std::string(cam_st.world_view_hooked ? "true" : "false") + ","
             "\"hooked_frames\":" + std::to_string(cam_st.hooked_frames) + ","
@@ -1564,8 +1755,8 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("list_entities", [this](const std::string& params, std::string& out_res, std::string& err) {
-        if (!world_service_.is_ready() || !camera_controller_.is_hooked()) {
-            err = "WorldService or engine frame hook is not active";
+        if (!world_service_.is_ready() || !engine_tick_pump_.is_active()) {
+            err = "WorldService or engine tick pump is not active";
             return false;
         }
 
@@ -1594,18 +1785,20 @@ void RuntimeHost::register_ipc_methods() {
             }
         }
 
-        // Enqueue strictly on engine thread!
-        auto fut = ipc_server_.engine_queue().enqueue([this, class_name, max_n]() {
-            std::lock_guard<std::mutex> lk(state_mu_);
-            return world_service_.enumerate_entities_on_engine_thread(rtti_catalog_, class_name, max_n);
-        });
-
-        if (fut.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
-            err = "Timed out waiting for engine frame tick to drain entity query";
+        // Enqueue strictly on engine thread and propagate task status explicitly.
+        std::vector<fc::bf1::world::EntitySnapshot> entities;
+        if (!run_on_engine_thread(
+                ipc_server_.engine_queue(),
+                [this, class_name, max_n]() {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    return world_service_.enumerate_entities_on_engine_thread(rtti_catalog_, class_name, max_n);
+                },
+                3000u,
+                true,
+                entities,
+                err)) {
             return false;
         }
-
-        const auto entities = fut.get();
         std::ostringstream oss;
         oss << "{\"class\":" << fc::json::quote(class_name)
             << ",\"count\":" << entities.size() << ",\"entities\":[";
@@ -1631,8 +1824,8 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("raycast", [this](const std::string& params, std::string& out_res, std::string& err) {
-        if (!world_service_.is_ready() || !camera_controller_.is_hooked()) {
-            err = "WorldService or engine frame hook is not active";
+        if (!world_service_.is_ready() || !engine_tick_pump_.is_active()) {
+            err = "WorldService or engine tick pump is not active";
             return false;
         }
 
@@ -1650,22 +1843,29 @@ void RuntimeHost::register_ipc_methods() {
             fc::json::extract_double_param(params, "to_y", ty) &&
             fc::json::extract_double_param(params, "to_z", tz);
 
-        auto fut = ipc_server_.engine_queue().enqueue([this, has_explicit, fx, fy, fz, tx, ty, tz, max_dist, flags_d]() {
-            if (has_explicit) {
-                float f[3] = {static_cast<float>(fx), static_cast<float>(fy), static_cast<float>(fz)};
-                float t[3] = {static_cast<float>(tx), static_cast<float>(ty), static_cast<float>(tz)};
-                return world_service_.raycast_on_engine_thread(f, t, static_cast<int32_t>(flags_d));
-            }
-            return world_service_.raycast_from_camera_on_engine_thread(
-                static_cast<float>(max_dist), static_cast<int32_t>(flags_d));
-        });
-
-        if (fut.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
-            err = "Timed out waiting for engine frame tick to execute PhysicsRayQuery";
+        if (!has_explicit && (!camera_controller_.is_hooked() || !world_service_.read_camera_snapshot().valid)) {
+            err = "Camera not available; provide explicit from_*/to_* coordinates";
             return false;
         }
 
-        const auto rc = fut.get();
+        fc::bf1::world::RayCastSnapshot rc{};
+        if (!run_on_engine_thread(
+                ipc_server_.engine_queue(),
+                [this, has_explicit, fx, fy, fz, tx, ty, tz, max_dist, flags_d]() {
+                    if (has_explicit) {
+                        float f[3] = {static_cast<float>(fx), static_cast<float>(fy), static_cast<float>(fz)};
+                        float t[3] = {static_cast<float>(tx), static_cast<float>(ty), static_cast<float>(tz)};
+                        return world_service_.raycast_on_engine_thread(f, t, static_cast<int32_t>(flags_d));
+                    }
+                    return world_service_.raycast_from_camera_on_engine_thread(
+                        static_cast<float>(max_dist), static_cast<int32_t>(flags_d));
+                },
+                3000u,
+                true,
+                rc,
+                err)) {
+            return false;
+        }
         char dist_buf[32]{};
         std::snprintf(dist_buf, sizeof(dist_buf), "%.4f", rc.distance);
         out_res = "{"
@@ -1685,8 +1885,8 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("inspect_nearby", [this](const std::string& params, std::string& out_res, std::string& err) {
-        if (!world_service_.is_ready() || !camera_controller_.is_hooked()) {
-            err = "WorldService or engine frame hook is not active";
+        if (!world_service_.is_ready() || !engine_tick_pump_.is_active()) {
+            err = "WorldService or engine tick pump is not active";
             return false;
         }
         if (!ensure_rtti_catalog()) {
@@ -1708,23 +1908,29 @@ void RuntimeHost::register_ipc_methods() {
             fc::json::extract_double_param(params, "z", oz);
         if (!has_origin) {
             const auto cam = world_service_.read_camera_snapshot();
+            if (!cam.valid) {
+                err = "Camera not available; provide explicit x/y/z coordinates";
+                return false;
+            }
             ox = cam.pos[0]; oy = cam.pos[1]; oz = cam.pos[2];
         }
 
         const size_t max_n = static_cast<size_t>(std::clamp(max_d, 1.0, 256.0));
-        auto fut = ipc_server_.engine_queue().enqueue([this, ox, oy, oz, radius, include_smg, max_n]() {
-            float origin[3] = {static_cast<float>(ox), static_cast<float>(oy), static_cast<float>(oz)};
-            std::lock_guard<std::mutex> lk(state_mu_);
-            return world_composer_.inspect_nearby_on_engine_thread(
-                rtti_catalog_, origin, static_cast<float>(radius), include_smg, max_n);
-        });
-
-        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            err = "Timed out waiting for engine frame tick to inspect nearby objects";
+        std::vector<fc::bf1::factory::NearbySceneObject> items;
+        if (!run_on_engine_thread(
+                ipc_server_.engine_queue(),
+                [this, ox, oy, oz, radius, include_smg, max_n]() {
+                    float origin[3] = {static_cast<float>(ox), static_cast<float>(oy), static_cast<float>(oz)};
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    return world_composer_.inspect_nearby_on_engine_thread(
+                        rtti_catalog_, origin, static_cast<float>(radius), include_smg, max_n);
+                },
+                5000u,
+                true,
+                items,
+                err)) {
             return false;
         }
-
-        const auto items = fut.get();
         std::ostringstream oss;
         oss << "{\"count\":" << items.size() << ",\"objects\":[";
         for (size_t i = 0; i < items.size(); ++i) {
@@ -1750,8 +1956,8 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("list_loaded_meshes", [this](const std::string& params, std::string& out_res, std::string& err) {
-        if (!world_service_.is_ready() || !camera_controller_.is_hooked()) {
-            err = "WorldService or engine frame hook is not active";
+        if (!world_service_.is_ready() || !engine_tick_pump_.is_active()) {
+            err = "WorldService or engine tick pump is not active";
             return false;
         }
         if (!ensure_rtti_catalog()) {
@@ -1765,17 +1971,19 @@ void RuntimeHost::register_ipc_methods() {
         fc::json::extract_double_param(params, "max", max_d);
         const size_t max_n = static_cast<size_t>(std::clamp(max_d, 1.0, 512.0));
 
-        auto fut = ipc_server_.engine_queue().enqueue([this, filter, max_n]() {
-            std::lock_guard<std::mutex> lk(state_mu_);
-            return world_composer_.list_loaded_meshes_on_engine_thread(rtti_catalog_, filter, max_n);
-        });
-
-        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            err = "Timed out listing loaded meshes";
+        std::vector<fc::bf1::factory::LoadedMeshEntry> list;
+        if (!run_on_engine_thread(
+                ipc_server_.engine_queue(),
+                [this, filter, max_n]() {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    return world_composer_.list_loaded_meshes_on_engine_thread(rtti_catalog_, filter, max_n);
+                },
+                5000u,
+                true,
+                list,
+                err)) {
             return false;
         }
-
-        const auto list = fut.get();
         std::ostringstream oss;
         oss << "{\"count\":" << list.size() << ",\"meshes\":[";
         for (size_t i = 0; i < list.size(); ++i) {
@@ -1852,13 +2060,18 @@ void RuntimeHost::register_ipc_methods() {
         fc::json::extract_bool_param(params, "apply_now", apply_now);
 
         fc::bf1::factory::ApplyRulesSummary sum{};
-        if (apply_now && world_service_.is_ready() && camera_controller_.is_hooked() && ensure_rtti_catalog()) {
-            auto fut = ipc_server_.engine_queue().enqueue([this]() {
-                std::lock_guard<std::mutex> lk(state_mu_);
-                return world_composer_.apply_rules_on_engine_thread(rtti_catalog_);
-            });
-            if (fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
-                sum = fut.get();
+        if (apply_now && world_service_.is_ready() && engine_tick_pump_.is_active() && ensure_rtti_catalog()) {
+            if (!run_on_engine_thread(
+                    ipc_server_.engine_queue(),
+                    [this]() {
+                        std::lock_guard<std::mutex> lk(state_mu_);
+                        return world_composer_.apply_rules_on_engine_thread(rtti_catalog_);
+                    },
+                    5000u,
+                    true,
+                    sum,
+                    err)) {
+                return false;
             }
         }
 
@@ -1897,23 +2110,27 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("world_apply_rules", [this](const std::string&, std::string& out_res, std::string& err) {
-        if (!world_service_.is_ready() || !camera_controller_.is_hooked()) {
-            err = "WorldService or engine frame hook is not active";
+        if (!world_service_.is_ready() || !engine_tick_pump_.is_active()) {
+            err = "WorldService or engine tick pump is not active";
             return false;
         }
         if (!ensure_rtti_catalog()) {
             err = "Failed to initialize RTTI catalog";
             return false;
         }
-        auto fut = ipc_server_.engine_queue().enqueue([this]() {
-            std::lock_guard<std::mutex> lk(state_mu_);
-            return world_composer_.apply_rules_on_engine_thread(rtti_catalog_);
-        });
-        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            err = "Timed out applying WorldComposer rules";
+        fc::bf1::factory::ApplyRulesSummary sum{};
+        if (!run_on_engine_thread(
+                ipc_server_.engine_queue(),
+                [this]() {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    return world_composer_.apply_rules_on_engine_thread(rtti_catalog_);
+                },
+                5000u,
+                true,
+                sum,
+                err)) {
             return false;
         }
-        const auto sum = fut.get();
         out_res = "{"
             "\"rules\":" + std::to_string(sum.rules_evaluated) + ","
             "\"matched\":" + std::to_string(sum.entities_matched) + ","
@@ -1933,15 +2150,18 @@ void RuntimeHost::register_ipc_methods() {
             world_composer_.clear_rules();
         }
         uint32_t restored = 0;
-        if (world_service_.is_ready() && camera_controller_.is_hooked()) {
-            auto fut = ipc_server_.engine_queue().enqueue([this]() {
-                return world_composer_.restore_all_on_engine_thread();
-            });
-            if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-                err = "Timed out restoring mutated entities";
+        if (world_service_.is_ready() && engine_tick_pump_.is_active()) {
+            if (!run_on_engine_thread(
+                    ipc_server_.engine_queue(),
+                    [this]() {
+                        return world_composer_.restore_all_on_engine_thread();
+                    },
+                    5000u,
+                    false,
+                    restored,
+                    err)) {
                 return false;
             }
-            restored = fut.get();
         }
         out_res = "{\"restored\":" + std::to_string(restored) +
                   ",\"rules_cleared\":" + std::string(clear_rules ? "true" : "false") + "}";
@@ -1958,6 +2178,7 @@ void RuntimeHost::register_ipc_methods() {
             "\"override_active\":" + std::string(st.override_active ? "true" : "false") + ","
             "\"input_suppressed\":" + std::string(st.input_suppressed ? "true" : "false") + ","
             "\"hooked_frames\":" + std::to_string(st.hooked_frames) + ","
+            "\"thread_id\":" + std::to_string(st.thread_id) + ","
             "\"override_pos\":" + fmt_vec3(st.override_pose.pos) + ","
             "\"override_forward\":" + fmt_vec3(st.override_pose.forward) + ","
             "\"override_fov_deg\":" + std::string(fov_buf) +
@@ -2052,8 +2273,8 @@ void RuntimeHost::register_ipc_methods() {
 
     // ---- M3 AssetComposer IPC commands ----
     ipc_server_.register_method("asset_list_meshes", [this](const std::string& params, std::string& out_res, std::string& err) {
-        if (!asset_composer_.is_ready() || !camera_controller_.is_hooked()) {
-            err = "AssetComposer or GameRenderer hook not ready";
+        if (!asset_composer_.is_ready() || !engine_tick_pump_.is_active()) {
+            err = "AssetComposer or engine tick pump not ready";
             return false;
         }
         std::string filter;
@@ -2063,14 +2284,18 @@ void RuntimeHost::register_ipc_methods() {
         int64_t max_n = static_cast<int64_t>(max_d);
         if (max_n <= 0 || max_n > 2000) max_n = 100;
 
-        auto fut = ipc_server_.engine_queue().enqueue([this, filter, max_n]() {
-            return asset_composer_.list_loaded_meshes_on_engine_thread(filter, static_cast<size_t>(max_n));
-        });
-        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            err = "Engine thread timeout";
+        std::vector<fc::bf1::assets::LoadedMeshEntry> meshes;
+        if (!run_on_engine_thread(
+                ipc_server_.engine_queue(),
+                [this, filter, max_n]() {
+                    return asset_composer_.list_loaded_meshes_on_engine_thread(filter, static_cast<size_t>(max_n));
+                },
+                5000u,
+                true,
+                meshes,
+                err)) {
             return false;
         }
-        const auto meshes = fut.get();
         std::ostringstream oss;
         oss << "{\"count\":" << meshes.size() << ",\"meshes\":[";
         for (size_t i = 0; i < meshes.size(); ++i) {
@@ -2095,21 +2320,26 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("asset_inspect_soldier", [this](const std::string&, std::string& out_res, std::string& err) {
-        if (!asset_composer_.is_ready() || !camera_controller_.is_hooked() || !ensure_rtti_catalog()) {
-            err = "AssetComposer/RTTI/hook not ready";
+        if (!asset_composer_.is_ready() || !engine_tick_pump_.is_active() || !ensure_rtti_catalog()) {
+            err = "AssetComposer/RTTI/engine tick pump not ready";
             return false;
         }
-        auto fut = ipc_server_.engine_queue().enqueue([this]() {
-            fc::bf1::assets::SoldierAssetsSnapshot snap{};
-            std::lock_guard<std::mutex> lk(state_mu_);
-            const bool ok = asset_composer_.inspect_soldier_on_engine_thread(rtti_catalog_, snap);
-            return std::make_pair(ok, std::move(snap));
-        });
-        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            err = "Engine thread timeout";
+        std::pair<bool, fc::bf1::assets::SoldierAssetsSnapshot> inspect_res{};
+        if (!run_on_engine_thread(
+                ipc_server_.engine_queue(),
+                [this]() {
+                    fc::bf1::assets::SoldierAssetsSnapshot snap{};
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    const bool ok = asset_composer_.inspect_soldier_on_engine_thread(rtti_catalog_, snap);
+                    return std::make_pair(ok, std::move(snap));
+                },
+                5000u,
+                true,
+                inspect_res,
+                err)) {
             return false;
         }
-        auto [ok, snap] = fut.get();
+        auto [ok, snap] = std::move(inspect_res);
         if (!ok) {
             err = "No deployed ClientSoldierEntity found";
             return false;
@@ -2175,8 +2405,8 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("asset_replace_weapon", [this](const std::string& params, std::string& out_res, std::string& err) {
-        if (!asset_composer_.is_ready() || !camera_controller_.is_hooked() || !ensure_rtti_catalog()) {
-            err = "AssetComposer/RTTI/hook not ready";
+        if (!asset_composer_.is_ready() || !engine_tick_pump_.is_active() || !ensure_rtti_catalog()) {
+            err = "AssetComposer/RTTI/engine tick pump not ready";
             return false;
         }
         std::string weapon = "active";
@@ -2191,18 +2421,22 @@ void RuntimeHost::register_ipc_methods() {
         }
         fc::json::extract_bool_param(params, "allow_cross_type", allow_cross_type);
 
-        auto fut = ipc_server_.engine_queue().enqueue([this, weapon, view, target, allow_cross_type]() {
-            struct Res { bool ok = false; uint32_t mutated = 0; std::string resolved; std::string err; } r;
-            std::lock_guard<std::mutex> lk(state_mu_);
-            r.ok = asset_composer_.replace_weapon_on_engine_thread(
-                rtti_catalog_, weapon, view, target, allow_cross_type, r.mutated, r.resolved, r.err);
-            return r;
-        });
-        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            err = "Engine thread timeout";
+        struct WeaponReplaceRes { bool ok = false; uint32_t mutated = 0; std::string resolved; std::string err; } r{};
+        if (!run_on_engine_thread(
+                ipc_server_.engine_queue(),
+                [this, weapon, view, target, allow_cross_type]() {
+                    WeaponReplaceRes res{};
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    res.ok = asset_composer_.replace_weapon_on_engine_thread(
+                        rtti_catalog_, weapon, view, target, allow_cross_type, res.mutated, res.resolved, res.err);
+                    return res;
+                },
+                5000u,
+                true,
+                r,
+                err)) {
             return false;
         }
-        auto r = fut.get();
         if (!r.ok) {
             err = r.err;
             return false;
@@ -2213,8 +2447,8 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("asset_replace_soldier_part", [this](const std::string& params, std::string& out_res, std::string& err) {
-        if (!asset_composer_.is_ready() || !camera_controller_.is_hooked() || !ensure_rtti_catalog()) {
-            err = "AssetComposer/RTTI/hook not ready";
+        if (!asset_composer_.is_ready() || !engine_tick_pump_.is_active() || !ensure_rtti_catalog()) {
+            err = "AssetComposer/RTTI/engine tick pump not ready";
             return false;
         }
         std::string match;
@@ -2236,18 +2470,22 @@ void RuntimeHost::register_ipc_methods() {
         }
         fc::json::extract_bool_param(params, "allow_cross_type", allow_cross_type);
 
-        auto fut = ipc_server_.engine_queue().enqueue([this, match, idx64, target, allow_cross_type]() {
-            struct Res { bool ok = false; uint32_t mutated = 0; std::string resolved; std::string err; } r;
-            std::lock_guard<std::mutex> lk(state_mu_);
-            r.ok = asset_composer_.replace_soldier_part_on_engine_thread(
-                rtti_catalog_, match, static_cast<int32_t>(idx64), target, allow_cross_type, r.mutated, r.resolved, r.err);
-            return r;
-        });
-        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            err = "Engine thread timeout";
+        struct PartReplaceRes { bool ok = false; uint32_t mutated = 0; std::string resolved; std::string err; } r{};
+        if (!run_on_engine_thread(
+                ipc_server_.engine_queue(),
+                [this, match, idx64, target, allow_cross_type]() {
+                    PartReplaceRes res{};
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    res.ok = asset_composer_.replace_soldier_part_on_engine_thread(
+                        rtti_catalog_, match, static_cast<int32_t>(idx64), target, allow_cross_type, res.mutated, res.resolved, res.err);
+                    return res;
+                },
+                5000u,
+                true,
+                r,
+                err)) {
             return false;
         }
-        auto r = fut.get();
         if (!r.ok) {
             err = r.err;
             return false;
@@ -2258,8 +2496,8 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("asset_add_soldier_part", [this](const std::string& params, std::string& out_res, std::string& err) {
-        if (!asset_composer_.is_ready() || !camera_controller_.is_hooked() || !ensure_rtti_catalog()) {
-            err = "AssetComposer/RTTI/hook not ready";
+        if (!asset_composer_.is_ready() || !engine_tick_pump_.is_active() || !ensure_rtti_catalog()) {
+            err = "AssetComposer/RTTI/engine tick pump not ready";
             return false;
         }
         std::string target;
@@ -2270,18 +2508,22 @@ void RuntimeHost::register_ipc_methods() {
         }
         fc::json::extract_bool_param(params, "allow_cross_type", allow_cross_type);
 
-        auto fut = ipc_server_.engine_queue().enqueue([this, target, allow_cross_type]() {
-            struct Res { bool ok = false; uint32_t idx = 0; std::string resolved; std::string err; } r;
-            std::lock_guard<std::mutex> lk(state_mu_);
-            r.ok = asset_composer_.add_soldier_part_on_engine_thread(
-                rtti_catalog_, target, allow_cross_type, r.idx, r.resolved, r.err);
-            return r;
-        });
-        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            err = "Engine thread timeout";
+        struct PartAddRes { bool ok = false; uint32_t idx = 0; std::string resolved; std::string err; } r{};
+        if (!run_on_engine_thread(
+                ipc_server_.engine_queue(),
+                [this, target, allow_cross_type]() {
+                    PartAddRes res{};
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    res.ok = asset_composer_.add_soldier_part_on_engine_thread(
+                        rtti_catalog_, target, allow_cross_type, res.idx, res.resolved, res.err);
+                    return res;
+                },
+                5000u,
+                true,
+                r,
+                err)) {
             return false;
         }
-        auto r = fut.get();
         if (!r.ok) {
             err = r.err;
             return false;
@@ -2292,18 +2534,23 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("asset_restore", [this](const std::string&, std::string& out_res, std::string& err) {
-        if (!camera_controller_.is_hooked()) {
-            err = "GameRenderer hook not ready";
+        if (!engine_tick_pump_.is_active()) {
+            err = "Engine tick pump not ready";
             return false;
         }
-        auto fut = ipc_server_.engine_queue().enqueue([this]() {
-            return asset_composer_.restore_all_on_engine_thread();
-        });
-        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            err = "Engine thread timeout";
+        size_t restored = 0;
+        if (!run_on_engine_thread(
+                ipc_server_.engine_queue(),
+                [this]() {
+                    return asset_composer_.restore_all_on_engine_thread();
+                },
+                5000u,
+                false,
+                restored,
+                err)) {
             return false;
         }
-        out_res = "{\"restored\":" + std::to_string(fut.get()) + "}";
+        out_res = "{\"restored\":" + std::to_string(restored) + "}";
         return true;
     });
 
@@ -2422,13 +2669,18 @@ void RuntimeHost::register_ipc_methods() {
         bool apply_now = true;
         fc::json::extract_bool_param(params, "apply_now", apply_now);
         fc::bf1::assets::AssetApplySummary sum{};
-        if (apply_now && asset_composer_.is_ready() && camera_controller_.is_hooked() && ensure_rtti_catalog()) {
-            auto fut = ipc_server_.engine_queue().enqueue([this]() {
-                std::lock_guard<std::mutex> lk(state_mu_);
-                return asset_composer_.apply_rules_on_engine_thread(rtti_catalog_);
-            });
-            if (fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
-                sum = fut.get();
+        if (apply_now && asset_composer_.is_ready() && engine_tick_pump_.is_active() && ensure_rtti_catalog()) {
+            if (!run_on_engine_thread(
+                    ipc_server_.engine_queue(),
+                    [this]() {
+                        std::lock_guard<std::mutex> lk(state_mu_);
+                        return asset_composer_.apply_rules_on_engine_thread(rtti_catalog_);
+                    },
+                    5000u,
+                    true,
+                    sum,
+                    err)) {
+                return false;
             }
         }
         out_res = "{\"rule_id\":" + std::to_string(rule_id) +
@@ -2467,19 +2719,23 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("asset_apply_rules", [this](const std::string&, std::string& out_res, std::string& err) {
-        if (!asset_composer_.is_ready() || !camera_controller_.is_hooked() || !ensure_rtti_catalog()) {
-            err = "AssetComposer/RTTI/hook not ready";
+        if (!asset_composer_.is_ready() || !engine_tick_pump_.is_active() || !ensure_rtti_catalog()) {
+            err = "AssetComposer/RTTI/engine tick pump not ready";
             return false;
         }
-        auto fut = ipc_server_.engine_queue().enqueue([this]() {
-            std::lock_guard<std::mutex> lk(state_mu_);
-            return asset_composer_.apply_rules_on_engine_thread(rtti_catalog_);
-        });
-        if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            err = "Engine thread timeout";
+        fc::bf1::assets::AssetApplySummary sum{};
+        if (!run_on_engine_thread(
+                ipc_server_.engine_queue(),
+                [this]() {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    return asset_composer_.apply_rules_on_engine_thread(rtti_catalog_);
+                },
+                5000u,
+                true,
+                sum,
+                err)) {
             return false;
         }
-        const auto sum = fut.get();
         out_res = "{\"weapons_replaced\":" + std::to_string(sum.weapons_replaced) +
                   ",\"parts_replaced\":" + std::to_string(sum.parts_replaced) +
                   ",\"parts_added\":" + std::to_string(sum.parts_added) +
@@ -2560,36 +2816,76 @@ void RuntimeHost::shutdown_internal() {
     fc::log::info("runtime", "shutting down fc_runtime");
     ipc_server_.stop();
 
-    // 0. Restore any live WorldComposer scene mutations on the engine thread while hooks are still ticking.
-    if (composer_frame_cb_id_ != 0) {
-        camera_controller_.unregister_frame_callback(composer_frame_cb_id_);
-        composer_frame_cb_id_ = 0;
+    // 0. Restore any live WorldComposer/AssetComposer mutations on the engine thread while tick pump is active.
+    if (composer_tick_cb_id_ != 0) {
+        engine_tick_pump_.unregister_tick_callback(composer_tick_cb_id_);
+        composer_tick_cb_id_ = 0;
     }
-    if ((world_composer_.mutated_count() > 0 || asset_composer_.mutated_count() > 0) && camera_controller_.is_hooked()) {
+    if ((world_composer_.mutated_count() > 0 || asset_composer_.mutated_count() > 0) && engine_tick_pump_.is_active()) {
         auto fut = ipc_server_.engine_queue().enqueue([this]() {
             asset_composer_.restore_all_on_engine_thread();
             return world_composer_.restore_all_on_engine_thread();
-        });
+        }, 2000u, false);
         fut.wait_for(std::chrono::seconds(2));
     }
 
     // 1. Notify all loaded C-ABI mods to clean up callbacks/overrides in reverse load order.
+    //    Prefer running fc_mod_shutdown on the engine thread while the tick pump is active;
+    //    never invoke it concurrently on the shutdown thread while engine hooks are still ticking.
     std::vector<LoadedMod> mods_to_free;
     {
         std::lock_guard<std::mutex> lk(mods_mu_);
         mods_to_free.swap(loaded_mods_);
     }
-    for (auto it = mods_to_free.rbegin(); it != mods_to_free.rend(); ++it) {
-        if (it->shutdown_fn) {
-            it->shutdown_fn();
+    std::vector<size_t> deferred_shutdown_indices;
+    for (size_t ri = mods_to_free.size(); ri > 0; --ri) {
+        const size_t idx = ri - 1;
+        auto& mod = mods_to_free[idx];
+        bool shutdown_ran = false;
+        if (mod.shutdown_fn) {
+            if (engine_tick_pump_.is_active()) {
+                bool done = false;
+                std::string task_err;
+                shutdown_ran = run_on_engine_thread(
+                    ipc_server_.engine_queue(),
+                    [fn = mod.shutdown_fn]() {
+                        fn();
+                        return true;
+                    },
+                    2000u,
+                    false,
+                    done,
+                    task_err);
+                if (!shutdown_ran) {
+                    deferred_shutdown_indices.push_back(idx);
+                }
+            } else {
+                deferred_shutdown_indices.push_back(idx);
+            }
         }
-        const std::string eid = it->manifest_id.empty() ? it->name : it->manifest_id;
+        if (shutdown_ran || !mod.shutdown_fn) {
+            const std::string eid = mod.manifest_id.empty() ? mod.name : mod.manifest_id;
+            ipc_server_.unregister_all_mod_methods(eid);
+            resource_registry_.rollback_mod(eid);
+        }
+    }
+
+    // 2. Unhook render/camera hooks first, then engine tick pump (drains in-flight & fails pending tasks).
+    camera_controller_.shutdown();
+    engine_tick_pump_.shutdown();
+
+    // 2b. Now that zero engine/render hooks can invoke mod code, finish any deferred mod shutdowns safely.
+    for (size_t idx : deferred_shutdown_indices) {
+        auto& mod = mods_to_free[idx];
+        if (mod.shutdown_fn) {
+            mod.shutdown_fn();
+        }
+        const std::string eid = mod.manifest_id.empty() ? mod.name : mod.manifest_id;
         ipc_server_.unregister_all_mod_methods(eid);
         resource_registry_.rollback_mod(eid);
     }
 
-    // 2. Unhook engine hooks, Stage 0 offline bootstrap & centralized mod inline hooks before FreeLibrary.
-    camera_controller_.shutdown();
+    // 2c. Unhook Stage 0 offline bootstrap & centralized mod inline hooks before FreeLibrary.
     offline_bootstrap_.shutdown(inline_hooks_);
     inline_hooks_.shutdown();
     resource_registry_.clear();

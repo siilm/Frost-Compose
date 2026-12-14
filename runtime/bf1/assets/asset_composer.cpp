@@ -15,39 +15,39 @@ namespace fc::bf1::assets {
 
 namespace {
 
-// Verified on BF1OFFLINE.exe (SHA256 60D78C35..., TimeDateStamp 0x5B92A7FA):
-// 1. g_MeshSetRegistry (RVA 0x39E7080):
-//    140F55663: 48 8B 05 <disp32>  mov rax, [g_MeshSetRegistry]
-//               48 8B 48 10        mov rcx, [rax+0x10]
-//               48 89 4D D7        mov [rbp-0x29], rcx
-//               4D 8B 6C 24 28     mov r13, [r12+0x28]
-//               49 63 44 24 30     movsxd rax, dword ptr [r12+0x30]
-//               48 C1 E0 04        shl rax, 4
+// Verified on bf1_no_drm.exe (build 5161504, TimeDateStamp 0x6B04315C; see docs/reverse-engineering-notes.md):
+// 1. g_MeshSetRegistry (RVA 0x39E4080, site 0xF585F3):
+//    mov rax, [g_MeshSetRegistry]
+//    mov rcx, [rax+0x10]
+//    mov [rbp-0x29], rcx
+//    mov r13, [r12+0x28]
+//    movsxd rax, dword ptr [r12+0x30]
+//    shl rax, 4
 constexpr const char* kMeshSetRegistryPattern =
     "48 8B 05 ? ? ? ? 48 8B 48 10 48 89 4D D7 4D 8B 6C 24 28 49 63 44 24 30 48 C1 E0 04";
 
-// 2. g_MeshVariationManager (RVA 0x39E6B90):
-//    140F5C537: 48 8B 0D <disp32>  mov rcx, [g_MeshVariationManager]
-//               83 F8 07           cmp eax, 7
-//               41 0F 94 C4        sete r12b
-//               48 85 C9           test rcx, rcx
-//               74 05              je +5
-//               E8 ...             call MeshVariationManager::Update
+// 2. g_MeshVariationManager (RVA 0x39E3B90, site 0xF5F4C7):
+//    mov rcx, [g_MeshVariationManager]
+//    cmp eax, 7
+//    sete r12b
+//    test rcx, rcx
+//    je +5
+//    call MeshVariationManager::Update
 constexpr const char* kMeshVariationMgrPattern =
     "48 8B 0D ? ? ? ? 83 F8 07 41 0F 94 C4 48 85 C9 74 05 E8";
 
-// 3. g_ResourceManager (RVA 0x3767478):
-//    140365132: 4C 8B 3D <disp32>  mov r15, [g_ResourceManager]
-//               49 8D 9F 00 63 02 00  lea rbx, [r15+0x26300]
-//               48 8B CB           mov rcx, rbx
-//               E8 ...             call Mutex::Lock
-//               90                 nop
-//               45 8B 87 A8        mov r8d, [r15+0x268A8]
+// 3. g_ResourceManager (RVA 0x3764478, site 0x365D82):
+//    mov r15, [g_ResourceManager]
+//    lea rbx, [r15+0x26300]
+//    mov rcx, rbx
+//    call Mutex::Lock
+//    nop
+//    mov r8d, [r15+0x268A8]
 constexpr const char* kResourceMgrPattern =
     "4C 8B 3D ? ? ? ? 49 8D 9F 00 63 02 00 48 8B CB E8 ? ? ? ? 90 45 8B 87 A8";
 
-// 4. ResourceManager::loadBundle (RVA 0x362600) + ResourceManager::isTicketDone (RVA 0x3631F0):
-//    1402EF4A8 callsite:
+// 4. ResourceManager::loadBundle (RVA 0x363250) + ResourceManager::isTicketDone (RVA 0x363E40):
+//    site 0x2EF7C8:
 //      +36: E8 <rel32> call RM_loadBundle
 //      +45: E8 <rel32> call RM_isTicketDone
 constexpr const char* kRmLoadBundleCallsitePattern =

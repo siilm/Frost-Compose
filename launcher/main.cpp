@@ -1288,10 +1288,6 @@ int main(int argc, char** argv) {
                 opt.extra_args = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
             } else if (a == "--dll" && i + 1 < arg_count()) {
                 opt.dll_path = utf8_to_wide(args_vec[static_cast<size_t>(++i)]);
-            } else if (a == "--delay-ms" && i + 1 < arg_count()) {
-                ++i; // legacy option accepted as no-op (CREATE_SUSPENDED Stage 0 barrier replaces fixed delays)
-            } else if (a == "--early") {
-                // default deterministic CREATE_SUSPENDED mode
             } else if (a == "--observe-ms" && !opt.check_only && i + 1 < arg_count()) {
                 const auto& value = args_vec[static_cast<size_t>(++i)];
                 if (value.empty() || value.size() > 5 || value.find_first_not_of("0123456789") != std::string::npos) return 1;

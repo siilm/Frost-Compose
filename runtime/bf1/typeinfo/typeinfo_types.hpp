@@ -19,8 +19,8 @@ struct RawTypeInfoData {
     uint16_t total_size;      // +0x0A uint16_t m_TotalSize
     uint32_t pad_0c;          // +0x0C
     uint64_t module_ptr;      // +0x10 ModuleInfo* m_Module
-    uint16_t alignment;       // +0x18 uint16_t m_Alignment (verified on BF1OFFLINE.exe)
-    uint16_t field_count;     // +0x1A uint16_t m_FieldCount (verified on BF1OFFLINE.exe)
+    uint16_t alignment;       // +0x18 uint16_t m_Alignment
+    uint16_t field_count;     // +0x1A uint16_t m_FieldCount
     uint32_t pad_1c;          // +0x1C
 };
 static_assert(offsetof(RawTypeInfoData, name_ptr) == 0x00, "RawTypeInfoData::name_ptr offset");
@@ -62,8 +62,8 @@ static_assert(sizeof(RawClassInfo) == 0x50, "RawClassInfo size");
 struct RawClassInfoData {
     RawTypeInfoData base;            // +0x00..0x1F
     uint64_t        super_class_ptr; // +0x20 ClassInfo* m_SuperClass
-    uint64_t        create_func_ptr; // +0x28 void* m_CreateFunc (verified on BF1OFFLINE.exe)
-    uint64_t        fields_ptr;      // +0x30 FieldInfoData* m_Fields (verified on BF1OFFLINE.exe)
+    uint64_t        create_func_ptr; // +0x28 void* m_CreateFunc
+    uint64_t        fields_ptr;      // +0x30 FieldInfoData* m_Fields
 };
 static_assert(offsetof(RawClassInfoData, super_class_ptr) == 0x20, "RawClassInfoData::super_class_ptr offset");
 static_assert(offsetof(RawClassInfoData, create_func_ptr) == 0x28, "RawClassInfoData::create_func_ptr offset");
@@ -84,7 +84,7 @@ static_assert(sizeof(RawFieldInfoData) == 0x18, "RawFieldInfoData size");
 
 #pragma pack(pop)
 
-/* Frostbite 3 BasicType codes: verified on live BF1OFFLINE.exe (ClientSoldierEntity flags=0x0035 -> 3). */
+/* Frostbite 3 BasicType codes (ClientSoldierEntity flags=0x0035 -> 3). */
 constexpr uint16_t basic_type_code(uint16_t flags) noexcept {
     return static_cast<uint16_t>((flags >> 4) & 0x1Fu);
 }

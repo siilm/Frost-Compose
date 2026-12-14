@@ -30,7 +30,7 @@ struct NativeLsxStats {
 };
 
 /*
- * White-box C++20 Origin LSX v3 TCP Server (replaces closed-source 2042LSX.dll).
+ * White-box C++20 Origin LSX v3 TCP Server.
  * - Binds 127.0.0.1:0 (OS dynamic ephemeral port) so multiple BF1 instances never collide.
  * - Supports configurable PlayerName / PersonaId / UserId per instance for dual-open LAN.
  * - Implements the NUL-terminated XML + AES-128-ECB/PKCS#7 local platform protocol.
