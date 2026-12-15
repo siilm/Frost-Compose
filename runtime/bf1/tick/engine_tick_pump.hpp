@@ -1,9 +1,11 @@
 #pragma once
 
 #include "bf1/world/world_service.hpp"
+#include "core/callback_owner.hpp"
 #include "core/inline_hook.hpp"
 #include "core/ipc_server.hpp"
 #include "core/pe_info.hpp"
+#include "sdk/fc_sdk.h"
 
 #include <windows.h>
 
@@ -17,7 +19,7 @@
 namespace fc::bf1::tick {
 
 // Engine logic tick callback invoked on the engine main loop thread (GameLoop).
-// level_changed is true on the tick where ClientLevel pointer changed.
+// Callbacks run before queued operations. A level or world replacement starts a new generation.
 using EngineTickCallback = void (*)(float dt_sec, bool level_changed, void* user_data);
 
 struct EngineTickStatus {
@@ -72,6 +74,9 @@ public:
     void shutdown();
 
     bool is_active() const noexcept { return active_.load(std::memory_order_acquire); }
+    bool on_tick_thread() const noexcept {
+        return last_tick_tid_.load(std::memory_order_acquire) == GetCurrentThreadId();
+    }
     bool is_hooked() const noexcept { return hooked_.load(std::memory_order_acquire); }
     uint64_t tick_count() const noexcept { return tick_count_.load(std::memory_order_acquire); }
 
@@ -80,18 +85,24 @@ public:
         drain_budget_us_.store(max_budget_us, std::memory_order_release);
     }
 
-    uint64_t register_tick_callback(EngineTickCallback fn, void* user_data);
+    uint64_t register_tick_callback(EngineTickCallback fn, void* user_data,
+                                    std::shared_ptr<core::CallbackOwner> owner = {});
+    uint64_t register_abi_tick_callback(FcTickCallback fn, void* user_data,
+                                        std::shared_ptr<core::CallbackOwner> owner = {});
     bool unregister_tick_callback(uint64_t callback_id);
+    void remove_owner(const std::shared_ptr<core::CallbackOwner>& owner);
 
     EngineTickStatus get_status() const;
 
 private:
     struct CallbackSlot {
-        uint64_t              id = 0;
-        EngineTickCallback    fn = nullptr;
-        void*                 user_data = nullptr;
-        std::atomic<bool>     active{true};
-        std::atomic<uint32_t> in_flight{0};
+        uint64_t                             id = 0;
+        EngineTickCallback                   fn = nullptr;
+        FcTickCallback                       abi_fn = nullptr;
+        void*                                user_data = nullptr;
+        std::shared_ptr<core::CallbackOwner> owner;
+        std::atomic<bool>                    active{true};
+        std::atomic<uint32_t>                in_flight{0};
     };
 
     static uint8_t __fastcall hooked_gameloop_tick(void* game_loop_ctx);
@@ -124,6 +135,8 @@ private:
     uint64_t                            next_cb_id_ = 1;
     std::vector<std::shared_ptr<CallbackSlot>> callbacks_;
     uintptr_t                           last_level_va_ = 0;
+    uintptr_t                           last_world_va_ = 0;
+    bool                                sampled_scene_ = false;
     uint64_t                            last_tick_qpc_ = 0;
     int64_t                             qpc_freq_ = 0;
     float                               last_dt_ms_ = 0.0f;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/callback_owner.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -22,7 +23,8 @@ enum class EngineTaskStatus : uint8_t {
     Invalidated = 2,
     QueueClosed = 3,
     QueueFull = 4,
-    NotReady = 5
+    NotReady = 5,
+    Failed = 6
 };
 
 inline const char* engine_task_status_to_string(EngineTaskStatus st) noexcept {
@@ -33,6 +35,7 @@ inline const char* engine_task_status_to_string(EngineTaskStatus st) noexcept {
         case EngineTaskStatus::QueueClosed: return "queue_closed";
         case EngineTaskStatus::QueueFull:   return "queue_full";
         case EngineTaskStatus::NotReady:    return "not_ready";
+        case EngineTaskStatus::Failed:      return "failed";
         default:                            return "unknown";
     }
 }
@@ -46,6 +49,13 @@ struct EngineTaskOutcome {
 template <>
 struct EngineTaskOutcome<void> {
     EngineTaskStatus status = EngineTaskStatus::NotReady;
+};
+
+// At the deadline either the waiter prevents entry, or the consumer owns the
+// borrowed arguments and the waiter must not free them until it returns.
+struct TaskStart {
+    std::atomic_flag claimed{};
+    bool claim() { return !claimed.test_and_set(std::memory_order_acq_rel); }
 };
 
 struct EngineQueueStats {
@@ -160,10 +170,23 @@ public:
         return s;
     }
 
+    void cancel_owner(const std::shared_ptr<core::CallbackOwner>& owner) {
+        if (!owner) return;
+        std::lock_guard lock(mu_);
+        std::erase_if(queue_, [&](PendingTask& t) {
+            if (t.owner != owner) return false;
+            ++total_invalidated_;
+            t.cancel(EngineTaskStatus::Invalidated);
+            return true;
+        });
+    }
+
     template <typename Fn>
     auto enqueue(Fn&& fn,
                  uint32_t timeout_ms = kDefaultTaskTimeoutMs,
-                 bool bind_generation = true) -> std::future<EngineTaskOutcome<decltype(fn())>> {
+                 bool bind_generation = true,
+                 std::shared_ptr<core::CallbackOwner> owner = {},
+                 std::shared_ptr<TaskStart> start = {}) -> std::future<EngineTaskOutcome<decltype(fn())>> {
         using Ret = decltype(fn());
         using Outcome = EngineTaskOutcome<Ret>;
         auto prom = std::make_shared<std::promise<Outcome>>();
@@ -175,6 +198,8 @@ public:
             : (now + std::chrono::milliseconds(timeout_ms));
 
         PendingTask task{};
+        task.owner = std::move(owner);
+        task.start = std::move(start);
         task.bind_generation = bind_generation;
         task.deadline = deadline;
 
@@ -236,8 +261,9 @@ public:
 
         const auto start = std::chrono::steady_clock::now();
         size_t executed = 0;
-
-        while (executed < max_tasks) {
+        for (size_t processed = 0; processed < max_tasks; ++processed) {
+            if (processed && max_budget_us &&
+                std::chrono::steady_clock::now() - start >= std::chrono::microseconds(max_budget_us)) break;
             PendingTask task{};
             bool has_task = false;
             {
@@ -260,7 +286,7 @@ public:
             }
 
             const auto now = std::chrono::steady_clock::now();
-            if (now > task.deadline) {
+            if (now >= task.deadline || (task.start && !task.start->claim())) {
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     ++total_expired_;
@@ -269,29 +295,31 @@ public:
                 continue;
             }
 
-            if (task.run) {
+            core::CallbackOwner::Lease lease(task.owner);
+            if (task.owner && !lease) {
+                task.cancel(EngineTaskStatus::Invalidated);
+                std::lock_guard lock(mu_);
+                ++total_invalidated_;
+                continue;
+            }
+            try {
                 task.run();
+            } catch (...) {
+                task.cancel(EngineTaskStatus::Failed);
             }
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 ++total_executed_;
             }
             ++executed;
-
-            if (max_budget_us > 0) {
-                const auto elapsed_us = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - start).count());
-                if (elapsed_us >= max_budget_us) {
-                    break;
-                }
-            }
         }
         return executed;
     }
 
 private:
     struct PendingTask {
+        std::shared_ptr<core::CallbackOwner>   owner;
+        std::shared_ptr<TaskStart>             start;
         uint64_t                              generation = 0;
         bool                                  bind_generation = true;
         std::chrono::steady_clock::time_point deadline{};

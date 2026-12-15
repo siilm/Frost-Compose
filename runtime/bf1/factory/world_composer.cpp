@@ -74,8 +74,8 @@ bool WorldComposer::init(const fc::pe::ModuleFingerprint& mod, const fc::bf1::wo
     mod_base_ = mod.image_base;
     mod_size_ = mod.size_of_image;
     ready_ = true;
-    last_level_va_ = world_->get_client_level();
-    level_settle_frames_ = 0;
+    last_level_va_ = 0;
+    settle_ = {};
 
     fc::log::info("factory", "WorldComposer initialized");
     return true;
@@ -88,7 +88,7 @@ void WorldComposer::shutdown() {
     mod_base_ = 0;
     mod_size_ = 0;
     last_level_va_ = 0;
-    level_settle_frames_ = 0;
+    settle_ = {};
     mutated_.clear();
 }
 
@@ -891,40 +891,21 @@ uint32_t WorldComposer::restore_all_on_engine_thread() {
     return restored;
 }
 
-void WorldComposer::on_level_check_engine_thread(const fc::bf1::rtti::TypeInfoCatalog* catalog) {
+void WorldComposer::on_level_check_engine_thread(const fc::bf1::rtti::TypeInfoCatalog* catalog,
+                                                  bool changed, uint64_t now_ms) {
     if (!ready_ || !world_) return;
-
-    const uintptr_t cur_level = world_->get_client_level();
-    bool has_rules = false;
-    bool level_changed = false;
+    const uintptr_t level = world_->get_client_level();
     {
-        std::lock_guard<std::mutex> lk(mu_);
-        has_rules = !rules_.empty();
-        if (cur_level != last_level_va_) {
-            // Level transitioned: discard pointers from previous level immediately (never dereference old level!)
+        std::lock_guard lock(mu_);
+        if (changed || level != last_level_va_) {
             mutated_.clear();
-            last_level_va_ = cur_level;
-            level_settle_frames_ = (cur_level != 0 && has_rules) ? 120u : 0u;
-            level_changed = true;
-        } else if (level_settle_frames_ > 0) {
-            --level_settle_frames_;
-            if (level_settle_frames_ == 0 && cur_level != 0 && has_rules && catalog && !catalog->types.empty()) {
-                // Unlock before calling apply_rules_on_engine_thread
-                level_changed = false;
-            } else {
-                return;
-            }
-        } else {
-            return;
+            last_level_va_ = level;
+            settle_.reset(now_ms, level != 0);
         }
+        if (!settle_.consume(now_ms, catalog && !catalog->types.empty() && world_->get_client_game_world())) return;
+        if (rules_.empty()) return;
     }
 
-    if (level_changed) {
-        fc::log::info("factory", "level transition detected; cleared stale mutation records");
-        return;
-    }
-
-    // Settle countdown reached 0 on newly loaded level -> auto-apply declarative rules!
     if (catalog && !catalog->types.empty()) {
         const auto sum = apply_rules_on_engine_thread(*catalog);
         fc::log::info("factory", "auto-applied declarative rules on newly loaded level", {

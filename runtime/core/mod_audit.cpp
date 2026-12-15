@@ -1,4 +1,6 @@
 #include "core/mod_audit.hpp"
+#include "core/external_asset.hpp"
+#include "core/mod_state.hpp"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -10,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace fc::audit {
@@ -145,24 +148,6 @@ private:
     std::vector<uint8_t> hash_obj_;
 };
 
-bool hash_single_file_raw(const std::filesystem::path& path, uint8_t out_digest[32], std::string& out_hex) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs.is_open()) return false;
-    Sha256Hasher hasher;
-    if (!hasher.init()) return false;
-    std::vector<uint8_t> buf(65536);
-    while (ifs) {
-        ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-        const std::streamsize n = ifs.gcount();
-        if (n > 0 && !hasher.update(buf.data(), static_cast<size_t>(n))) {
-            return false;
-        }
-    }
-    if (!hasher.finish(out_digest)) return false;
-    out_hex = digest_to_hex(out_digest);
-    return true;
-}
-
 } // namespace
 
 bool is_valid_network_side(std::string_view side) {
@@ -207,7 +192,7 @@ bool is_visual_safe_capability(const fc::conflict::CapabilityClaim& claim) {
 ModAuditResult audit_mod_manifest(const fc::conflict::ModManifest& mod) {
     ModAuditResult out{};
 
-    // 1. Strict schema_version gate (no unbounded legacy compatibility)
+    // 1. Strict schema_version gate (no legacy fallback)
     if (mod.schema_version != fc::conflict::kRequiredManifestSchemaVersion) {
         out.ok = false;
         out.outdated = true;
@@ -219,7 +204,63 @@ ModAuditResult audit_mod_manifest(const fc::conflict::ModManifest& mod) {
         return out;
     }
 
-    // 2. Validate required network declaration
+    // 2. Validate host compatibility declarations (v4)
+    const std::string target_build = trim_ascii(mod.target_host_build);
+    if (!fc::assets::is_valid_asset_token(target_build)) {
+        out.ok = false;
+        out.audit_violation = true;
+        out.network_tier = fc::conflict::NetworkTier::GameplayShared;
+        out.diagnostic_kind = "manifest_audit_violation";
+        out.reason = "mod.json v4 requires a valid target_host_build (e.g. \"5161504\")";
+        return out;
+    }
+
+    const bool has_code = !trim_ascii(mod.runtime_dll).empty();
+    if (has_code) {
+        bool has_valid_profile = false;
+        for (const auto& hp : mod.target_host_profiles) {
+            if (fc::assets::is_valid_asset_token(trim_ascii(hp))) {
+                has_valid_profile = true;
+            } else {
+                out.ok = false;
+                out.audit_violation = true;
+                out.network_tier = fc::conflict::NetworkTier::OpaqueCode;
+                out.diagnostic_kind = "manifest_audit_violation";
+                out.reason = "mod.json v4 target_host_profiles contains an invalid profile token";
+                return out;
+            }
+        }
+        if (!has_valid_profile) {
+            out.ok = false;
+            out.audit_violation = true;
+            out.network_tier = fc::conflict::NetworkTier::OpaqueCode;
+            out.diagnostic_kind = "manifest_audit_violation";
+            out.reason = "native mods with runtime_dll must declare non-empty target_host_profiles[]";
+            return out;
+        }
+    }
+
+    // 3. Validate runtime_profiles
+    if (mod.runtime_profiles.empty()) {
+        out.ok = false;
+        out.audit_violation = true;
+        out.network_tier = fc::conflict::NetworkTier::GameplayShared;
+        out.diagnostic_kind = "manifest_audit_violation";
+        out.reason = "mod.json v4 runtime_profiles cannot be empty (allowed: standard, server)";
+        return out;
+    }
+    for (const auto& rp : mod.runtime_profiles) {
+        if (!fc::conflict::is_valid_runtime_profile(rp)) {
+            out.ok = false;
+            out.audit_violation = true;
+            out.network_tier = fc::conflict::NetworkTier::GameplayShared;
+            out.diagnostic_kind = "manifest_audit_violation";
+            out.reason = "mod.json v4 runtime_profiles contains unsupported profile: " + rp;
+            return out;
+        }
+    }
+
+    // 4. Validate required network declaration
     const std::string side  = fc::conflict::to_lower_ascii(trim_ascii(mod.network.side));
     const std::string scope = fc::conflict::to_lower_ascii(trim_ascii(mod.network.scope));
     if (!mod.network.present || !is_valid_network_side(side) || !is_valid_network_scope(scope)) {
@@ -227,13 +268,55 @@ ModAuditResult audit_mod_manifest(const fc::conflict::ModManifest& mod) {
         out.audit_violation = true;
         out.network_tier = fc::conflict::NetworkTier::GameplayShared;
         out.diagnostic_kind = "manifest_audit_violation";
-        out.reason = "mod.json v3 requires a valid network object (side: both|client_only|server_only, "
+        out.reason = "mod.json v4 requires a valid network object (side: both|client_only|server_only, "
                      "scope: visual_only|gameplay_shared|server_logic|client_tool)";
         return out;
     }
 
-    // 3. Inspect objective payloads
-    const bool has_code = !trim_ascii(mod.runtime_dll).empty();
+    // 5. Validate external_assets declarations
+    std::set<std::string> seen_asset_ids;
+    bool has_shared_external_asset = false;
+    bool has_host_only_external_asset = false;
+    for (const auto& ea : mod.external_assets) {
+        const std::string aid = fc::conflict::to_lower_ascii(trim_ascii(ea.asset_id));
+        const std::string sha = fc::conflict::to_lower_ascii(trim_ascii(ea.sha256));
+        const std::string req_scope = fc::conflict::to_lower_ascii(trim_ascii(ea.required_scope));
+        const std::string sync_pol = fc::conflict::to_lower_ascii(trim_ascii(ea.sync_policy));
+        const std::string host_b = trim_ascii(ea.target_host_build);
+
+        if (!fc::assets::is_valid_asset_token(aid) || !seen_asset_ids.insert(aid).second) {
+            out.ok = false;
+            out.audit_violation = true;
+            out.diagnostic_kind = "manifest_audit_violation";
+            out.reason = "external_assets contains invalid or duplicate asset_id";
+            return out;
+        }
+        if (!fc::assets::is_valid_semver(ea.version) || ea.size == 0 ||
+            !fc::assets::is_valid_sha256_hex(sha) ||
+            !fc::assets::is_valid_asset_token(host_b) ||
+            !fc::assets::is_valid_required_scope(req_scope) ||
+            !fc::assets::is_valid_sync_policy(sync_pol)) {
+            out.ok = false;
+            out.audit_violation = true;
+            out.diagnostic_kind = "manifest_audit_violation";
+            out.reason = "external_assets[" + aid + "] has invalid version, 64-bit size, sha256, host build, required_scope, or sync_policy";
+            return out;
+        }
+        if (sync_pol == "host_only") {
+            if (req_scope != "server_only" || trim_ascii(ea.host_only_justification).empty()) {
+                out.ok = false;
+                out.audit_violation = true;
+                out.diagnostic_kind = "manifest_audit_violation";
+                out.reason = "external_assets[" + aid + "] with sync_policy=host_only requires required_scope=server_only and non-empty host_only_justification";
+                return out;
+            }
+            has_host_only_external_asset = true;
+        } else if (sync_pol == "shared") {
+            has_shared_external_asset = true;
+        }
+    }
+
+    // 6. Inspect objective payloads
     bool has_world_rule = false;
     bool has_non_visual_domain = false;
     bool has_gameplay_cap = false;
@@ -267,11 +350,11 @@ ModAuditResult audit_mod_manifest(const fc::conflict::ModManifest& mod) {
         out.audit_violation = true;
         out.network_tier = fc::conflict::NetworkTier::GameplayShared;
         out.diagnostic_kind = "manifest_audit_violation";
-        out.reason = "mod.json v3 requires explicit assets[].domain (e.g. asset.material.1p, ui.locale, gameplay.data)";
+        out.reason = "mod.json v4 requires explicit assets[].domain (e.g. asset.material.1p, ui.locale, gameplay.data)";
         return out;
     }
 
-    // 4. Fail-Fast cross-validation between declared scope/side and actual payloads
+    // 7. Fail-Fast cross-validation between declared scope/side and actual payloads
     if (scope == "visual_only") {
         if (has_code) {
             out.ok = false;
@@ -281,12 +364,13 @@ ModAuditResult audit_mod_manifest(const fc::conflict::ModManifest& mod) {
             out.reason = "declared network.scope=visual_only but mod contains native runtime_dll";
             return out;
         }
-        if (has_world_rule || has_non_visual_domain || has_gameplay_cap) {
+        if (has_world_rule || has_non_visual_domain || has_gameplay_cap ||
+            has_shared_external_asset || has_host_only_external_asset) {
             out.ok = false;
             out.audit_violation = true;
             out.network_tier = fc::conflict::NetworkTier::GameplayShared;
             out.diagnostic_kind = "manifest_audit_violation";
-            out.reason = "declared network.scope=visual_only but payload touches world/physics/gameplay domain or capability";
+            out.reason = "declared network.scope=visual_only but payload touches world/physics/gameplay domain, capability, or synced external asset";
             return out;
         }
         if (side == "server_only") {
@@ -303,12 +387,12 @@ ModAuditResult audit_mod_manifest(const fc::conflict::ModManifest& mod) {
     }
 
     if (side == "server_only") {
-        if (has_world_rule || has_non_visual_domain) {
+        if (has_world_rule || has_non_visual_domain || has_shared_external_asset) {
             out.ok = false;
             out.audit_violation = true;
             out.network_tier = fc::conflict::NetworkTier::GameplayShared;
             out.diagnostic_kind = "manifest_audit_violation";
-            out.reason = "declared network.side=server_only but payload includes world/asset overlays requiring client sync";
+            out.reason = "declared network.side=server_only but payload includes world/asset overlays or shared external assets requiring client sync";
             return out;
         }
         out.ok = true;
@@ -317,7 +401,7 @@ ModAuditResult audit_mod_manifest(const fc::conflict::ModManifest& mod) {
     }
 
     if (scope == "client_tool") {
-        if (has_world_rule || has_non_visual_domain) {
+        if (has_world_rule || has_non_visual_domain || has_shared_external_asset || has_host_only_external_asset) {
             out.ok = false;
             out.audit_violation = true;
             out.network_tier = fc::conflict::NetworkTier::GameplayShared;
@@ -332,11 +416,11 @@ ModAuditResult audit_mod_manifest(const fc::conflict::ModManifest& mod) {
         return out;
     }
 
-    // scope == "gameplay_shared" or "server_logic" on both/client_only
     out.ok = true;
     if (scope == "server_logic" && side == "server_only") {
         out.network_tier = fc::conflict::NetworkTier::ServerOnly;
-    } else if (scope == "gameplay_shared" || has_world_rule || has_non_visual_domain || has_gameplay_cap) {
+    } else if (scope == "gameplay_shared" || has_world_rule || has_non_visual_domain ||
+               has_gameplay_cap || has_shared_external_asset) {
         out.network_tier = fc::conflict::NetworkTier::GameplayShared;
     } else if (has_code) {
         out.network_tier = fc::conflict::NetworkTier::OpaqueCode;
@@ -355,9 +439,10 @@ bool sha256_buffer(const uint8_t* data, size_t len, uint8_t out_digest[32], std:
     return true;
 }
 
-bool compute_mod_fingerprint(const std::wstring& mod_dir_w,
+bool compute_mod_fingerprint(const std::wstring&              mod_dir_w,
                              const fc::conflict::ModManifest& mod,
-                             ModFingerprintResult& out) {
+                             const std::filesystem::path&     moddata_root,
+                             ModFingerprintResult&            out) {
     out = ModFingerprintResult{};
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -381,11 +466,11 @@ bool compute_mod_fingerprint(const std::wstring& mod_dir_w,
         files[key] = canon;
     };
 
-    // 1. Top-level mod.json
+    // 1. Top-level immutable mod.json
     add_file(root / L"mod.json");
 
-    // 2. Standard payload subdirectories
-    for (const wchar_t* sub : {L"runtime", L"rules", L"assets", L"ui"}) {
+    // 2. Standard immutable payload subdirectories (including read-only defaults/)
+    for (const wchar_t* sub : {L"defaults", L"runtime", L"rules", L"assets", L"ui"}) {
         const fs::path sub_dir = root / sub;
         if (!fs::exists(sub_dir, ec) || !fs::is_directory(sub_dir, ec)) continue;
         for (const auto& entry : fs::recursive_directory_iterator(sub_dir, ec)) {
@@ -396,7 +481,7 @@ bool compute_mod_fingerprint(const std::wstring& mod_dir_w,
         }
     }
 
-    // 3. Explicitly referenced payload files (in case runtime_dll/rules/assets live outside standard folders)
+    // 3. Explicitly referenced immutable payload files (runtime_dll, rules, assets, read-only config_file defaults)
     if (!trim_ascii(mod.runtime_dll).empty()) {
         add_file(root / utf8_to_wide_local(trim_ascii(mod.runtime_dll)));
     }
@@ -409,6 +494,9 @@ bool compute_mod_fingerprint(const std::wstring& mod_dir_w,
         if (!trim_ascii(a.path).empty()) {
             add_file(root / utf8_to_wide_local(trim_ascii(a.path)));
         }
+    }
+    if (!trim_ascii(mod.config_file).empty()) {
+        add_file(root / utf8_to_wide_local(trim_ascii(mod.config_file)));
     }
 
     if (files.empty()) {
@@ -452,21 +540,35 @@ bool compute_mod_fingerprint(const std::wstring& mod_dir_w,
     out.package_sha256_hex = digest_to_hex(out.package_sha256);
     out.hashed_file_count = files.size();
 
-    // 4. Optional GameplayConfigHash when network.sync_config == true
+    // 4. Effective GameplayConfigHash (canonicalized synced fields merged from defaults + moddata override)
     if (mod.network.sync_config) {
-        const std::string cfg_rel = trim_ascii(mod.config_file).empty()
-            ? std::string("config.json")
-            : trim_ascii(mod.config_file);
-        const fs::path cfg_path = root / utf8_to_wide_local(cfg_rel);
-        if (fs::is_regular_file(cfg_path, ec) && is_inside_dir(root, cfg_path)) {
-            if (hash_single_file_raw(cfg_path, out.gameplay_config_sha256, out.gameplay_config_sha256_hex)) {
-                out.has_gameplay_config = true;
-            }
+        std::string cfg_err;
+        if (!fc::state::compute_effective_gameplay_config_hash(
+                root, moddata_root, mod.id, mod.config_file, mod.network.sync_fields,
+                out.has_gameplay_config, out.gameplay_config_sha256, out.gameplay_config_sha256_hex, cfg_err)) {
+            return false;
         }
+    }
+
+    // 5. Verified Shared External Assets Snapshot Hash
+    if (!fc::assets::compute_shared_assets_snapshot_hash(
+            mod.external_assets, out.has_shared_assets, out.shared_assets_sha256, out.shared_assets_sha256_hex)) {
+        return false;
     }
 
     out.ok = true;
     return true;
+}
+
+bool compute_mod_fingerprint(const std::wstring&              mod_dir,
+                             const fc::conflict::ModManifest& mod,
+                             ModFingerprintResult&            out) {
+    std::filesystem::path root;
+    std::string err;
+    if (!fc::state::default_moddata_root(root, err)) {
+        return false;
+    }
+    return compute_mod_fingerprint(mod_dir, mod, root, out);
 }
 
 } // namespace fc::audit

@@ -162,17 +162,17 @@
 - **L2（外部资产 VFS 挂载桥接）**：研究寒霜 `InitFS` / CAS / `ModData` 虚拟文件系统挂接点，允许以只读覆写方式挂载外部已编译模型资产包（兼容社区现有资产格式），不直接改动原版 `.cas/.cat` 文件。
 
 ### 4.4 稳定 C ABI 插件边界（`runtime/sdk/`）
-- 对外只暴露 `extern "C"` 纯 C 头文件（`fc_sdk.h`），采用 `struct_size` + `abi_version` 前向兼容约定，不跨 DLL 边界传递 C++ STL 对象（如 `std::string`/`std::vector`）。
-- v2 扩展通过末尾追加函数指针方式保持对 v1 Mod 的二进制兼容，提供中央内联 Hook（`hook_inline`）、启动期同步资源认领（`claim_resource`）与 Probe-then-Claim 兼容探测接口。
+- 对外只暴露 `extern "C"` 纯 C11 头文件（`fc_sdk.h`），采用 `struct_size` + `abi_version`（当前严格要求 `FC_SDK_ABI_VERSION = 4`），不跨 DLL 边界传递 C++ STL 对象。
+- `FcRuntimeInfo` 暴露宿主构建号、兼容性配置、运行形态、实例 ID、渲染/引擎/模组就绪状态、Tick 来源与队列积压。
+- `FcHostApi` 提供中央内联 Hook（`hook_inline`）、启动期同步资源认领（`claim_resource`）、Probe-then-Claim、模组私有 IPC、RTTI/Settings 反射、渲染解耦的逻辑 Tick 回调（`register_tick_callback`）、外置状态目录查询（`get_mod_data_dir`）、已声明外部资产只读路径解析（`resolve_declared_asset_path`）与配置快照刷新（`refresh_mod_config_snapshot`）。
 
-### 4.5 统一模组形态与四合一冲突检测体系
+### 4.5 统一模组形态、外置状态、独立资产与冲突检测体系
 > 详细契约、JSON Schema 与 C ABI 结构见：[`docs/dev/manifest-v2.md`](./dev/manifest-v2.md) 与 [`docs/dev/native-c-abi.md`](./dev/native-c-abi.md)。
 
-- **统一模组形态**：采用 Frost Compose 100% 原生开放目录（`mods/<mod-id>/`，分发态即标准 Zip 打包的 `.fcmod`，不兼容 `.fbmod`），以单一 `mod.json` 统管 **Code（`runtime_dll`）/ Rules（`rules/` 零代码声明式规则）/ Assets（`assets/` 原生 VFS 覆写资产）/ UI（Tier-1 Schema 或 Tier-2 WPF 插件）** 4 类可自由组合的载荷。
-- **四合一 `ResourceClaim` 冲突模型**：将语义能力（`cap:*`）、声明式规则（`rule:*`）、原生覆盖资产（`vfs:*`）与原生代码 Hook（`hook:*`）统一降维为 `(ResourceKey, AccessMode, OwnerMod, Priority, CompatibleWith)`：
-  - 访问模式细分为 **`observe`（只读） / `layer`（叠加） / `lease`（动态租借） / `replace`（常驻唯一替代）**，从源头避免误杀可共存 Mod（如 `freecam` + `camrecord`）。
-  - 支持做适配的一方单边声明带版本范围的 **`compatible_with`**（`cooperate` 或 `yield`），自动消解已知兼容组合并确定拓扑加载顺序。
-  - **最晚启动期发现 + 策略分层**：物理级硬冲突（无豁免独占 Hook 碰撞、缺硬依赖、黑盒篡改已托管 Hook 字节）在启动期强制拦截并回滚，经 IPC 实时上报桌面端；启动前检测到的语义独占冲突显著提示冲突详情，但**允许用户自行勾选强制启动**。
+- **不可变发行载荷与外置状态**：`mods/<mod-id>/`（含 `defaults/`、`mod.json`、`runtime/`、`rules/`、`assets/`、`ui/`）在运行时全树只读；用户持久化配置、日志、缓存和实例隔离工作区统一外置到 `%LOCALAPPDATA%/FrostCompose/moddata/<mod-id>/{config,logs,cache,workspaces/<instance_id>}`。写入失败直接报错，绝不回退写入 `mods/` 或游戏目录；卸载或升级模组默认保留外置用户数据。
+- **独立外部资产（`.fcasset`）**：大体积外部资产经 `mod.json` 的 `external_assets[]` 声明（含 64 位大小、SHA-256、宿主构建、必需范围与同步策略），通过启动器或 `fc_launcher asset` 流式校验暂存后原子安装到 `%LOCALAPPDATA%/FrostCompose/shared_assets/<asset_id>/<sha256>/`，活动版本不原地覆盖，并基于可信记录与 NTFS FileId/USN 变更检测避免重复读盘且拦截同大小篡改。
+- **双指纹分离**：`PackageHash` 仅覆盖不可变发行载荷（含 `defaults/` 与资产声明）；`GameplayConfigHash` 仅在 `network.sync_config=true` 时对默认与覆盖合并后的规范化同步字段计算；共享外部资产以已验证内容身份汇总为 `SharedAssetsHash`。
+- **Schema v4 求解与冲突模型**：清单必填 `schema_version: 4`、`target_host_build`、`network`，原生模组必填 `target_host_profiles`，`runtime_profiles` 缺省为 `["standard"]`。求解时先校验版本/审计/宿主兼容，再按运行形态过滤 `runtime_profiles`，随后解析硬依赖与四合一 `ResourceClaim`（`observe` / `layer` / `lease` / `replace`）。仅未豁免的语义 `replace` 或显式冲突允许用户明确强制启动；旧清单、宿主不兼容、缺硬依赖、外部资产缺失/篡改、ABI 不匹配与物理 Hook 碰撞一律阻断。
 
 ---
 

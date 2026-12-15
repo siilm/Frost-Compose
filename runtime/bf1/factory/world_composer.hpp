@@ -156,6 +156,18 @@ struct ApplyRulesSummary {
  *   and Move rules on the engine thread, recording full reversible state for clean restore.
  * - Tracks level transitions so rules re-apply cleanly on map reload without dangling pointers.
  */
+class RuleSettleTimer {
+public:
+    void reset(uint64_t now, bool available) { due_ = available ? now + 2000 : 0; }
+    bool consume(uint64_t now, bool ready) {
+        if (!due_ || now < due_ || !ready) return false;
+        due_ = 0;
+        return true;
+    }
+private:
+    uint64_t due_ = 0;
+};
+
 class WorldComposer {
 public:
     WorldComposer() = default;
@@ -202,8 +214,8 @@ public:
     ApplyRulesSummary apply_rules_on_engine_thread(const fc::bf1::rtti::TypeInfoCatalog& catalog);
     uint32_t restore_all_on_engine_thread();
 
-    /* Called periodically on engine frame (or before operations) to clear stale state on level change. */
-    void on_level_check_engine_thread(const fc::bf1::rtti::TypeInfoCatalog* catalog);
+    void on_level_check_engine_thread(const fc::bf1::rtti::TypeInfoCatalog* catalog,
+                                      bool changed, uint64_t now_ms);
 
 private:
     bool is_module_vtable(uintptr_t vtable_va) const noexcept;
@@ -260,7 +272,7 @@ private:
     std::vector<WorldRule>              rules_;
     std::vector<MutatedEntityRecord>    mutated_;
     uintptr_t                           last_level_va_ = 0;
-    uint32_t                            level_settle_frames_ = 0;
+    RuleSettleTimer                     settle_;
 };
 
 } // namespace fc::bf1::factory

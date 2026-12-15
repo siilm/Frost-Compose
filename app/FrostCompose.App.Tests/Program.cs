@@ -219,10 +219,12 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
 
         File.WriteAllText(Path.Combine(tmpMods, "mod-offline-host", "mod.json"), """
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "mod-offline-host",
           "name": "Offline Host",
           "version": "1.0.0",
+          "target_host_build": "5161504",
+          "target_host_profiles": ["bf1_no_drm_5161504"],
           "runtime_dll": "fc_mod_offline_host.dll",
           "load_stage": "early",
           "enabled_by_default": true,
@@ -243,10 +245,12 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
         """);
         File.WriteAllText(Path.Combine(tmpMods, "mod-relaunch-host", "mod.json"), """
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "mod-relaunch-host",
           "name": "Relaunch Host",
           "version": "1.0.0",
+          "target_host_build": "5161504",
+          "target_host_profiles": ["bf1_no_drm_5161504"],
           "runtime_dll": "fc_mod_relaunch_host.dll",
           "load_stage": "early",
           "enabled_by_default": false,
@@ -258,15 +262,17 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
         """);
         File.WriteAllText(Path.Combine(tmpMods, "sample-schema-mod", "mod.json"), """
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "sample-schema-mod",
           "name": "Sample Schema",
           "version": "1.0.0",
+          "target_host_build": "5161504",
+          "target_host_profiles": ["bf1_no_drm_5161504"],
           "runtime_dll": "sample.dll",
           "load_stage": "runtime",
           "enabled_by_default": false,
           "network": { "side": "client_only", "scope": "client_tool", "sync_config": false },
-          "config_file": "config.json",
+          "config_file": "defaults/config.json",
           "config_schema": [
             {
               "id": "general",
@@ -313,14 +319,20 @@ await RunTestAsync("ConflictSolver_SharedSsotVectorsParity", () =>
 
     using var doc = JsonDocument.Parse(File.ReadAllText(vecPath));
     var vectors = doc.RootElement.GetProperty("vectors");
-    Assert(vectors.GetArrayLength() == 14, $"Expected 14 shared vectors, got {vectors.GetArrayLength()}");
+    Assert(vectors.GetArrayLength() == 22, $"Expected 22 shared vectors, got {vectors.GetArrayLength()}");
 
     var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 
     foreach (var vec in vectors.EnumerateArray())
     {
         string name = vec.GetProperty("name").GetString() ?? "";
-        bool forceLaunch = vec.TryGetProperty("force_launch", out var fl) && fl.GetBoolean();
+        var solveOpts = new ModSolveOptions
+        {
+            ForceLaunch = vec.TryGetProperty("force_launch", out var fl) && fl.GetBoolean(),
+            RuntimeProfile = vec.TryGetProperty("runtime_profile", out var rp) ? (rp.GetString() ?? ModSolveOptions.DefaultRuntimeProfile) : ModSolveOptions.DefaultRuntimeProfile,
+            HostBuild = vec.TryGetProperty("host_build", out var hb) ? (hb.GetString() ?? ModSolveOptions.DefaultHostBuild) : ModSolveOptions.DefaultHostBuild,
+            HostProfile = vec.TryGetProperty("host_profile", out var hp) ? (hp.GetString() ?? ModSolveOptions.DefaultHostProfile) : ModSolveOptions.DefaultHostProfile
+        };
 
         var inputs = new List<SolverModInput>();
         foreach (var mEl in vec.GetProperty("mods").EnumerateArray())
@@ -330,7 +342,7 @@ await RunTestAsync("ConflictSolver_SharedSsotVectorsParity", () =>
             inputs.Add(SolverModInput.FromManifest(manifest, enabled));
         }
 
-        var res = ModConflictSolver.Solve(inputs, forceLaunch);
+        var res = ModConflictSolver.Solve(inputs, solveOpts);
         var exp = vec.GetProperty("expect");
 
         Assert(res.HasFatalErrors == exp.GetProperty("has_fatal_errors").GetBoolean(), $"[{name}] has_fatal_errors mismatch");
@@ -356,6 +368,9 @@ await RunTestAsync("ConflictSolver_SharedSsotVectorsParity", () =>
                     ModLifecycleState.ConflictBlocked => "conflict_blocked",
                     ModLifecycleState.OutdatedMod => "outdated_mod",
                     ModLifecycleState.AuditBlocked => "audit_blocked",
+                    ModLifecycleState.IncompatibleHost => "incompatible_host",
+                    ModLifecycleState.ProfileSkipped => "profile_skipped",
+                    ModLifecycleState.AssetMissing => "asset_missing",
                     _ => "failed"
                 };
                 Assert(actualSt == stEl.GetString(), $"[{name}] state mismatch for {m.Id}: got {actualSt}, expected {stEl.GetString()}");
@@ -449,10 +464,11 @@ await RunTestAsync("RulesAutoExtraction_And_FcmodArchiveInstall", () =>
             {
                 sw.Write("""
                 {
-                  "schema_version": 3,
+                  "schema_version": 4,
                   "id": "rule-mod-a",
                   "name": "Rule Mod A",
                   "version": "1.0.0",
+                  "target_host_build": "5161504",
                   "enabled_by_default": true,
                   "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
                   "rules": ["rules/main.json"]
@@ -481,10 +497,11 @@ await RunTestAsync("RulesAutoExtraction_And_FcmodArchiveInstall", () =>
             {
                 sw.Write("""
                 {
-                  "schema_version": 3,
+                  "schema_version": 4,
                   "id": "rule-mod-b",
                   "name": "Rule Mod B",
                   "version": "1.0.0",
+                  "target_host_build": "5161504",
                   "enabled_by_default": true,
                   "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
                   "rules": ["rules/main.json"]
@@ -858,39 +875,80 @@ await RunTestAsync("WheelScrollRouter_StrictAncestorOnly_NoSiblingCrossScroll", 
 
 await RunTestAsync("ModAuditService_CrossValidationAndDeterministicSha256", async () =>
 {
-    string tmpDir = Path.Combine(Path.GetTempPath(), "fc_cs_fp_test_" + Guid.NewGuid().ToString("N")[..8]);
+    string tmpRoot = Path.Combine(Path.GetTempPath(), "fc_cs_fp_test_" + Guid.NewGuid().ToString("N")[..8]);
+    string modDir = Path.Combine(tmpRoot, "mods", "fp-mod");
+    string modDataRoot = Path.Combine(tmpRoot, "moddata");
     try
     {
-        Directory.CreateDirectory(Path.Combine(tmpDir, "assets"));
-        Directory.CreateDirectory(Path.Combine(tmpDir, "runtime"));
+        Directory.CreateDirectory(Path.Combine(modDir, "assets"));
+        Directory.CreateDirectory(Path.Combine(modDir, "defaults"));
+        Directory.CreateDirectory(Path.Combine(modDir, "runtime"));
+        Directory.CreateDirectory(modDataRoot);
 
-        const string manifestJson = """{"schema_version":3,"id":"fp-mod","version":"1.0.0","network":{"side":"client_only","scope":"visual_only","sync_config":false}}""";
-        File.WriteAllText(Path.Combine(tmpDir, "mod.json"), manifestJson, new UTF8Encoding(false));
-        File.WriteAllText(Path.Combine(tmpDir, "assets", "skin.json"), """{"tint":"white"}""", new UTF8Encoding(false));
-        File.WriteAllText(Path.Combine(tmpDir, "runtime", "debug.pdb"), "ignored pdb symbols", new UTF8Encoding(false));
-        File.WriteAllText(Path.Combine(tmpDir, "config.json"), """{"hotkey":"F1"}""", new UTF8Encoding(false));
+        const string manifestJson = """
+        {
+          "schema_version": 4,
+          "id": "fp-mod",
+          "version": "1.0.0",
+          "target_host_build": "5161504",
+          "config_file": "defaults/config.json",
+          "network": { "side": "both", "scope": "gameplay_shared", "sync_config": true, "sync_fields": ["damage_scale", "ticket_count"] },
+          "external_assets": [
+            {
+              "asset_id": "shared-nav",
+              "version": "1.0.0",
+              "size": 2200000000,
+              "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "target_host_build": "5161504",
+              "required_scope": "both",
+              "sync_policy": "shared"
+            }
+          ]
+        }
+        """;
+        File.WriteAllText(Path.Combine(modDir, "mod.json"), manifestJson, new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(modDir, "defaults", "config.json"),
+            """{"ticket_count": 1000, "damage_scale": 1.5, "player_name": "DefaultUser", "log_path": "C:/temp/a.log"}""",
+            new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(modDir, "assets", "skin.json"), """{"tint":"white"}""", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(modDir, "runtime", "debug.pdb"), "ignored pdb symbols", new UTF8Encoding(false));
 
         var manifest = JsonSerializer.Deserialize<ModManifestDto>(manifestJson)!;
-        var fp1 = ModAuditService.ComputeModFingerprint(tmpDir, manifest);
-        Assert(fp1.Ok && fp1.PackageSha256Hex.Length == 64, "fp1 valid");
-        Assert(fp1.HashedFileCount == 2, $"expected 2 hashed files, got {fp1.HashedFileCount}");
-        Assert(!fp1.HasGameplayConfig, "personal config must not be hashed when sync_config=false");
+        var fp0 = ModAuditService.ComputeModFingerprint(modDir, manifest, modDataRoot);
+        Assert(fp0.Ok && fp0.PackageSha256Hex.Length == 64, "fp0 valid");
+        Assert(fp0.HashedFileCount == 3, $"expected 3 hashed files (mod.json + defaults + assets), got {fp0.HashedFileCount}");
+        Assert(fp0.HasGameplayConfig && fp0.GameplayConfigSha256Hex.Length == 64, "GameplayConfigSha256Hex must populate");
+        Assert(fp0.HasSharedAssets && fp0.SharedAssetsSha256Hex.Length == 64, "SharedAssetsSha256Hex must populate");
 
-        // Changing personal config.json & debug.pdb must NOT change PackageHash
-        File.WriteAllText(Path.Combine(tmpDir, "config.json"), """{"hotkey":"F9"}""", new UTF8Encoding(false));
-        File.WriteAllText(Path.Combine(tmpDir, "runtime", "debug.pdb"), "changed pdb bytes", new UTF8Encoding(false));
-        var fp2 = ModAuditService.ComputeModFingerprint(tmpDir, manifest);
-        Assert(fp2.PackageSha256Hex == fp1.PackageSha256Hex, "PackageHash must be immune to personal config & pdb");
+        // Exact cross-language parity with C++ core_tests.cpp
+        string expectedCanonSha = Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("""{"damage_scale":1.5,"ticket_count":1000}"""))).ToLowerInvariant();
+        Assert(fp0.GameplayConfigSha256Hex == expectedCanonSha, "C#/C++ GameplayConfigHash canonical parity");
+
+        // Personal prefs / log_path / online_players in externalized moddata/ must change NEITHER PackageHash NOR GameplayConfigHash
+        var save1 = ModStateService.SaveConfigOverrideAtomic(
+            modDataRoot, "fp-mod",
+            """{"player_name":"PersonalNick","log_path":"D:/other/run.log","online_players":64}""",
+            0, "");
+        Assert(save1.Status == ConfigSaveStatus.Ok && save1.Revision == 1, $"save1 failed: {save1.Error}");
+        var fp1 = ModAuditService.ComputeModFingerprint(modDir, manifest, modDataRoot);
+        Assert(fp1.PackageSha256Hex == fp0.PackageSha256Hex, "PackageHash H1 == H0 after personal config write");
+        Assert(fp1.GameplayConfigSha256Hex == fp0.GameplayConfigSha256Hex, "Personal prefs must not alter GameplayConfigHash");
+
+        // Changing synchronized gameplay field preserves PackageHash (H1 == H0) and changes GameplayConfigHash
+        var save2 = ModStateService.SaveConfigOverrideAtomic(
+            modDataRoot, "fp-mod",
+            """{"player_name":"PersonalNick","damage_scale":2.0}""",
+            save1.Revision, save1.OverrideSha256);
+        Assert(save2.Status == ConfigSaveStatus.Ok && save2.Revision == 2, $"save2 failed: {save2.Error}");
+        var fp2 = ModAuditService.ComputeModFingerprint(modDir, manifest, modDataRoot);
+        Assert(fp2.PackageSha256Hex == fp0.PackageSha256Hex, "PackageHash immune to externalized gameplay override");
+        Assert(fp2.GameplayConfigSha256Hex != fp0.GameplayConfigSha256Hex, "Synced gameplay field change must update GameplayConfigHash");
 
         // Changing 1 payload file MUST change PackageHash
-        File.WriteAllText(Path.Combine(tmpDir, "assets", "skin.json"), """{"tint":"black"}""", new UTF8Encoding(false));
-        var fp3 = ModAuditService.ComputeModFingerprint(tmpDir, manifest);
-        Assert(fp3.PackageSha256Hex != fp1.PackageSha256Hex, "PackageHash must detect 1-byte payload change");
-
-        // Enabling sync_config=true hashes config.json into GameplayConfigSha256Hex
-        manifest.Network!.SyncConfig = true;
-        var fp4 = ModAuditService.ComputeModFingerprint(tmpDir, manifest);
-        Assert(fp4.HasGameplayConfig && fp4.GameplayConfigSha256Hex.Length == 64, "GameplayConfigSha256Hex must populate");
+        File.WriteAllText(Path.Combine(modDir, "assets", "skin.json"), """{"tint":"black"}""", new UTF8Encoding(false));
+        var fp3 = ModAuditService.ComputeModFingerprint(modDir, manifest, modDataRoot);
+        Assert(fp3.PackageSha256Hex != fp0.PackageSha256Hex, "PackageHash must detect 1-byte payload change");
 
         // Verify InvokeModIpcAsync routes to "mod:<mod_id>.<method>"
         string capturedMethod = "";
@@ -898,9 +956,9 @@ await RunTestAsync("ModAuditService_CrossValidationAndDeterministicSha256", asyn
         {
             ModId = "Demo-Mod",
             ModName = "Demo",
-            ModDirectory = tmpDir,
-            GameDirectory = tmpDir,
-            RepoRoot = tmpDir,
+            ModDirectory = modDir,
+            GameDirectory = modDir,
+            RepoRoot = tmpRoot,
             SendIpcAsync = (m, _) =>
             {
                 capturedMethod = m;
@@ -912,8 +970,110 @@ await RunTestAsync("ModAuditService_CrossValidationAndDeterministicSha256", asyn
     }
     finally
     {
-        if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
     }
+});
+
+await RunTestAsync("ModStateService_ConcurrencyConflictAndReadOnlyNoFallback", () =>
+{
+    string tmpRoot = Path.Combine(Path.GetTempPath(), "fc_cs_state_test_" + Guid.NewGuid().ToString("N")[..8]);
+    string modDir = Path.Combine(tmpRoot, "mods", "state-mod");
+    string modDataRoot = Path.Combine(tmpRoot, "moddata");
+    try
+    {
+        Directory.CreateDirectory(Path.Combine(modDir, "defaults"));
+        Directory.CreateDirectory(modDataRoot);
+        File.WriteAllText(Path.Combine(modDir, "defaults", "config.json"), """{"a":1,"b":2}""", new UTF8Encoding(false));
+
+        var s1 = ModStateService.LoadConfigState(modDir, modDataRoot, "state-mod", "defaults/config.json");
+        var s2 = ModStateService.LoadConfigState(modDir, modDataRoot, "state-mod", "defaults/config.json");
+        Assert(s1.Ok && s2.Ok && s1.Revision == 0 && s2.Revision == 0, "initial load");
+
+        var r1 = ModStateService.SaveConfigOverrideAtomic(modDataRoot, "state-mod", """{"a":10}""", s1.Revision, s1.OverrideSha256);
+        Assert(r1.Status == ConfigSaveStatus.Ok && r1.Revision == 1, "first save succeeds");
+
+        var r2 = ModStateService.SaveConfigOverrideAtomic(modDataRoot, "state-mod", """{"a":999}""", s2.Revision, s2.OverrideSha256);
+        Assert(r2.Status == ConfigSaveStatus.Conflict, $"expected Conflict, got {r2.Status}");
+
+        var after = ModStateService.LoadConfigState(modDir, modDataRoot, "state-mod", "defaults/config.json");
+        Assert(after.Ok && after.EffectiveJson == """{"a":10,"b":2}""", $"unexpected merged json: {after.EffectiveJson}");
+
+        // Unwritable moddata target must fail with IoError and NEVER fall back to mods/<id>/
+        string roModDir = Path.Combine(tmpRoot, "mods", "ro-mod");
+        Directory.CreateDirectory(roModDir);
+        File.WriteAllText(Path.Combine(modDataRoot, "ro-mod"), "blocker file");
+        var roSave = ModStateService.SaveConfigOverrideAtomic(modDataRoot, "ro-mod", """{"x":1}""", 0, "");
+        Assert(roSave.Status == ConfigSaveStatus.IoError, $"expected IoError, got {roSave.Status}");
+        Assert(!File.Exists(Path.Combine(roModDir, "config.json")), "must never fall back to writing inside mods/<id>/");
+    }
+    finally
+    {
+        if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
+    }
+    return Task.CompletedTask;
+});
+
+await RunTestAsync("ExternalAssetService_StreamingTamperRecoveryAndGc", () =>
+{
+    string tmpRoot = Path.Combine(Path.GetTempPath(), "fc_cs_asset_test_" + Guid.NewGuid().ToString("N")[..8]);
+    string sharedRoot = Path.Combine(tmpRoot, "shared_assets");
+    try
+    {
+        Directory.CreateDirectory(tmpRoot);
+        string srcPayload = Path.Combine(tmpRoot, "payload.bin");
+        byte[] data = new byte[65536];
+        Array.Fill(data, (byte)'A');
+        data[1024] = (byte)'X';
+        File.WriteAllBytes(srcPayload, data);
+
+        var mf = new ExternalAssetManifestDto
+        {
+            SchemaVersion = 1,
+            Format = "fcasset",
+            AssetId = "cs-synth-asset",
+            Version = "1.0.0",
+            TargetHostBuild = "5161504",
+            PayloadFile = "nav.bin"
+        };
+        string arcPath = Path.Combine(tmpRoot, "cs-synth-asset.fcasset");
+        ExternalAssetService.CreateArchive(srcPayload, mf, arcPath);
+
+        // Simulated interruption leaves staging without polluting active version
+        var aborted = ExternalAssetService.ImportArchive(arcPath, sharedRoot, abortAfterBytes: 16384);
+        Assert(!aborted.Ok, "interrupted import must fail");
+
+        var imp = ExternalAssetService.ImportArchive(arcPath, sharedRoot);
+        Assert(imp.Ok && !imp.AlreadyInstalled && imp.Manifest is not null, $"import failed: {imp.Error}");
+        Assert(imp.PayloadBytesRead == 65536UL, $"expected full streaming read, got {imp.PayloadBytesRead}");
+
+        // Cold-start verify reuses trust record with 0 bytes read on NTFS USN
+        var vrCold = ExternalAssetService.VerifyInstalledAsset(sharedRoot, "cs-synth-asset", imp.Manifest!.Sha256, 65536UL, "5161504");
+        Assert(vrCold.Status == ExternalAssetVerifyStatus.Ok, $"cold verify failed: {vrCold.Error}");
+        if (vrCold.ReusedTrustRecord) Assert(vrCold.PayloadBytesRead == 0UL, "trust reuse must read 0 payload bytes");
+
+        // Same-size 1-byte tamper with restored mtime MUST be caught via USN + forced rehash!
+        DateTime origMtime = File.GetLastWriteTimeUtc(imp.PayloadPath);
+        using (var fs = new FileStream(imp.PayloadPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            fs.Position = 1024;
+            fs.WriteByte((byte)'Z');
+            fs.Flush(true);
+        }
+        File.SetLastWriteTimeUtc(imp.PayloadPath, origMtime);
+
+        var vrTamper = ExternalAssetService.VerifyInstalledAsset(sharedRoot, "cs-synth-asset", imp.Manifest.Sha256, 65536UL, "5161504");
+        Assert(vrTamper.Status == ExternalAssetVerifyStatus.IntegrityFailed && vrTamper.Tampered,
+            $"same-size tamper was not detected! status={vrTamper.Status}");
+
+        // GC cleans unreferenced version and stale .staging entries
+        var gc = ExternalAssetService.GcUnreferencedAssets(sharedRoot, new HashSet<(string, string)>(), dryRun: false);
+        Assert(gc.Ok && gc.RemovedVersions == 1 && gc.RemovedStagingDirs >= 1, "GC should reclaim unreferenced asset & staging");
+    }
+    finally
+    {
+        if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
+    }
+    return Task.CompletedTask;
 });
 
 static TrustedDatapackRelease MakePack(string path, int schema = 3, string profile = "fixture",

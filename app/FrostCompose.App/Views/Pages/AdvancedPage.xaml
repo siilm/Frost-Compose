@@ -8,62 +8,19 @@
 
             <TextBlock Text="高级" Style="{StaticResource PageTitleText}" Margin="0,0,0,22"/>
 
-            <!-- Launch Settings (Flat, always visible — 3 clean settings) -->
             <TextBlock Text="启动设置" Style="{StaticResource SectionTitleText}" Margin="2,0,0,10"/>
 
-            <Border Style="{StaticResource FluentCard}" Padding="0" Margin="0,0,0,24">
-                <StackPanel>
-                    <!-- Early Inject Switch -->
-                    <Grid Margin="20,15">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                            <TextBlock Text="早期注入" Style="{StaticResource BodyText}"/>
-                            <TextBlock Text="在游戏主线程初始化前加载模组框架，推荐保持开启"
-                                       Style="{StaticResource CaptionText}"
-                                       Margin="0,3,0,0"/>
-                        </StackPanel>
-                        <CheckBox Grid.Column="1"
-                                  Style="{StaticResource FluentToggleSwitch}"
-                                  IsChecked="{Binding LaunchEarlyInject, Mode=TwoWay}"/>
-                    </Grid>
-
-                    <Border Style="{StaticResource FluentDivider}" Margin="20,0"/>
-
-                    <!-- Delay Injection (only editable when Early is OFF) -->
-                    <Grid Margin="20,15">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="120"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                            <TextBlock Text="注入延迟 (毫秒)" Style="{StaticResource BodyText}"/>
-                            <TextBlock Text="仅在关闭早期注入时生效"
-                                       Style="{StaticResource CaptionText}"
-                                       Margin="0,3,0,0"/>
-                        </StackPanel>
-                        <TextBox Grid.Column="1"
-                                 Style="{StaticResource FluentTextBox}"
-                                 IsEnabled="{Binding LaunchEarlyInject, Converter={StaticResource InvBool}}"
-                                 Text="{Binding LaunchDelayMs, UpdateSourceTrigger=LostFocus}"/>
-                    </Grid>
-
-                    <Border Style="{StaticResource FluentDivider}" Margin="20,0"/>
-
-                    <!-- Extra Launch Args -->
-                    <Grid Margin="20,15">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="140"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Text="启动参数" Style="{StaticResource BodyText}" VerticalAlignment="Center"/>
-                        <TextBox Grid.Column="1"
-                                 Style="{StaticResource FluentTextBox}"
-                                 Text="{Binding LaunchArgs, UpdateSourceTrigger=PropertyChanged}"/>
-                    </Grid>
-                </StackPanel>
+            <Border Style="{StaticResource FluentCard}" Padding="20,15" Margin="0,0,0,24">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="140"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="启动参数" Style="{StaticResource BodyText}" VerticalAlignment="Center"/>
+                    <TextBox Grid.Column="1"
+                             Style="{StaticResource FluentTextBox}"
+                             Text="{Binding LaunchArgs, UpdateSourceTrigger=PropertyChanged}"/>
+                </Grid>
             </Border>
 
             <!-- Runtime Manual Control -->
@@ -89,7 +46,8 @@
                                 Style="{StaticResource SecondaryButton}"
                                 Margin="0,0,6,0"
                                 Command="{Binding AttachRuntimeCommand}"/>
-                        <Button Content="卸载"
+                        <Button Content="卸载运行时…"
+                                ToolTip="仅用于调试。卸载会停止模组和离线服务，不会正常退出游戏。"
                                 Style="{StaticResource DangerSubtleButton}"
                                 Command="{Binding EjectRuntimeCommand}"/>
                     </StackPanel>

@@ -82,12 +82,6 @@ public sealed class LauncherSettings
     [JsonPropertyName("launch_args")]
     public string LaunchArgs { get; set; } = "";
 
-    [JsonPropertyName("launch_delay_ms")]
-    public int LaunchDelayMs { get; set; } = 0;
-
-    [JsonPropertyName("launch_early_inject")]
-    public bool LaunchEarlyInject { get; set; } = true;
-
     [JsonPropertyName("theme")]
     public string Theme { get; set; } = "Dark";
 

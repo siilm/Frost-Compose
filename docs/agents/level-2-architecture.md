@@ -21,6 +21,8 @@ Look up values in the checkout instead of copying them into Agent instructions:
 | Native ABI, layouts, results and callbacks | [`fc_sdk.h`](../../runtime/sdk/fc_sdk.h) (`FC_SDK_ABI_VERSION`) and [C consumer check](../../tests/sdk_c11_check.c) |
 | Manifest compatibility and lifecycle | [`conflict_solver.hpp`](../../runtime/core/conflict_solver.hpp) (`kRequiredManifestSchemaVersion`, `LifecycleState`), [`ModManifest.cs`](../../app/FrostCompose.ModUI.Contracts/ModManifest.cs) (`RequiredSchemaVersion`) and [shared test vectors](../../tests/conflict_solver_vectors.json) |
 | Payload identity and network classification | [Native audit](../../runtime/core/mod_audit.cpp) and [desktop audit](../../app/FrostCompose.App/Services/ModAuditService.cs) |
+| Externalized mod state and config hashing | [Native state](../../runtime/core/mod_state.cpp) and [desktop state](../../app/FrostCompose.App/Services/ModStateService.cs) |
+| Independent `.fcasset` external assets | [Native assets](../../runtime/core/external_asset.cpp), [desktop assets](../../app/FrostCompose.App/Services/ExternalAssetService.cs) and [launcher](../../launcher/main.cpp) |
 | Datapack contract and host acceptance | [Desktop import](../../app/FrostCompose.App/Services/DatapackV3.cs), [catalog sources](../../app/FrostCompose.App/Services/OfflineEnvironmentService.cs), [native verification](../../runtime/core/datapack.cpp) and [launcher](../../launcher/main.cpp) |
 | IPC framing, limits and errors | [Native server](../../runtime/core/ipc_server.hpp), [wire implementation](../../runtime/core/ipc_server.cpp) and [desktop client](../../app/FrostCompose.App/Services/FrostIpcClient.cs) |
 | Startup, readiness and cleanup | [Runtime host](../../runtime/runtime_host.cpp), [DLL entry point](../../runtime/dllmain.cpp) and [launcher](../../launcher/main.cpp) |
@@ -69,7 +71,7 @@ Trace each request through dispatch, execution, cancellation and completion. Avo
 
 Keep dependencies acyclic. Type information may depend on core, not higher-level engine services. Settings, world, camera, factory and asset services may consume reflection. Camera and factory can observe world state; world must not depend on them.
 
-Inspect the actual startup and callback paths. A render callback may drive engine tasks or gate mod loading. Do not extend that dependency or assume it has been removed. When changing scheduling, check queue draining, rule and mod activation, world/asset transitions, readiness reporting and shutdown together. Test missing or delayed rendering without treating a simulation fixture as proof of a supported host mode.
+Engine logic scheduling (`EngineTickPump`) is decoupled from optional rendering (`CameraController` / `RenderReady`). Do not re-introduce a render-frame dependency for engine tasks, rule registration, or mod activation. When changing scheduling, check queue draining, rule and mod activation, world/asset transitions, readiness reporting and shutdown together. Test missing or delayed rendering without treating a simulation fixture as proof of a supported headless host mode.
 
 ### 3.2 World and physics
 

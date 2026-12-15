@@ -30,11 +30,13 @@ public sealed class ModFingerprintResult
     public string PackageSha256Hex { get; set; } = "";
     public bool HasGameplayConfig { get; set; }
     public string GameplayConfigSha256Hex { get; set; } = "";
+    public bool HasSharedAssets { get; set; }
+    public string SharedAssetsSha256Hex { get; set; } = "";
     public int HashedFileCount { get; set; }
 }
 
 /// <summary>
-/// Objective payload auditor & deterministic SHA-256 package fingerprinter.
+/// Objective payload auditor &amp; deterministic SHA-256 package fingerprinter (schema v4).
 /// Mirrors runtime/core/mod_audit.cpp verbatim (SSOT verified by shared vectors).
 /// </summary>
 public static class ModAuditService
@@ -117,6 +119,70 @@ public static class ModAuditService
             return result;
         }
 
+        string targetBuild = (mod.TargetHostBuild ?? "").Trim();
+        if (!ModStateService.IsValidToken(targetBuild))
+        {
+            result.Ok = false;
+            result.AuditViolation = true;
+            result.NetworkTier = ModNetworkTier.GameplayShared;
+            result.DiagnosticKind = "manifest_audit_violation";
+            result.Reason = "mod.json v4 requires a valid target_host_build (e.g. \"5161504\")";
+            return result;
+        }
+
+        bool hasCode = !string.IsNullOrWhiteSpace(mod.RuntimeDll);
+        if (hasCode)
+        {
+            bool hasValidProfile = false;
+            foreach (string hp in mod.TargetHostProfiles)
+            {
+                if (ModStateService.IsValidToken((hp ?? "").Trim()))
+                {
+                    hasValidProfile = true;
+                }
+                else
+                {
+                    result.Ok = false;
+                    result.AuditViolation = true;
+                    result.NetworkTier = ModNetworkTier.OpaqueCode;
+                    result.DiagnosticKind = "manifest_audit_violation";
+                    result.Reason = "mod.json v4 target_host_profiles contains an invalid profile token";
+                    return result;
+                }
+            }
+            if (!hasValidProfile)
+            {
+                result.Ok = false;
+                result.AuditViolation = true;
+                result.NetworkTier = ModNetworkTier.OpaqueCode;
+                result.DiagnosticKind = "manifest_audit_violation";
+                result.Reason = "native mods with runtime_dll must declare non-empty target_host_profiles[]";
+                return result;
+            }
+        }
+
+        if (mod.RuntimeProfiles.Count == 0)
+        {
+            result.Ok = false;
+            result.AuditViolation = true;
+            result.NetworkTier = ModNetworkTier.GameplayShared;
+            result.DiagnosticKind = "manifest_audit_violation";
+            result.Reason = "mod.json v4 runtime_profiles cannot be empty (allowed: standard, server)";
+            return result;
+        }
+        foreach (string rp in mod.RuntimeProfiles)
+        {
+            if (!ModConflictSolver.IsValidRuntimeProfile(rp))
+            {
+                result.Ok = false;
+                result.AuditViolation = true;
+                result.NetworkTier = ModNetworkTier.GameplayShared;
+                result.DiagnosticKind = "manifest_audit_violation";
+                result.Reason = $"mod.json v4 runtime_profiles contains unsupported profile: {rp}";
+                return result;
+            }
+        }
+
         string side = (mod.Network?.Side ?? "").Trim().ToLowerInvariant();
         string scope = (mod.Network?.Scope ?? "").Trim().ToLowerInvariant();
         if (mod.Network is null || !IsValidNetworkSide(side) || !IsValidNetworkScope(scope))
@@ -125,11 +191,59 @@ public static class ModAuditService
             result.AuditViolation = true;
             result.NetworkTier = ModNetworkTier.GameplayShared;
             result.DiagnosticKind = "manifest_audit_violation";
-            result.Reason = "mod.json v3 requires a valid network object (side: both|client_only|server_only, scope: visual_only|gameplay_shared|server_logic|client_tool)";
+            result.Reason = "mod.json v4 requires a valid network object (side: both|client_only|server_only, scope: visual_only|gameplay_shared|server_logic|client_tool)";
             return result;
         }
 
-        bool hasCode = !string.IsNullOrWhiteSpace(mod.RuntimeDll);
+        var seenAssetIds = new HashSet<string>(StringComparer.Ordinal);
+        bool hasSharedExternalAsset = false;
+        bool hasHostOnlyExternalAsset = false;
+        foreach (var ea in mod.ExternalAssets)
+        {
+            string aid = (ea.AssetId ?? "").Trim().ToLowerInvariant();
+            string sha = (ea.Sha256 ?? "").Trim().ToLowerInvariant();
+            string reqScope = (ea.RequiredScope ?? "").Trim().ToLowerInvariant();
+            string syncPol = (ea.SyncPolicy ?? "").Trim().ToLowerInvariant();
+            string hostB = (ea.TargetHostBuild ?? "").Trim();
+
+            if (!ModStateService.IsValidToken(aid) || !seenAssetIds.Add(aid))
+            {
+                result.Ok = false;
+                result.AuditViolation = true;
+                result.DiagnosticKind = "manifest_audit_violation";
+                result.Reason = "external_assets contains invalid or duplicate asset_id";
+                return result;
+            }
+            if (!ExternalAssetService.IsValidSemver(ea.Version) || ea.Size == 0 ||
+                !ExternalAssetService.IsValidSha256Hex(sha) ||
+                !ModStateService.IsValidToken(hostB) ||
+                !ExternalAssetService.IsValidRequiredScope(reqScope) ||
+                !ExternalAssetService.IsValidSyncPolicy(syncPol))
+            {
+                result.Ok = false;
+                result.AuditViolation = true;
+                result.DiagnosticKind = "manifest_audit_violation";
+                result.Reason = $"external_assets[{aid}] has invalid version, 64-bit size, sha256, host build, required_scope, or sync_policy";
+                return result;
+            }
+            if (syncPol == "host_only")
+            {
+                if (reqScope != "server_only" || string.IsNullOrWhiteSpace(ea.HostOnlyJustification))
+                {
+                    result.Ok = false;
+                    result.AuditViolation = true;
+                    result.DiagnosticKind = "manifest_audit_violation";
+                    result.Reason = $"external_assets[{aid}] with sync_policy=host_only requires required_scope=server_only and non-empty host_only_justification";
+                    return result;
+                }
+                hasHostOnlyExternalAsset = true;
+            }
+            else if (syncPol == "shared")
+            {
+                hasSharedExternalAsset = true;
+            }
+        }
+
         bool hasWorldRule = false;
         bool hasNonVisualDomain = false;
         bool hasGameplayCap = false;
@@ -172,7 +286,7 @@ public static class ModAuditService
             result.AuditViolation = true;
             result.NetworkTier = ModNetworkTier.GameplayShared;
             result.DiagnosticKind = "manifest_audit_violation";
-            result.Reason = "mod.json v3 requires explicit assets[].domain (e.g. asset.material.1p, ui.locale, gameplay.data)";
+            result.Reason = "mod.json v4 requires explicit assets[].domain (e.g. asset.material.1p, ui.locale, gameplay.data)";
             return result;
         }
 
@@ -187,13 +301,14 @@ public static class ModAuditService
                 result.Reason = "declared network.scope=visual_only but mod contains native runtime_dll";
                 return result;
             }
-            if (hasWorldRule || hasNonVisualDomain || hasGameplayCap)
+            if (hasWorldRule || hasNonVisualDomain || hasGameplayCap ||
+                hasSharedExternalAsset || hasHostOnlyExternalAsset)
             {
                 result.Ok = false;
                 result.AuditViolation = true;
                 result.NetworkTier = ModNetworkTier.GameplayShared;
                 result.DiagnosticKind = "manifest_audit_violation";
-                result.Reason = "declared network.scope=visual_only but payload touches world/physics/gameplay domain or capability";
+                result.Reason = "declared network.scope=visual_only but payload touches world/physics/gameplay domain, capability, or synced external asset";
                 return result;
             }
             if (side == "server_only")
@@ -212,13 +327,13 @@ public static class ModAuditService
 
         if (side == "server_only")
         {
-            if (hasWorldRule || hasNonVisualDomain)
+            if (hasWorldRule || hasNonVisualDomain || hasSharedExternalAsset)
             {
                 result.Ok = false;
                 result.AuditViolation = true;
                 result.NetworkTier = ModNetworkTier.GameplayShared;
                 result.DiagnosticKind = "manifest_audit_violation";
-                result.Reason = "declared network.side=server_only but payload includes world/asset overlays requiring client sync";
+                result.Reason = "declared network.side=server_only but payload includes world/asset overlays or shared external assets requiring client sync";
                 return result;
             }
             result.Ok = true;
@@ -228,7 +343,7 @@ public static class ModAuditService
 
         if (scope == "client_tool")
         {
-            if (hasWorldRule || hasNonVisualDomain)
+            if (hasWorldRule || hasNonVisualDomain || hasSharedExternalAsset || hasHostOnlyExternalAsset)
             {
                 result.Ok = false;
                 result.AuditViolation = true;
@@ -247,7 +362,8 @@ public static class ModAuditService
         {
             result.NetworkTier = ModNetworkTier.ServerOnly;
         }
-        else if (scope == "gameplay_shared" || hasWorldRule || hasNonVisualDomain || hasGameplayCap)
+        else if (scope == "gameplay_shared" || hasWorldRule || hasNonVisualDomain ||
+                 hasGameplayCap || hasSharedExternalAsset)
         {
             result.NetworkTier = ModNetworkTier.GameplayShared;
         }
@@ -262,7 +378,10 @@ public static class ModAuditService
         return result;
     }
 
-    public static ModFingerprintResult ComputeModFingerprint(string modDirectory, ModManifestDto manifest)
+    public static ModFingerprintResult ComputeModFingerprint(
+        string modDirectory,
+        ModManifestDto manifest,
+        string? modDataRoot = null)
     {
         var result = new ModFingerprintResult();
         if (string.IsNullOrWhiteSpace(modDirectory) || !Directory.Exists(modDirectory))
@@ -294,7 +413,7 @@ public static class ModAuditService
 
         TryAddFile(Path.Combine(root, "mod.json"));
 
-        foreach (string sub in new[] { "runtime", "rules", "assets", "ui" })
+        foreach (string sub in new[] { "defaults", "runtime", "rules", "assets", "ui" })
         {
             string subPath = Path.Combine(root, sub);
             if (!Directory.Exists(subPath)) continue;
@@ -321,6 +440,10 @@ public static class ModAuditService
             {
                 if (!string.IsNullOrWhiteSpace(a.Path)) TryAddFile(Path.Combine(root, a.Path.Trim()));
             }
+        }
+        if (!string.IsNullOrWhiteSpace(manifest.ConfigFile))
+        {
+            TryAddFile(Path.Combine(root, manifest.ConfigFile.Trim()));
         }
 
         if (files.Count == 0) return result;
@@ -353,16 +476,34 @@ public static class ModAuditService
 
         if (manifest.Network?.SyncConfig == true)
         {
-            string cfgRel = string.IsNullOrWhiteSpace(manifest.ConfigFile) ? "config.json" : manifest.ConfigFile.Trim();
-            string cfgFull = Path.GetFullPath(Path.Combine(root, cfgRel));
-            if (cfgFull.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase) && File.Exists(cfgFull))
+            string effectiveModDataRoot = string.IsNullOrWhiteSpace(modDataRoot)
+                ? ModStateService.DefaultModDataRoot
+                : modDataRoot;
+            if (!ModStateService.TryComputeEffectiveGameplayConfigHash(
+                    root,
+                    effectiveModDataRoot,
+                    manifest.Id,
+                    manifest.ConfigFile,
+                    manifest.Network.SyncFields,
+                    out bool hasCfg,
+                    out string cfgHex,
+                    out _))
             {
-                using var cfgStream = File.OpenRead(cfgFull);
-                byte[] cfgHash = SHA256.HashData(cfgStream);
-                result.GameplayConfigSha256Hex = Convert.ToHexString(cfgHash).ToLowerInvariant();
-                result.HasGameplayConfig = true;
+                return result;
             }
+            result.HasGameplayConfig = hasCfg;
+            result.GameplayConfigSha256Hex = cfgHex;
         }
+
+        if (!ExternalAssetService.TryComputeSharedAssetsSnapshotHash(
+                manifest.ExternalAssets,
+                out bool hasShared,
+                out string sharedHex))
+        {
+            return result;
+        }
+        result.HasSharedAssets = hasShared;
+        result.SharedAssetsSha256Hex = sharedHex;
 
         result.Ok = true;
         return result;

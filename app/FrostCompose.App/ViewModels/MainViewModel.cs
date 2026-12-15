@@ -108,7 +108,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         RefreshRuntimeLogsCommand = new AsyncRelayCommand(LoadRuntimeLogsAsync, () => !IsBusy);
 
         AttachRuntimeCommand = new AsyncRelayCommand(AttachRuntimeAsync, () => !IsBusy);
-        EjectRuntimeCommand = new AsyncRelayCommand(EjectRuntimeAsync, () => !IsBusy);
+        EjectRuntimeCommand = new AsyncRelayCommand(EjectRuntimeAsync, () => !IsBusy && IsRuntimeConnected);
         RefreshAllCommand = new AsyncRelayCommand(RefreshAllAsync, () => !IsBusy);
 
         RunRaycastCommand = new AsyncRelayCommand(RunRaycastAsync, () => IsRuntimeConnected && !IsBusy);
@@ -831,33 +831,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     // ==================== Advanced & Developer ====================
 
-    private bool _launchEarlyInject = true;
-    public bool LaunchEarlyInject
-    {
-        get => _launchEarlyInject;
-        set
-        {
-            if (SetProperty(ref _launchEarlyInject, value))
-            {
-                SavePersistedSettings();
-            }
-        }
-    }
-
-    private int _launchDelayMs = 4000;
-    public int LaunchDelayMs
-    {
-        get => _launchDelayMs;
-        set
-        {
-            int clamped = Math.Clamp(value, 500, 30000);
-            if (SetProperty(ref _launchDelayMs, clamped))
-            {
-                SavePersistedSettings();
-            }
-        }
-    }
-
     private string _launchArgs = "";
     public string LaunchArgs
     {
@@ -1123,6 +1096,79 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         RefreshModCatalogLocal();
     }
 
+    public async Task ImportExternalAssetFilesAsync(IEnumerable<string> paths)
+    {
+        int imported = 0;
+        string sharedRoot = ExternalAssetService.DefaultSharedAssetsRoot;
+        foreach (string path in paths)
+        {
+            var res = await Task.Run(() => ExternalAssetService.ImportArchive(path, sharedRoot));
+            if (res.Ok && res.Manifest is not null)
+            {
+                imported++;
+                string note = res.AlreadyInstalled ? "（已存在可信版本，未原地覆盖）" : "";
+                AddLog("OK", $"已导入外部资产：{res.Manifest.AssetId} v{res.Manifest.Version} ({res.Manifest.Sha256[..12]}){note}");
+            }
+            else
+            {
+                AddLog("ERR", $"导入外部资产失败 ({Path.GetFileName(path)}): {res.Error}");
+            }
+        }
+
+        if (imported > 0)
+        {
+            SetFeedback($"已导入 {imported} 个独立外部资产", "success");
+            RefreshModCatalogLocal();
+        }
+        else
+        {
+            SetFeedback("外部资产导入失败，请查看日志详情", "error");
+        }
+    }
+
+    public async Task VerifyAndGcExternalAssetsAsync()
+    {
+        string sharedRoot = ExternalAssetService.DefaultSharedAssetsRoot;
+        var refs = new HashSet<(string AssetId, string Sha256)>();
+        foreach (var mod in Mods)
+        {
+            if (mod.Manifest?.ExternalAssets is null) continue;
+            foreach (var ea in mod.Manifest.ExternalAssets)
+            {
+                if (!string.IsNullOrWhiteSpace(ea.AssetId) && !string.IsNullOrWhiteSpace(ea.Sha256))
+                {
+                    refs.Add((ea.AssetId.Trim().ToLowerInvariant(), ea.Sha256.Trim().ToLowerInvariant()));
+                }
+            }
+        }
+
+        var (verifiedCount, failedCount, gcResult) = await Task.Run(() =>
+        {
+            var installed = ExternalAssetService.ListInstalledAssets(sharedRoot);
+            int ok = 0, fail = 0;
+            foreach (var item in installed)
+            {
+                var vr = ExternalAssetService.VerifyInstalledAsset(
+                    sharedRoot, item.Manifest.AssetId, item.Manifest.Sha256,
+                    item.Manifest.Size, item.Manifest.TargetHostBuild, forceRehash: true);
+                if (vr.Status == ExternalAssetVerifyStatus.Ok) ok++;
+                else fail++;
+            }
+
+            var gc = ExternalAssetService.GcUnreferencedAssets(sharedRoot, refs, dryRun: false);
+            return (ok, fail, gc);
+        });
+
+        AddLog(failedCount == 0 ? "OK" : "WARN",
+            $"外部资产重验完成：通过 {verifiedCount}，异常 {failedCount}；安全清理未引用版本 {gcResult.RemovedVersions} 个、暂存目录 {gcResult.RemovedStagingDirs} 个");
+        SetFeedback(
+            failedCount == 0
+                ? $"外部资产校验通过 ({verifiedCount})，已清理 {gcResult.RemovedVersions} 个未引用版本"
+                : $"发现 {failedCount} 个外部资产完整性异常，请检查日志",
+            failedCount == 0 ? "success" : "warning");
+        RefreshModCatalogLocal();
+    }
+
     public void UninstallMod(ModPackageItem mod)
     {
         if (mod.IsLoaded)
@@ -1154,6 +1200,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return (false, null, null, err);
         }
 
+        string modDataRoot = ModStateService.DefaultModDataRoot;
+        ModStateService.TryResolveModDataDir(modDataRoot, mod.Id, ModDataKind.Root, "", out string modDataDir, out _, createIfMissing: false);
+        ModStateService.TryResolveModDataDir(modDataRoot, mod.Id, ModDataKind.Config, "", out string cfgDir, out _, createIfMissing: false);
+        ModStateService.TryResolveModDataDir(modDataRoot, mod.Id, ModDataKind.Logs, "", out string logsDir, out _, createIfMissing: false);
+        ModStateService.TryResolveModDataDir(modDataRoot, mod.Id, ModDataKind.Cache, "", out string cacheDir, out _, createIfMissing: false);
+        string defaultCfgPath = ModStateService.ResolveReadOnlyDefaultConfigPath(mod.ModDirectory, mod.Manifest?.ConfigFile);
+
         var ctx = new ModConfigContext
         {
             ModId = mod.Id,
@@ -1161,6 +1214,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             ModDirectory = mod.ModDirectory,
             GameDirectory = GameDirectory,
             RepoRoot = _launcher.RepoRoot,
+            ModDataDirectory = modDataDir,
+            ConfigDirectory = cfgDir,
+            OverrideConfigPath = string.IsNullOrEmpty(cfgDir) ? "" : Path.Combine(cfgDir, "config.json"),
+            DefaultConfigPath = defaultCfgPath,
+            LogsDirectory = logsDir,
+            CacheDirectory = cacheDir,
+            SharedAssetsDirectory = ExternalAssetService.DefaultSharedAssetsRoot,
             IsRuntimeConnected = () => IsRuntimeConnected,
             SendIpcAsync = async (method, parameters) =>
             {
@@ -1456,7 +1516,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void RefreshModCatalogLocal()
+    public void RefreshModCatalogLocal()
     {
         var (allMods, resolution) = _modRegistry.DiscoverAllModsWithResolution(_runtimeLoadedMods, forceLaunch: false);
         ApplyModCatalog(allMods, resolution);
@@ -1711,10 +1771,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         IsBusy = true;
         try
         {
-            if (string.IsNullOrWhiteSpace(GameProcessName)) return;
-            string target = GameProcessName;
-            AddLog("INFO", $"正在卸载运行时 ({target})...");
-            var res = await _launcher.EjectAsync(target);
+            if (RuntimeStatus is not { Pid: > 0 } target) return;
+            string pipe = _ipc.PipeName;
+            if (MessageBox.Show(Application.Current.MainWindow,
+                $"确定要从 {target.Module}（PID {target.Pid}）卸载 Frost Compose 运行时吗？\n\n" +
+                "这会停止模组和离线服务，可能导致游戏崩溃、未保存的进度丢失，或弹出 EA 客户端。\n" +
+                "如果只是想结束游戏，请取消并正常退出游戏。",
+                "确认卸载运行时", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+
+            AddLog("INFO", $"正在卸载运行时（PID {target.Pid}）...");
+            var res = await _launcher.EjectAsync(target.Pid, pipe);
             AddLog(res.Ok ? "OK" : "ERR", string.IsNullOrWhiteSpace(res.Output) ? (res.Ok ? "卸载成功" : "卸载失败") : res.Output);
             await PollRuntimeStatusAsync();
         }
@@ -2098,8 +2164,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 ? s.GameDirectory
                 : LauncherService.DetectGameDirectory("");
             _launchArgs = s.LaunchArgs ?? "";
-            _launchDelayMs = Math.Clamp(s.LaunchDelayMs, 500, 30000);
-            _launchEarlyInject = s.LaunchEarlyInject;
             _themePreference = ThemeService.ParsePreference(s.Theme);
             _accentColorHex = ThemeService.NormalizeHex(s.AccentColor);
             _customAccentInput = _accentColorHex;
@@ -2117,8 +2181,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         var current = _envService.LoadSettings();
         current.GameDirectory = GameDirectory;
         current.LaunchArgs = LaunchArgs;
-        current.LaunchDelayMs = LaunchDelayMs;
-        current.LaunchEarlyInject = LaunchEarlyInject;
         current.Theme = ThemePreference.ToString();
         current.AccentColor = AccentColorHex;
         current.OobeCompleted = _oobeCompleted;

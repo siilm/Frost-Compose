@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <cstdio>
@@ -412,7 +413,7 @@ bool InlineHookManager::install(
         }
 
         const uint64_t hid = next_hook_id_++;
-        *out_trampoline = next_stub;
+        std::atomic_ref<void*>(*out_trampoline).store(next_stub, std::memory_order_release);
         MemoryBarrier();
         target.chain.push_back(ChainEntry{hid, owner_mod_id, priority, detour_fn, next_stub, next_slot});
         relink_target_locked(target);
@@ -533,12 +534,12 @@ bool InlineHookManager::install(
 
     // Publish trampoline pointer BEFORE patching target_va so concurrent callers entering detour_fn
     // immediately observe a valid next-hop pointer.
-    *out_trampoline = next_stub;
+    std::atomic_ref<void*>(*out_trampoline).store(next_stub, std::memory_order_release);
     MemoryBarrier();
 
     DWORD old_prot = 0;
     if (!VirtualProtect(reinterpret_cast<LPVOID>(target_va), stolen, PAGE_EXECUTE_READWRITE, &old_prot)) {
-        *out_trampoline = nullptr;
+        std::atomic_ref<void*>(*out_trampoline).store(nullptr, std::memory_order_release);
         out_err = "VirtualProtect failed on target_va";
         return false;
     }

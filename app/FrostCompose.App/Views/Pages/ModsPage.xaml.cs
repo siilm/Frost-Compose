@@ -31,6 +31,27 @@ public partial class ModsPage : UserControl
         }
     }
 
+    private async void ImportAsset_Click(object sender, RoutedEventArgs e)
+    {
+        if (Vm is null) return;
+        var dlg = new OpenFileDialog
+        {
+            Title = "导入独立外部资产 (.fcasset)",
+            Filter = "Frost Compose 外部资产 (*.fcasset)|*.fcasset|所有文件 (*.*)|*.*",
+            Multiselect = true
+        };
+        if (dlg.ShowDialog() == true && dlg.FileNames.Length > 0)
+        {
+            await Vm.ImportExternalAssetFilesAsync(dlg.FileNames);
+        }
+    }
+
+    private async void VerifyAndGcAssets_Click(object sender, RoutedEventArgs e)
+    {
+        if (Vm is null) return;
+        await Vm.VerifyAndGcExternalAssetsAsync();
+    }
+
     private void ModToggle_Click(object sender, RoutedEventArgs e)
     {
         if (Vm is null) return;
@@ -56,7 +77,10 @@ public partial class ModsPage : UserControl
         {
             Owner = Window.GetWindow(this)
         };
-        win.ShowDialog();
+        if (win.ShowDialog() == true)
+        {
+            Vm.RefreshModCatalogLocal();
+        }
     }
 
     private void UninstallMod_Click(object sender, RoutedEventArgs e)
@@ -66,7 +90,7 @@ public partial class ModsPage : UserControl
 
         var confirm = MessageBox.Show(
             Window.GetWindow(this),
-            $"确定要移除模组“{mod.Name}”吗？此操作会删除该模组目录及其配置文件。",
+            $"确定要移除模组“{mod.Name}”吗？此操作仅删除模组只读载荷目录，保留外置用户配置与运行数据。",
             "移除模组",
             MessageBoxButton.YesNo,
             MessageBoxImage.Question);
@@ -108,6 +132,11 @@ public partial class ModsPage : UserControl
             {
                 await Vm.InstallFcmodFilesAsync(fcmods);
             }
+            var fcassets = files.Where(f => string.Equals(Path.GetExtension(f), ".fcasset", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (fcassets.Count > 0)
+            {
+                await Vm.ImportExternalAssetFilesAsync(fcassets);
+            }
         }
     }
 
@@ -115,6 +144,8 @@ public partial class ModsPage : UserControl
     {
         if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return false;
         if (e.Data.GetData(DataFormats.FileDrop) is not string[] files) return false;
-        return files.Any(f => string.Equals(Path.GetExtension(f), ".fcmod", StringComparison.OrdinalIgnoreCase));
+        return files.Any(f =>
+            string.Equals(Path.GetExtension(f), ".fcmod", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(Path.GetExtension(f), ".fcasset", StringComparison.OrdinalIgnoreCase));
     }
 }

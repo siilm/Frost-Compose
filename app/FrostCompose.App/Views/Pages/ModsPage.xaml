@@ -30,6 +30,14 @@
                             Style="{StaticResource SubtleButton}"
                             Margin="0,0,6,0"
                             Command="{Binding OpenModsFolderCommand}"/>
+                    <Button Content="校验/清理资产"
+                            Style="{StaticResource SubtleButton}"
+                            Margin="0,0,6,0"
+                            Click="VerifyAndGcAssets_Click"/>
+                    <Button Content="导入资产"
+                            Style="{StaticResource SecondaryButton}"
+                            Margin="0,0,6,0"
+                            Click="ImportAsset_Click"/>
                     <Button Content="刷新"
                             Style="{StaticResource SecondaryButton}"
                             Margin="0,0,10,0"

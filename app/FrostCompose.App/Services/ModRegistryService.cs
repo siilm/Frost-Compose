@@ -30,6 +30,8 @@ public sealed class ModPackageItem
     public string PackageSha256 { get; set; } = "";
     public bool HasGameplayConfig { get; set; }
     public string GameplayConfigSha256 { get; set; } = "";
+    public bool HasSharedAssets { get; set; }
+    public string SharedAssetsSha256 { get; set; } = "";
     public int LoadOrder { get; set; } = -1;
     public bool HasSemanticConflict { get; set; }
     public string DiagnosticSummary { get; set; } = "";
@@ -52,6 +54,9 @@ public sealed class ModPackageItem
     {
         ModLifecycleState.OutdatedMod => "⚠ 版本过旧 (需升级清单)",
         ModLifecycleState.AuditBlocked => "⛔ 清单审计未通过",
+        ModLifecycleState.IncompatibleHost => "⛔ 宿主版本不兼容",
+        ModLifecycleState.ProfileSkipped => "○ 当前运行形态跳过",
+        ModLifecycleState.AssetMissing => "⛔ 缺少或损坏外置资产",
         ModLifecycleState.Yielded => string.IsNullOrWhiteSpace(YieldedToModId) ? "已退让" : $"已退让 ({YieldedToModId})",
         ModLifecycleState.ConflictBlocked => "⛔ 依赖/冲突阻断",
         ModLifecycleState.Failed => "✖ 加载失败",
@@ -69,6 +74,9 @@ public sealed class ModPackageItem
     {
         ModLifecycleState.OutdatedMod => "版本过旧 · 需升级清单格式",
         ModLifecycleState.AuditBlocked => "清单审计未通过",
+        ModLifecycleState.IncompatibleHost => "宿主构建或形态不兼容",
+        ModLifecycleState.ProfileSkipped => "当前运行形态跳过",
+        ModLifecycleState.AssetMissing => "缺少或损坏独立外部资产",
         ModLifecycleState.Yielded => string.IsNullOrWhiteSpace(YieldedToModId) ? "已退让" : $"已退让给 {YieldedToModId}",
         ModLifecycleState.ConflictBlocked => "依赖或冲突阻断",
         ModLifecycleState.Failed => "加载失败",
@@ -82,9 +90,10 @@ public sealed class ModPackageItem
 
     public string StatusTone => LifecycleState switch
     {
-        ModLifecycleState.ConflictBlocked or ModLifecycleState.Failed or ModLifecycleState.AuditBlocked => "error",
+        ModLifecycleState.ConflictBlocked or ModLifecycleState.Failed or ModLifecycleState.AuditBlocked
+            or ModLifecycleState.IncompatibleHost or ModLifecycleState.AssetMissing => "error",
         ModLifecycleState.OutdatedMod => "warning",
-        ModLifecycleState.Yielded => "muted",
+        ModLifecycleState.Yielded or ModLifecycleState.ProfileSkipped => "muted",
         _ when HasSemanticConflict => "warning",
         _ when IsLoaded => "success",
         _ => "muted"
@@ -188,7 +197,10 @@ public sealed class ModRegistryService
 
     public (List<ModPackageItem> Mods, ModResolutionResult Resolution) DiscoverAllModsWithResolution(
         IReadOnlyCollection<LoadedModDto> runtimeLoadedMods,
-        bool forceLaunch = false)
+        bool forceLaunch = false,
+        string runtimeProfile = ModSolveOptions.DefaultRuntimeProfile,
+        string? modDataRoot = null,
+        string? sharedAssetsRoot = null)
     {
         var result = new List<ModPackageItem>();
         var loadedByName = new Dictionary<string, LoadedModDto>(StringComparer.OrdinalIgnoreCase);
@@ -289,7 +301,16 @@ public sealed class ModRegistryService
         }
 
         // 3. Generic 4-in-1 ResourceClaim conflict & topological resolution (zero hardcoded mod IDs)
-        var resolution = ModConflictSolver.Solve(solverInputs, forceLaunch);
+        var solveOpts = new ModSolveOptions
+        {
+            ForceLaunch = forceLaunch,
+            RuntimeProfile = runtimeProfile,
+            CheckExternalAssets = true,
+            SharedAssetsRoot = string.IsNullOrWhiteSpace(sharedAssetsRoot)
+                ? ExternalAssetService.DefaultSharedAssetsRoot
+                : sharedAssetsRoot
+        };
+        var resolution = ModConflictSolver.Solve(solverInputs, solveOpts);
         var resolvedById = resolution.Mods.ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
         var conflictModIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var d in resolution.Diagnostics.Where(d => d.Severity == ConflictSeverity.Conflict))
@@ -313,15 +334,19 @@ public sealed class ModRegistryService
 
             if (item.Manifest is not null && !string.IsNullOrWhiteSpace(item.ModDirectory))
             {
-                var fp = ModAuditService.ComputeModFingerprint(item.ModDirectory, item.Manifest);
+                var fp = ModAuditService.ComputeModFingerprint(item.ModDirectory, item.Manifest, modDataRoot);
                 if (fp.Ok)
                 {
                     item.PackageSha256 = fp.PackageSha256Hex;
                     item.HasGameplayConfig = fp.HasGameplayConfig;
                     item.GameplayConfigSha256 = fp.GameplayConfigSha256Hex;
+                    item.HasSharedAssets = fp.HasSharedAssets;
+                    item.SharedAssetsSha256 = fp.SharedAssetsSha256Hex;
                     st.PackageSha256 = fp.PackageSha256Hex;
                     st.HasGameplayConfig = fp.HasGameplayConfig;
                     st.GameplayConfigSha256 = fp.GameplayConfigSha256Hex;
+                    st.HasSharedAssets = fp.HasSharedAssets;
+                    st.SharedAssetsSha256 = fp.SharedAssetsSha256Hex;
                 }
             }
         }
@@ -411,15 +436,16 @@ public sealed class ModRegistryService
                 planned.Add((entry, dest, norm));
             }
 
-            string configFileName = string.IsNullOrWhiteSpace(manifest.ConfigFile) ? "config.json" : manifest.ConfigFile.Replace('\\', '/').TrimStart('/');
+            // mods/<id>/ is strictly immutable release payload (including defaults/);
+            // user config overrides live under %LOCALAPPDATA%/FrostCompose/moddata/<id>/ and are preserved untouched.
             EvictUiAssembliesUnder(targetDir);
-            foreach (var (entry, dest, relNorm) in planned)
+            if (Directory.Exists(targetDir))
             {
-                if (string.Equals(relNorm, configFileName, StringComparison.OrdinalIgnoreCase) && File.Exists(dest))
-                {
-                    // Preserve user's existing config.json on package upgrade
-                    continue;
-                }
+                Directory.Delete(targetDir, recursive: true);
+            }
+            Directory.CreateDirectory(targetDir);
+            foreach (var (entry, dest, _) in planned)
+            {
                 string? parent = Path.GetDirectoryName(dest);
                 if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                 entry.ExtractToFile(dest, overwrite: true);

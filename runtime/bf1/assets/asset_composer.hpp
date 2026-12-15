@@ -188,7 +188,7 @@ public:
     size_t mutated_count() const;
 
     // Called from frame callback on level change to clear stale addresses.
-    void on_level_changed_engine_thread(const std::string& new_level_name);
+    void invalidate_scene_on_engine_thread();
 
 private:
     struct OriginalWeaponEntry {
@@ -223,7 +223,6 @@ private:
     mutable std::mutex            mu_;
     uint64_t                      next_rule_id_ = 1;
     std::vector<AssetRule>        rules_;
-    std::string                   last_level_name_;
 
     std::unordered_map<uintptr_t, OriginalWeaponEntry> orig_weapon_entries_;
     std::unordered_map<uintptr_t, OriginalPartEntry>   orig_part_entries_;

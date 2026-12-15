@@ -196,8 +196,8 @@ public sealed class LauncherService
     public Task<LauncherExecResult> AttachAsync(string processName, CancellationToken ct = default)
         => RunLauncherAsync(["attach", "--process", processName, "--dll", RuntimeDllPath], ct);
 
-    public Task<LauncherExecResult> EjectAsync(string processName, CancellationToken ct = default)
-        => RunLauncherAsync(["eject", "--process", processName], ct);
+    public Task<LauncherExecResult> EjectAsync(int pid, string pipeName, CancellationToken ct = default)
+        => RunLauncherAsync(["eject", "--pid", pid.ToString(), "--pipe", @"\\.\pipe\" + pipeName], ct);
 
     public static string DetectGameDirectory(string currentGameExePath = "")
     {

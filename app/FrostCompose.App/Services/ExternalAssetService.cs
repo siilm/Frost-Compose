@@ -1,0 +1,875 @@
+using System.Buffers.Binary;
+using System.IO;
+using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using FrostCompose.ModUI.Contracts;
+using Microsoft.Win32.SafeHandles;
+
+namespace FrostCompose.App.Services;
+
+public sealed class ExternalAssetManifestDto
+{
+    [JsonPropertyName("schema_version")] public int SchemaVersion { get; set; }
+    [JsonPropertyName("format")] public string Format { get; set; } = "";
+    [JsonPropertyName("asset_id")] public string AssetId { get; set; } = "";
+    [JsonPropertyName("version")] public string Version { get; set; } = "";
+    [JsonPropertyName("target_host_build")] public string TargetHostBuild { get; set; } = "";
+    [JsonPropertyName("payload_file")] public string PayloadFile { get; set; } = "";
+    [JsonPropertyName("size")] public ulong Size { get; set; }
+    [JsonPropertyName("sha256")] public string Sha256 { get; set; } = "";
+}
+
+public sealed class ExternalAssetImportResult
+{
+    public bool Ok { get; set; }
+    public bool AlreadyInstalled { get; set; }
+    public ulong PayloadBytesRead { get; set; }
+    public string InstalledDirectory { get; set; } = "";
+    public string PayloadPath { get; set; } = "";
+    public ExternalAssetManifestDto? Manifest { get; set; }
+    public string Error { get; set; } = "";
+}
+
+public enum ExternalAssetVerifyStatus
+{
+    Ok = 0,
+    Missing = 1,
+    IntegrityFailed = 2,
+    InvalidMetadata = 3,
+    IoError = 4
+}
+
+public sealed class ExternalAssetVerifyResult
+{
+    public ExternalAssetVerifyStatus Status { get; set; } = ExternalAssetVerifyStatus.Missing;
+    public bool ReusedTrustRecord { get; set; }
+    public bool Rehashed { get; set; }
+    public bool Tampered { get; set; }
+    public ulong PayloadBytesRead { get; set; }
+    public string InstalledDirectory { get; set; } = "";
+    public string PayloadPath { get; set; } = "";
+    public ExternalAssetManifestDto? Manifest { get; set; }
+    public string Error { get; set; } = "";
+}
+
+public sealed class InstalledExternalAssetSummary
+{
+    public required ExternalAssetManifestDto Manifest { get; init; }
+    public required string InstalledDirectory { get; init; }
+    public required string PayloadPath { get; init; }
+    public bool TrustRecordPresent { get; init; }
+}
+
+public sealed class ExternalAssetGcResult
+{
+    public bool Ok { get; set; }
+    public int RemovedVersions { get; set; }
+    public int RemovedStagingDirs { get; set; }
+    public ulong ReclaimedBytes { get; set; }
+    public List<string> RemovedEntries { get; set; } = [];
+    public string Error { get; set; } = "";
+}
+
+/// <summary>
+/// Independent .fcasset external asset store (shared_assets/&lt;asset_id&gt;/&lt;sha256&gt;/).
+/// Interoperable byte-for-byte with runtime/core/external_asset.cpp (ZIP64 Store, NTFS FileId + USN trust records).
+/// </summary>
+public static class ExternalAssetService
+{
+    private const int StreamChunkBytes = 1024 * 1024;
+    private const long MaxManifestBytes = 256 * 1024;
+    private static readonly Regex Sha256Regex = new(@"\A[0-9a-f]{64}\z", RegexOptions.Compiled);
+    private static readonly Regex SemverRegex = new(@"\A[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\z", RegexOptions.Compiled);
+
+    public static string DefaultSharedAssetsRoot =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FrostCompose", "shared_assets");
+
+    public static bool IsValidSha256Hex(string? hex) => !string.IsNullOrEmpty(hex) && Sha256Regex.IsMatch(hex);
+    public static bool IsValidSemver(string? ver) => !string.IsNullOrEmpty(ver) && SemverRegex.IsMatch(ver.Trim());
+    public static bool IsValidRequiredScope(string? s) => (s ?? "").Trim().ToLowerInvariant() is "both" or "server_only" or "client_only" or "optional";
+    public static bool IsValidSyncPolicy(string? p) => (p ?? "").Trim().ToLowerInvariant() is "shared" or "host_only" or "local_only";
+
+    private static bool HasReparsePoint(string path)
+    {
+        try
+        {
+            if (!File.Exists(path) && !Directory.Exists(path)) return false;
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch { return false; }
+    }
+
+    private sealed class TrustRecordDto
+    {
+        [JsonPropertyName("schema_version")] public int SchemaVersion { get; set; } = 1;
+        [JsonPropertyName("asset_id")] public string AssetId { get; set; } = "";
+        [JsonPropertyName("version")] public string Version { get; set; } = "";
+        [JsonPropertyName("target_host_build")] public string TargetHostBuild { get; set; } = "";
+        [JsonPropertyName("payload_file")] public string PayloadFile { get; set; } = "";
+        [JsonPropertyName("size")] public ulong Size { get; set; }
+        [JsonPropertyName("sha256")] public string Sha256 { get; set; } = "";
+        [JsonPropertyName("volume_serial")] public string VolumeSerial { get; set; } = "0";
+        [JsonPropertyName("file_id_hex")] public string FileIdHex { get; set; } = "";
+        [JsonPropertyName("last_write_ft")] public string LastWriteFt { get; set; } = "0";
+        [JsonPropertyName("usn_available")] public bool UsnAvailable { get; set; }
+        [JsonPropertyName("usn")] public string Usn { get; set; } = "0";
+        [JsonPropertyName("record_sha256")] public string RecordSha256 { get; set; } = "";
+    }
+
+    private readonly record struct FileIdentitySnapshot(
+        bool Ok,
+        ulong VolumeSerial,
+        string FileIdHex,
+        ulong FileSize,
+        ulong LastWriteFt,
+        bool UsnAvailable,
+        long Usn);
+
+    #region Win32 FileIdInfo + FSCTL_READ_FILE_USN_DATA
+    private const uint FILE_READ_ATTRIBUTES = 0x0080;
+    private const uint SYNCHRONIZE = 0x00100000;
+    private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+    private const uint FSCTL_READ_FILE_USN_DATA = 0x000900EB;
+    private const int FileIdInfoClass = 18;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME_WIN
+    {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BY_HANDLE_FILE_INFORMATION
+    {
+        public uint dwFileAttributes;
+        public FILETIME_WIN ftCreationTime;
+        public FILETIME_WIN ftLastAccessTime;
+        public FILETIME_WIN ftLastWriteTime;
+        public uint dwVolumeSerialNumber;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint nNumberOfLinks;
+        public uint nFileIndexHigh;
+        public uint nFileIndexLow;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILE_ID_INFO
+    {
+        public ulong VolumeSerialNumber;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+        public byte[] FileId;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(
+        SafeFileHandle hFile,
+        out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(
+        SafeFileHandle hFile,
+        int fileInformationClass,
+        IntPtr lpFileInformation,
+        uint dwBufferSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(
+        SafeFileHandle hDevice,
+        uint dwIoControlCode,
+        IntPtr lpInBuffer,
+        uint nInBufferSize,
+        byte[] lpOutBuffer,
+        uint nOutBufferSize,
+        out uint lpBytesReturned,
+        IntPtr lpOverlapped);
+
+    private static FileIdentitySnapshot CaptureFileIdentity(string filePath)
+    {
+        if (HasReparsePoint(filePath)) return default;
+        using var handle = CreateFileW(
+            filePath,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            0x00000007, // READ | WRITE | DELETE
+            IntPtr.Zero,
+            3, // OPEN_EXISTING
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero);
+        if (handle.IsInvalid) return default;
+
+        if (!GetFileInformationByHandle(handle, out var bhfi)) return default;
+        if ((bhfi.dwFileAttributes & (uint)FileAttributes.ReparsePoint) != 0 ||
+            (bhfi.dwFileAttributes & (uint)FileAttributes.Directory) != 0)
+            return default;
+
+        ulong fileSize = ((ulong)bhfi.nFileSizeHigh << 32) | bhfi.nFileSizeLow;
+        ulong lastWriteFt = ((ulong)bhfi.ftLastWriteTime.dwHighDateTime << 32) | bhfi.ftLastWriteTime.dwLowDateTime;
+
+        ulong volumeSerial;
+        string fileIdHex;
+        IntPtr mem = Marshal.AllocHGlobal(24);
+        try
+        {
+            if (GetFileInformationByHandleEx(handle, FileIdInfoClass, mem, 24))
+            {
+                volumeSerial = (ulong)Marshal.ReadInt64(mem, 0);
+                byte[] idBytes = new byte[16];
+                Marshal.Copy(mem + 8, idBytes, 0, 16);
+                fileIdHex = Convert.ToHexString(idBytes).ToLowerInvariant();
+            }
+            else
+            {
+                volumeSerial = bhfi.dwVolumeSerialNumber;
+                byte[] fallback = new byte[16];
+                BinaryPrimitives.WriteUInt32LittleEndian(fallback.AsSpan(0, 4), bhfi.nFileIndexLow);
+                BinaryPrimitives.WriteUInt32LittleEndian(fallback.AsSpan(4, 4), bhfi.nFileIndexHigh);
+                fileIdHex = Convert.ToHexString(fallback).ToLowerInvariant();
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(mem);
+        }
+
+        bool usnAvailable = false;
+        long usn = 0;
+        byte[] usnBuf = new byte[4096];
+        if (DeviceIoControl(handle, FSCTL_READ_FILE_USN_DATA, IntPtr.Zero, 0, usnBuf, (uint)usnBuf.Length, out uint bytesRet, IntPtr.Zero) &&
+            bytesRet >= 60)
+        {
+            ushort major = BinaryPrimitives.ReadUInt16LittleEndian(usnBuf.AsSpan(4, 2));
+            if (major == 2)
+            {
+                usn = BinaryPrimitives.ReadInt64LittleEndian(usnBuf.AsSpan(24, 8));
+                usnAvailable = true;
+            }
+            else if (major == 3 && bytesRet >= 76)
+            {
+                usn = BinaryPrimitives.ReadInt64LittleEndian(usnBuf.AsSpan(40, 8));
+                usnAvailable = true;
+            }
+        }
+
+        return new FileIdentitySnapshot(true, volumeSerial, fileIdHex, fileSize, lastWriteFt, usnAvailable, usn);
+    }
+    #endregion
+
+    private static string ComputeTrustDigest(TrustRecordDto tr)
+    {
+        string payload = $"fcasset-trust-v1|{tr.AssetId}|{tr.Version}|{tr.TargetHostBuild}|{tr.PayloadFile}|{tr.Size}|{tr.Sha256}|{tr.VolumeSerial}|{tr.FileIdHex}|{tr.LastWriteFt}|{(tr.UsnAvailable ? 1 : 0)}|{tr.Usn}";
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))).ToLowerInvariant();
+    }
+
+    private static bool TryValidateManifest(ExternalAssetManifestDto? m, out string error)
+    {
+        error = "";
+        if (m is null) { error = "missing fcasset.json"; return false; }
+        if (m.SchemaVersion != 1) { error = "fcasset.json requires schema_version=1"; return false; }
+        if (m.Format != "fcasset") { error = "fcasset.json requires format=\"fcasset\""; return false; }
+        m.AssetId = (m.AssetId ?? "").Trim().ToLowerInvariant();
+        m.Sha256 = (m.Sha256 ?? "").Trim().ToLowerInvariant();
+        if (!ModStateService.IsValidToken(m.AssetId)) { error = "invalid asset_id"; return false; }
+        if (!IsValidSemver(m.Version)) { error = "invalid version"; return false; }
+        if (!ModStateService.IsValidToken(m.TargetHostBuild)) { error = "invalid target_host_build"; return false; }
+        if (!ModStateService.IsValidToken(m.PayloadFile) ||
+            string.Equals(m.PayloadFile, "fcasset.json", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(m.PayloadFile, "asset.json", StringComparison.OrdinalIgnoreCase))
+        {
+            error = "invalid payload_file";
+            return false;
+        }
+        if (m.Size == 0) { error = "size must be > 0"; return false; }
+        if (!IsValidSha256Hex(m.Sha256)) { error = "invalid sha256"; return false; }
+        return true;
+    }
+
+    private static long _tmpSeq;
+
+    private static void WriteTextAtomic(string targetPath, string content)
+    {
+        string dir = Path.GetDirectoryName(targetPath)!;
+        long seq = Interlocked.Increment(ref _tmpSeq);
+        string tmp = Path.Combine(dir, $"{Path.GetFileName(targetPath)}.tmp.{Environment.ProcessId}.{Environment.CurrentManagedThreadId}.{seq}");
+        try
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(content);
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(true);
+            }
+            File.Move(tmp, targetPath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
+    }
+
+    private static bool WriteTrustRecord(string dir, ExternalAssetManifestDto m)
+    {
+        string payloadPath = Path.Combine(dir, m.PayloadFile);
+        var id = CaptureFileIdentity(payloadPath);
+        if (!id.Ok || id.FileSize != m.Size) return false;
+        var tr = new TrustRecordDto
+        {
+            SchemaVersion = 1,
+            AssetId = m.AssetId,
+            Version = m.Version,
+            TargetHostBuild = m.TargetHostBuild,
+            PayloadFile = m.PayloadFile,
+            Size = m.Size,
+            Sha256 = m.Sha256,
+            VolumeSerial = id.VolumeSerial.ToString(),
+            FileIdHex = id.FileIdHex,
+            LastWriteFt = id.LastWriteFt.ToString(),
+            UsnAvailable = id.UsnAvailable,
+            Usn = id.Usn.ToString()
+        };
+        tr.RecordSha256 = ComputeTrustDigest(tr);
+        WriteTextAtomic(Path.Combine(dir, ".fcasset_trust.json"), JsonSerializer.Serialize(tr) + "\n");
+        return true;
+    }
+
+    public static ExternalAssetImportResult ImportArchive(
+        string archivePath,
+        string sharedAssetsRoot,
+        string? expectedAssetId = null,
+        string? expectedSha256 = null,
+        ulong expectedSize = 0,
+        string? expectedHostBuild = null,
+        ulong abortAfterBytes = 0)
+    {
+        var result = new ExternalAssetImportResult();
+        if (string.IsNullOrWhiteSpace(sharedAssetsRoot) || HasReparsePoint(sharedAssetsRoot))
+        {
+            result.Error = "invalid shared_assets root";
+            return result;
+        }
+        if (HasReparsePoint(archivePath) || !File.Exists(archivePath))
+        {
+            result.Error = "archive missing or is a reparse point";
+            return result;
+        }
+
+        string stageDir = "";
+        try
+        {
+            using var arcStream = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read, StreamChunkBytes, FileOptions.SequentialScan);
+            using var zip = new ZipArchive(arcStream, ZipArchiveMode.Read, leaveOpen: false);
+            if (zip.Entries.Count != 2)
+            {
+                result.Error = ".fcasset must contain exactly fcasset.json and one payload file";
+                return result;
+            }
+
+            var manifestEntry = zip.Entries.FirstOrDefault(e => string.Equals(e.FullName, "fcasset.json", StringComparison.OrdinalIgnoreCase));
+            if (manifestEntry is null || manifestEntry.Length <= 0 || manifestEntry.Length > MaxManifestBytes)
+            {
+                result.Error = "missing or oversized fcasset.json";
+                return result;
+            }
+
+            ExternalAssetManifestDto? manifest;
+            using (var ms = manifestEntry.Open())
+            {
+                manifest = JsonSerializer.Deserialize<ExternalAssetManifestDto>(ms);
+            }
+            if (!TryValidateManifest(manifest, out string valErr) || manifest is null)
+            {
+                result.Error = valErr;
+                return result;
+            }
+            var validManifest = manifest;
+
+            if (!string.IsNullOrWhiteSpace(expectedAssetId) && !string.Equals(expectedAssetId.Trim(), validManifest.AssetId, StringComparison.OrdinalIgnoreCase))
+            {
+                result.Error = "asset_id mismatch";
+                return result;
+            }
+            if (!string.IsNullOrWhiteSpace(expectedSha256) && !string.Equals(expectedSha256.Trim(), validManifest.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                result.Error = "sha256 mismatch";
+                return result;
+            }
+            if (expectedSize > 0 && expectedSize != validManifest.Size)
+            {
+                result.Error = "size mismatch";
+                return result;
+            }
+            if (!string.IsNullOrWhiteSpace(expectedHostBuild) && !string.Equals(expectedHostBuild.Trim(), validManifest.TargetHostBuild, StringComparison.Ordinal))
+            {
+                result.Error = "target_host_build mismatch";
+                return result;
+            }
+
+            var payloadEntry = zip.Entries.FirstOrDefault(e => e != manifestEntry && e.FullName == validManifest.PayloadFile);
+            if (payloadEntry is null)
+            {
+                result.Error = "declared payload_file missing in archive";
+                return result;
+            }
+            if ((ulong)payloadEntry.Length != validManifest.Size)
+            {
+                result.Error = "archive payload size mismatch";
+                return result;
+            }
+
+            string finalParent = Path.Combine(sharedAssetsRoot, validManifest.AssetId);
+            string finalDir = Path.Combine(finalParent, validManifest.Sha256);
+            if (Directory.Exists(finalDir))
+            {
+                var existing = VerifyInstalledAsset(sharedAssetsRoot, validManifest.AssetId, validManifest.Sha256, validManifest.Size, validManifest.TargetHostBuild);
+                if (existing.Status == ExternalAssetVerifyStatus.Ok)
+                {
+                    result.Ok = true;
+                    result.AlreadyInstalled = true;
+                    result.PayloadBytesRead = existing.PayloadBytesRead;
+                    result.InstalledDirectory = finalDir;
+                    result.PayloadPath = existing.PayloadPath;
+                    result.Manifest = validManifest;
+                    return result;
+                }
+                Directory.Delete(finalDir, recursive: true);
+            }
+
+            string stagingRoot = Path.Combine(sharedAssetsRoot, ".staging");
+            Directory.CreateDirectory(stagingRoot);
+            stageDir = Path.Combine(stagingRoot, $"import_{Environment.ProcessId}_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(stageDir);
+
+            string stagedPayload = Path.Combine(stageDir, validManifest.PayloadFile);
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            byte[] buf = new byte[StreamChunkBytes];
+            ulong totalRead = 0;
+
+            using (var src = payloadEntry.Open())
+            using (var dst = new FileStream(stagedPayload, FileMode.Create, FileAccess.Write, FileShare.None, StreamChunkBytes, FileOptions.WriteThrough))
+            {
+                int n;
+                while ((n = src.Read(buf, 0, buf.Length)) > 0)
+                {
+                    totalRead += (ulong)n;
+                    result.PayloadBytesRead = totalRead;
+                    if (abortAfterBytes > 0 && totalRead >= abortAfterBytes)
+                    {
+                        result.Error = "import interrupted before completion";
+                        return result;
+                    }
+                    hasher.AppendData(buf, 0, n);
+                    dst.Write(buf, 0, n);
+                }
+                dst.Flush(true);
+            }
+
+            string actualSha = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+            if (totalRead != validManifest.Size || actualSha != validManifest.Sha256)
+            {
+                Directory.Delete(stageDir, recursive: true);
+                result.Error = $"payload verification failed (expected {validManifest.Sha256}, actual {actualSha})";
+                return result;
+            }
+
+            WriteTextAtomic(Path.Combine(stageDir, "asset.json"), JsonSerializer.Serialize(validManifest) + "\n");
+            Directory.CreateDirectory(finalParent);
+            Directory.Move(stageDir, finalDir);
+            stageDir = "";
+
+            if (!WriteTrustRecord(finalDir, validManifest))
+            {
+                result.Error = "failed writing trust record";
+                return result;
+            }
+
+            result.Ok = true;
+            result.InstalledDirectory = finalDir;
+            result.PayloadPath = Path.Combine(finalDir, validManifest.PayloadFile);
+            result.Manifest = validManifest;
+            return result;
+        }
+        catch (Exception ex)
+        {
+            if (!string.IsNullOrEmpty(stageDir) && Directory.Exists(stageDir) && abortAfterBytes == 0)
+            {
+                try { Directory.Delete(stageDir, recursive: true); } catch { }
+            }
+            result.Error = ex.Message;
+            return result;
+        }
+    }
+
+    public static ExternalAssetVerifyResult VerifyInstalledAsset(
+        string sharedAssetsRoot,
+        string assetId,
+        string expectedSha256,
+        ulong expectedSize = 0,
+        string? expectedHostBuild = null,
+        bool forceRehash = false)
+    {
+        var result = new ExternalAssetVerifyResult();
+        string idNorm = (assetId ?? "").Trim().ToLowerInvariant();
+        string shaNorm = (expectedSha256 ?? "").Trim().ToLowerInvariant();
+        if (!ModStateService.IsValidToken(idNorm) || !IsValidSha256Hex(shaNorm))
+        {
+            result.Status = ExternalAssetVerifyStatus.InvalidMetadata;
+            result.Error = "invalid asset_id or sha256";
+            return result;
+        }
+        if (string.IsNullOrWhiteSpace(sharedAssetsRoot) || HasReparsePoint(sharedAssetsRoot))
+        {
+            result.Status = ExternalAssetVerifyStatus.IoError;
+            result.Error = "invalid shared_assets root";
+            return result;
+        }
+
+        string idDir = Path.Combine(sharedAssetsRoot, idNorm);
+        string verDir = Path.Combine(idDir, shaNorm);
+        if (!Directory.Exists(verDir))
+        {
+            result.Status = ExternalAssetVerifyStatus.Missing;
+            result.Error = $"external asset not installed: {idNorm}@{shaNorm[..12]}";
+            return result;
+        }
+        if (HasReparsePoint(idDir) || HasReparsePoint(verDir))
+        {
+            result.Status = ExternalAssetVerifyStatus.IntegrityFailed;
+            result.Tampered = true;
+            result.Error = "reparse point detected inside shared_assets tree";
+            return result;
+        }
+
+        string manifestPath = Path.Combine(verDir, "asset.json");
+        if (HasReparsePoint(manifestPath) || !File.Exists(manifestPath))
+        {
+            result.Status = ExternalAssetVerifyStatus.InvalidMetadata;
+            result.Error = "missing asset.json";
+            return result;
+        }
+
+        ExternalAssetManifestDto? manifest;
+        try
+        {
+            manifest = JsonSerializer.Deserialize<ExternalAssetManifestDto>(File.ReadAllText(manifestPath, Encoding.UTF8));
+        }
+        catch (Exception ex)
+        {
+            result.Status = ExternalAssetVerifyStatus.InvalidMetadata;
+            result.Error = ex.Message;
+            return result;
+        }
+        if (!TryValidateManifest(manifest, out string valErr) || manifest is null)
+        {
+            result.Status = ExternalAssetVerifyStatus.InvalidMetadata;
+            result.Error = valErr;
+            return result;
+        }
+        var validManifest = manifest;
+        if (validManifest.AssetId != idNorm || validManifest.Sha256 != shaNorm)
+        {
+            result.Status = ExternalAssetVerifyStatus.IntegrityFailed;
+            result.Tampered = true;
+            result.Error = "asset.json identity does not match directory";
+            return result;
+        }
+        if (expectedSize > 0 && validManifest.Size != expectedSize)
+        {
+            result.Status = ExternalAssetVerifyStatus.IntegrityFailed;
+            result.Tampered = true;
+            result.Error = "asset size mismatch";
+            return result;
+        }
+        if (!string.IsNullOrWhiteSpace(expectedHostBuild) && validManifest.TargetHostBuild != expectedHostBuild.Trim())
+        {
+            result.Status = ExternalAssetVerifyStatus.InvalidMetadata;
+            result.Error = "target_host_build mismatch";
+            return result;
+        }
+
+        string payloadPath = Path.Combine(verDir, validManifest.PayloadFile);
+        if (HasReparsePoint(payloadPath) || !File.Exists(payloadPath))
+        {
+            result.Status = ExternalAssetVerifyStatus.Missing;
+            result.Error = "payload file missing";
+            return result;
+        }
+
+        result.InstalledDirectory = verDir;
+        result.PayloadPath = payloadPath;
+        result.Manifest = validManifest;
+
+        if (!forceRehash)
+        {
+            string trustPath = Path.Combine(verDir, ".fcasset_trust.json");
+            if (!HasReparsePoint(trustPath) && File.Exists(trustPath))
+            {
+                try
+                {
+                    var tr = JsonSerializer.Deserialize<TrustRecordDto>(File.ReadAllText(trustPath, Encoding.UTF8));
+                    var cur = CaptureFileIdentity(payloadPath);
+                    if (tr is not null && cur.Ok && cur.UsnAvailable &&
+                        tr.SchemaVersion == 1 &&
+                        tr.RecordSha256.Equals(ComputeTrustDigest(tr), StringComparison.OrdinalIgnoreCase) &&
+                        tr.AssetId == validManifest.AssetId &&
+                        tr.Version == validManifest.Version &&
+                        tr.TargetHostBuild == validManifest.TargetHostBuild &&
+                        tr.PayloadFile == validManifest.PayloadFile &&
+                        tr.Size == validManifest.Size &&
+                        tr.Sha256 == validManifest.Sha256 &&
+                        tr.UsnAvailable &&
+                        tr.VolumeSerial == cur.VolumeSerial.ToString() &&
+                        tr.FileIdHex.Equals(cur.FileIdHex, StringComparison.OrdinalIgnoreCase) &&
+                        tr.Size == cur.FileSize &&
+                        tr.LastWriteFt == cur.LastWriteFt.ToString() &&
+                        tr.Usn == cur.Usn.ToString())
+                    {
+                        result.Status = ExternalAssetVerifyStatus.Ok;
+                        result.ReusedTrustRecord = true;
+                        result.PayloadBytesRead = 0;
+                        return result;
+                    }
+                }
+                catch { /* fall through to full rehash */ }
+            }
+        }
+
+        try
+        {
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            byte[] buf = new byte[StreamChunkBytes];
+            ulong total = 0;
+            using (var fs = new FileStream(payloadPath, FileMode.Open, FileAccess.Read, FileShare.Read, StreamChunkBytes, FileOptions.SequentialScan))
+            {
+                int n;
+                while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                {
+                    hasher.AppendData(buf, 0, n);
+                    total += (ulong)n;
+                }
+            }
+            string actualSha = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+            result.Rehashed = true;
+            result.PayloadBytesRead = total;
+
+            if (total != validManifest.Size || actualSha != validManifest.Sha256)
+            {
+                result.Status = ExternalAssetVerifyStatus.IntegrityFailed;
+                result.Tampered = true;
+                result.Error = "external asset payload tampered or corrupted";
+                return result;
+            }
+
+            WriteTrustRecord(verDir, validManifest);
+            result.Status = ExternalAssetVerifyStatus.Ok;
+            return result;
+        }
+        catch (Exception ex)
+        {
+            result.Status = ExternalAssetVerifyStatus.IoError;
+            result.Error = ex.Message;
+            return result;
+        }
+    }
+
+    public static List<InstalledExternalAssetSummary> ListInstalledAssets(string sharedAssetsRoot)
+    {
+        var list = new List<InstalledExternalAssetSummary>();
+        if (string.IsNullOrWhiteSpace(sharedAssetsRoot) || !Directory.Exists(sharedAssetsRoot)) return list;
+
+        foreach (string idDir in Directory.EnumerateDirectories(sharedAssetsRoot))
+        {
+            string idName = Path.GetFileName(idDir);
+            if (string.IsNullOrEmpty(idName) || idName.StartsWith('.')) continue;
+            foreach (string verDir in Directory.EnumerateDirectories(idDir))
+            {
+                string mp = Path.Combine(verDir, "asset.json");
+                if (!File.Exists(mp)) continue;
+                try
+                {
+                    var m = JsonSerializer.Deserialize<ExternalAssetManifestDto>(File.ReadAllText(mp, Encoding.UTF8));
+                    if (!TryValidateManifest(m, out _)) continue;
+                    list.Add(new InstalledExternalAssetSummary
+                    {
+                        Manifest = m!,
+                        InstalledDirectory = verDir,
+                        PayloadPath = Path.Combine(verDir, m!.PayloadFile),
+                        TrustRecordPresent = File.Exists(Path.Combine(verDir, ".fcasset_trust.json"))
+                    });
+                }
+                catch { }
+            }
+        }
+        return list.OrderBy(a => a.Manifest.AssetId, StringComparer.Ordinal)
+                   .ThenBy(a => a.Manifest.Sha256, StringComparer.Ordinal)
+                   .ToList();
+    }
+
+    public static ExternalAssetGcResult GcUnreferencedAssets(
+        string sharedAssetsRoot,
+        ISet<(string AssetId, string Sha256)> referencedPairs,
+        bool dryRun = false)
+    {
+        var res = new ExternalAssetGcResult();
+        if (string.IsNullOrWhiteSpace(sharedAssetsRoot) || !Directory.Exists(sharedAssetsRoot))
+        {
+            res.Ok = true;
+            return res;
+        }
+        if (HasReparsePoint(sharedAssetsRoot))
+        {
+            res.Error = "shared_assets root is a reparse point";
+            return res;
+        }
+
+        static ulong DirSize(string dir) =>
+            (ulong)Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length);
+
+        try
+        {
+            string stagingRoot = Path.Combine(sharedAssetsRoot, ".staging");
+            if (Directory.Exists(stagingRoot) && !HasReparsePoint(stagingRoot))
+            {
+                foreach (string entry in Directory.EnumerateFileSystemEntries(stagingRoot))
+                {
+                    ulong sz = Directory.Exists(entry) ? DirSize(entry) : (ulong)new FileInfo(entry).Length;
+                    res.RemovedStagingDirs++;
+                    res.ReclaimedBytes += sz;
+                    res.RemovedEntries.Add(".staging/" + Path.GetFileName(entry));
+                    if (!dryRun)
+                    {
+                        if (Directory.Exists(entry)) Directory.Delete(entry, recursive: true);
+                        else File.Delete(entry);
+                    }
+                }
+            }
+
+            foreach (string idDir in Directory.EnumerateDirectories(sharedAssetsRoot))
+            {
+                if (HasReparsePoint(idDir)) continue;
+                string idName = Path.GetFileName(idDir).ToLowerInvariant();
+                if (string.IsNullOrEmpty(idName) || idName.StartsWith('.')) continue;
+
+                int kept = 0;
+                foreach (string verDir in Directory.EnumerateDirectories(idDir))
+                {
+                    if (HasReparsePoint(verDir)) continue;
+                    string shaName = Path.GetFileName(verDir).ToLowerInvariant();
+                    if (referencedPairs.Contains((idName, shaName)))
+                    {
+                        kept++;
+                        continue;
+                    }
+                    ulong sz = DirSize(verDir);
+                    res.RemovedVersions++;
+                    res.ReclaimedBytes += sz;
+                    res.RemovedEntries.Add($"{idName}/{shaName}");
+                    if (!dryRun) Directory.Delete(verDir, recursive: true);
+                }
+                if (kept == 0 && !dryRun)
+                {
+                    try { Directory.Delete(idDir, recursive: false); } catch { }
+                }
+            }
+
+            res.Ok = true;
+            return res;
+        }
+        catch (Exception ex)
+        {
+            res.Error = ex.Message;
+            return res;
+        }
+    }
+
+    public static bool TryComputeSharedAssetsSnapshotHash(
+        IReadOnlyList<ExternalAssetDeclarationDto>? declarations,
+        out bool hasShared,
+        out string sha256Hex)
+    {
+        hasShared = false;
+        sha256Hex = "";
+        if (declarations is null || declarations.Count == 0) return true;
+
+        var shared = declarations
+            .Where(d => string.Equals((d.SyncPolicy ?? "").Trim(), "shared", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(d => (d.AssetId ?? "").Trim().ToLowerInvariant(), StringComparer.Ordinal)
+            .ThenBy(d => (d.Sha256 ?? "").Trim().ToLowerInvariant(), StringComparer.Ordinal)
+            .ToList();
+        if (shared.Count == 0) return true;
+
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] nul = [0];
+        byte[] sizeLe = new byte[8];
+        foreach (var d in shared)
+        {
+            string id = (d.AssetId ?? "").Trim().ToLowerInvariant();
+            string ver = (d.Version ?? "").Trim();
+            string sha = (d.Sha256 ?? "").Trim().ToLowerInvariant();
+            if (!IsValidSha256Hex(sha)) return false;
+
+            byte[] shaBytes = Convert.FromHexString(sha);
+            BinaryPrimitives.WriteUInt64LittleEndian(sizeLe, d.Size);
+
+            hasher.AppendData(Encoding.UTF8.GetBytes(id));
+            hasher.AppendData(nul);
+            hasher.AppendData(Encoding.UTF8.GetBytes(ver));
+            hasher.AppendData(nul);
+            hasher.AppendData(sizeLe);
+            hasher.AppendData(shaBytes);
+        }
+
+        sha256Hex = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+        hasShared = true;
+        return true;
+    }
+
+    public static void CreateArchive(string payloadSourcePath, ExternalAssetManifestDto manifest, string outArchivePath)
+    {
+        manifest.AssetId = manifest.AssetId.Trim().ToLowerInvariant();
+        var fi = new FileInfo(payloadSourcePath);
+        if (manifest.Size == 0) manifest.Size = (ulong)fi.Length;
+        if (string.IsNullOrWhiteSpace(manifest.Sha256))
+        {
+            using var fs = File.OpenRead(payloadSourcePath);
+            manifest.Sha256 = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+        }
+        else
+        {
+            manifest.Sha256 = manifest.Sha256.Trim().ToLowerInvariant();
+        }
+
+        string? parent = Path.GetDirectoryName(outArchivePath);
+        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+
+        using var outFs = new FileStream(outArchivePath, FileMode.Create, FileAccess.Write, FileShare.None, StreamChunkBytes);
+        using var zip = new ZipArchive(outFs, ZipArchiveMode.Create, leaveOpen: false);
+
+        var mfEntry = zip.CreateEntry("fcasset.json", CompressionLevel.NoCompression);
+        using (var w = new StreamWriter(mfEntry.Open(), new UTF8Encoding(false)))
+        {
+            w.Write(JsonSerializer.Serialize(manifest));
+            w.Write('\n');
+        }
+
+        var payloadEntry = zip.CreateEntry(manifest.PayloadFile, CompressionLevel.NoCompression);
+        using var src = new FileStream(payloadSourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, StreamChunkBytes, FileOptions.SequentialScan);
+        using var dst = payloadEntry.Open();
+        src.CopyTo(dst, StreamChunkBytes);
+    }
+}

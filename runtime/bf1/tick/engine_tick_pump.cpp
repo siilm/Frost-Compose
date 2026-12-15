@@ -87,7 +87,8 @@ bool EngineTickPump::init(const fc::pe::ModuleFingerprint& mod,
     tick_source_ = "gameloop_main";
     qpc_freq_ = query_qpc_freq();
     last_tick_qpc_ = static_cast<uint64_t>(query_qpc());
-    last_level_va_ = 0;
+    last_level_va_ = last_world_va_ = 0;
+    sampled_scene_ = false;
     last_dt_ms_ = 0.0f;
     tick_count_.store(0, std::memory_order_release);
     level_transitions_.store(0, std::memory_order_release);
@@ -105,13 +106,12 @@ bool EngineTickPump::init(const fc::pe::ModuleFingerprint& mod,
 
     accepting_ticks_.store(true, std::memory_order_release);
     std::string err;
-    void* tramp = nullptr;
     uint64_t hid = 0;
     if (!inline_hooks_->install(
             kTickHookOwner,
             scan.address,
             reinterpret_cast<void*>(&EngineTickPump::hooked_gameloop_tick),
-            &tramp,
+            &orig_tick_fn_,
             kGameLoopTickPrologue,
             sizeof(kGameLoopTickPrologue),
             0,
@@ -131,7 +131,6 @@ bool EngineTickPump::init(const fc::pe::ModuleFingerprint& mod,
     }
 
     hook_id_ = hid;
-    orig_tick_fn_ = tramp;
     hooked_.store(true, std::memory_order_release);
     synthetic_.store(false, std::memory_order_release);
     active_.store(true, std::memory_order_release);
@@ -164,7 +163,8 @@ bool EngineTickPump::init_synthetic(fc::ipc::EngineCommandQueue* engine_queue,
     tick_source_ = source_label.empty() ? std::string("synthetic_pump") : std::move(source_label);
     qpc_freq_ = query_qpc_freq();
     last_tick_qpc_ = static_cast<uint64_t>(query_qpc());
-    last_level_va_ = 0;
+    last_level_va_ = last_world_va_ = 0;
+    sampled_scene_ = false;
     last_dt_ms_ = 0.0f;
     tick_count_.store(0, std::memory_order_release);
     level_transitions_.store(0, std::memory_order_release);
@@ -259,13 +259,29 @@ void EngineTickPump::shutdown() {
     tick_source_ = "none";
 }
 
-uint64_t EngineTickPump::register_tick_callback(EngineTickCallback fn, void* user_data) {
+uint64_t EngineTickPump::register_tick_callback(EngineTickCallback fn, void* user_data,
+                                                std::shared_ptr<core::CallbackOwner> owner) {
     if (!fn) return 0;
     std::lock_guard<std::mutex> lk(mu_);
     auto slot = std::make_shared<CallbackSlot>();
     slot->id = next_cb_id_++;
     slot->fn = fn;
     slot->user_data = user_data;
+    slot->owner = std::move(owner);
+    const uint64_t id = slot->id;
+    callbacks_.push_back(std::move(slot));
+    return id;
+}
+
+uint64_t EngineTickPump::register_abi_tick_callback(FcTickCallback fn, void* user_data,
+                                                    std::shared_ptr<core::CallbackOwner> owner) {
+    if (!fn) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto slot = std::make_shared<CallbackSlot>();
+    slot->id = next_cb_id_++;
+    slot->abi_fn = fn;
+    slot->user_data = user_data;
+    slot->owner = std::move(owner);
     const uint64_t id = slot->id;
     callbacks_.push_back(std::move(slot));
     return id;
@@ -296,6 +312,32 @@ bool EngineTickPump::unregister_tick_callback(uint64_t callback_id) {
     return true;
 }
 
+void EngineTickPump::remove_owner(const std::shared_ptr<core::CallbackOwner>& owner) {
+    if (!owner) return;
+    std::vector<std::shared_ptr<CallbackSlot>> removed;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = callbacks_.begin(); it != callbacks_.end(); ) {
+            if ((*it)->owner == owner) {
+                removed.push_back(std::move(*it));
+                it = callbacks_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    const DWORD self_tid = GetCurrentThreadId();
+    for (auto& slot : removed) {
+        slot->active.store(false, std::memory_order_release);
+        while (slot->in_flight.load(std::memory_order_acquire) != 0) {
+            if (dispatch_tid_.load(std::memory_order_acquire) == self_tid) {
+                break;
+            }
+            Sleep(1);
+        }
+    }
+}
+
 EngineTickStatus EngineTickPump::get_status() const {
     EngineTickStatus st{};
     st.active = active_.load(std::memory_order_acquire);
@@ -304,6 +346,7 @@ EngineTickStatus EngineTickPump::get_status() const {
     st.tick_count = tick_count_.load(std::memory_order_acquire);
     st.thread_id = last_tick_tid_.load(std::memory_order_acquire);
     st.level_transitions = level_transitions_.load(std::memory_order_acquire);
+    if (!st.active) return st;
     {
         std::lock_guard<std::mutex> lk(mu_);
         st.tick_source = tick_source_;
@@ -329,7 +372,7 @@ uint8_t __fastcall EngineTickPump::hooked_gameloop_tick(void* game_loop_ctx) {
     } guard{self->in_flight_};
 
     using OrigFn = uint8_t(__fastcall*)(void*);
-    auto orig = reinterpret_cast<OrigFn>(self->orig_tick_fn_);
+    auto orig = reinterpret_cast<OrigFn>(std::atomic_ref<void*>(self->orig_tick_fn_).load(std::memory_order_acquire));
     const uint8_t keep_running = orig ? orig(game_loop_ctx) : 0;
 
     if (keep_running != 0 && self->accepting_ticks_.load(std::memory_order_acquire)) {
@@ -361,19 +404,20 @@ void EngineTickPump::dispatch_tick(float dt_sec, bool has_explicit_level, uintpt
     } tid_guard{dispatch_tid_};
 
     bool level_changed = false;
-    uintptr_t cur_level = 0;
+    uintptr_t cur_level = 0, cur_world = 0;
     if (has_explicit_level) {
         cur_level = explicit_level_va;
     } else if (world_ && world_->is_ready()) {
         cur_level = world_->get_client_level();
+        cur_world = world_->get_client_game_world();
     }
 
     std::vector<std::shared_ptr<CallbackSlot>> cbs;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (last_level_va_ != 0 && cur_level != last_level_va_) {
-            level_changed = true;
-        }
+        level_changed = sampled_scene_ && (cur_level != last_level_va_ || cur_world != last_world_va_);
+        last_world_va_ = cur_world;
+        sampled_scene_ = true;
         last_level_va_ = cur_level;
         last_dt_ms_ = dt_sec * 1000.0f;
         cbs = callbacks_;
@@ -389,6 +433,22 @@ void EngineTickPump::dispatch_tick(float dt_sec, bool has_explicit_level, uintpt
         }
     }
 
+    for (const auto& slot : cbs) {
+        if (!accepting_ticks_.load(std::memory_order_acquire)) break;
+        if (!slot->active.load(std::memory_order_acquire)) continue;
+        core::CallbackOwner::Lease lease(slot->owner);
+        if (slot->owner && !lease) continue;
+        slot->in_flight.fetch_add(1, std::memory_order_acq_rel);
+        if (slot->active.load(std::memory_order_acquire)) {
+            if (slot->fn) {
+                slot->fn(dt_sec, level_changed, slot->user_data);
+            } else if (slot->abi_fn) {
+                slot->abi_fn(dt_sec, slot->user_data);
+            }
+        }
+        slot->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
     // Sole consumer drain with bounded task count and time budget.
     if (engine_queue_ && accepting_ticks_.load(std::memory_order_acquire)) {
         engine_queue_->drain(
@@ -398,16 +458,6 @@ void EngineTickPump::dispatch_tick(float dt_sec, bool has_explicit_level, uintpt
     }
 
     tick_count_.fetch_add(1, std::memory_order_acq_rel);
-
-    for (const auto& slot : cbs) {
-        if (!accepting_ticks_.load(std::memory_order_acquire)) break;
-        if (!slot->active.load(std::memory_order_acquire)) continue;
-        slot->in_flight.fetch_add(1, std::memory_order_acq_rel);
-        if (slot->active.load(std::memory_order_acquire) && slot->fn) {
-            slot->fn(dt_sec, level_changed, slot->user_data);
-        }
-        slot->in_flight.fetch_sub(1, std::memory_order_acq_rel);
-    }
 }
 
 } // namespace fc::bf1::tick

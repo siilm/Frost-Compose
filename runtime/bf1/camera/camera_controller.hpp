@@ -2,6 +2,7 @@
 
 #include "bf1/world/world_service.hpp"
 #include "core/inline_hook.hpp"
+#include "core/callback_owner.hpp"
 #include "core/vtable_hook.hpp"
 #include "sdk/fc_sdk.h"
 
@@ -58,13 +59,16 @@ public:
 
     void set_input_suppressed(bool suppressed);
 
-    uint64_t register_frame_callback(FcFrameCallback fn, void* user_data);
+    uint64_t register_frame_callback(FcFrameCallback fn, void* user_data,
+                                     std::shared_ptr<core::CallbackOwner> owner = {});
+    void remove_owner(const std::shared_ptr<core::CallbackOwner>& owner);
     bool unregister_frame_callback(uint64_t callback_id);
 
     HWND get_game_window() const { return find_game_window(); }
 
 private:
     struct FrameCallbackSlot {
+        std::shared_ptr<core::CallbackOwner> owner;
         uint64_t              id = 0;
         FcFrameCallback       fn = nullptr;
         void*                 user_data = nullptr;
@@ -76,6 +80,7 @@ private:
     static void __fastcall hooked_render_view_copy(void* dst_rv, void* src_rv);
     static LRESULT CALLBACK hooked_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 
+    void detach_renderer();
     void on_render_frame(void* game_renderer);
     void on_render_view_copy(void* dst_rv, void* src_rv);
 
@@ -91,7 +96,7 @@ private:
     const fc::bf1::world::WorldService* world_ = nullptr;
     fc::core::InlineHookManager*        inline_hooks_ = nullptr;
     fc::hook::VTableHook                render_hook_;
-    uint64_t                            rv_copy_hook_id_ = 0;
+    std::atomic<uint64_t>               rv_copy_hook_id_{0};
     void*                               rv_copy_trampoline_ = nullptr;
     std::atomic<uint32_t>               rv_copy_in_flight_{0};
     std::atomic<uint32_t>               dispatch_tid_{0};

@@ -23,10 +23,11 @@
 典型目录布局如下：
 
 ```text
-my-mod.fcmod (或 mods/my-mod/)
-├── mod.json                             # 必需：模组清单、能力与冲突契约
-├── my_mod.dll                           # 可选（代码模组必需）：x64 C-ABI 动态库
-├── config.json                          # 可选：用户运行时配置文件（升级安装时自动保留）
+my-mod.fcmod (或只读的 mods/my-mod/)
+├── mod.json                             # 必需：模组清单、宿主适配与冲突契约 (schema_version = 4)
+├── defaults/                            # 可选：只读默认配置（永不运行时写入）
+│   └── config.json
+├── runtime/my_mod.dll                   # 可选（代码模组必需）：x64 C-ABI v4 动态库
 ├── rules/                               # 可选：声明式世界/资产规则（随清单自动加载）
 │   └── world_patches.json
 ├── assets/                              # 可选：原生资产覆盖载荷
@@ -36,7 +37,7 @@ my-mod.fcmod (或 mods/my-mod/)
     └── FrostCompose.Mod.MyMod.UI.deps.json
 ```
 
-> **升级配置保留策略**：若包内包含与 `mod.json` 中 `config_file` 字段（默认为 `config.json`）同路径的默认配置文件，且目标 `mods/<id>/` 下该文件已存在，控制台升级覆盖 `.fcmod` 时会保留用户本地配置。
+> **不可变载荷与外置用户数据**：`mods/<id>/` 全树（包括 `defaults/`）在运行时不可写。用户配置覆盖、日志、缓存与实例工作区统一存储在 `%LOCALAPPDATA%/FrostCompose/moddata/<id>/` 下；升级或卸载模组默认保留用户外置数据。大体积外部资产通过 `.fcasset` 独立安装到 `%LOCALAPPDATA%/FrostCompose/shared_assets/<asset_id>/<sha256>/`。
 
 ---
 
@@ -48,7 +49,11 @@ my-mod.fcmod (或 mods/my-mod/)
 
 | 字段 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `schema_version` | `int` | 建议 | `1` | v2 规范请设为 `2`。 |
+| `schema_version` | `int` | **是** | `1` | 必须为 `4`（详见 [`docs/dev/manifest-v2.md`](./dev/manifest-v2.md)）。 |
+| `target_host_build` | `string` | **是** | `""` | 目标游戏构建号（如 `"5161504"`）。 |
+| `target_host_profiles` | `string[]` | 原生模组必填 | `null` | 原生模组必须声明兼容的宿主标识（如 `["bf1_no_drm_5161504"]`）。 |
+| `runtime_profiles` | `string[]` | 否 | `["standard"]` | 支持的运行形态（`"standard"`、`"server"`）。 |
+| `network` | `NetworkManifest` | **是** | `null` | 联机分类与 `sync_config`/`sync_fields` 声明。 |
 | `id` | `string` | **是** | — | 模组唯一标识符（禁止路径非法字符如 `..`、`/`、`\` 等），需与 `mods/<id>/` 一致。 |
 | `name` | `string` | **是** | — | 控制台展示名称。 |
 | `version` | `string` | **是** | `"1.0.0"` | SemVer 版本号（如 `"0.3.5"`、`1.2.0-beta.1`）。 |
@@ -65,7 +70,8 @@ my-mod.fcmod (或 mods/my-mod/)
 | `conflicts` | `Constraint[]` | 否 | `null` | 显式声明互斥模组（无有效豁免时为物理冲突阻断）。 |
 | `compatible_with` | `Waiver[]` | 否 | `null` | 单边兼容豁免：`cooperate`（协同共存）或 `yield`（自动退让，自身不加载）。 |
 | `load_after` | `string[]` | 否 | `null` | 软加载顺序：当目标模组同时启用时，保证本模组在其之后初始化。 |
-| `config_file` | `string` | 否 | `"config.json"` | 配置文件相对路径（用于 Tier-1 Schema 与 `.fcmod` 升级保留）。 |
+| `config_file` | `string` | 否 | `""` | 只读默认配置文件相对路径（如 `"defaults/config.json"`，绝不写入该路径）。 |
+| `external_assets` | `ExternalAsset[]` | 否 | `null` | 依赖的独立 `.fcasset` 外部资产声明列表。 |
 | `config_schema` | `Section[]` | 否 | `null` | Tier-1 零代码表单配置声明。 |
 | `ui_assembly` | `string` | 否 | `""` | Tier-2 自定义 WPF 插件 DLL 相对路径。 |
 | `ui_type` | `string` | 否 | `""` | Tier-2 `IModConfigProvider` 实现类的完整类型名（留空则自动扫描导出类型）。 |
@@ -79,26 +85,33 @@ my-mod.fcmod (或 mods/my-mod/)
 | `lease` / `FC_ACCESS_LEASE` | 运行时动态租约（例如自由视角接管焦点栈） | 静态允许共存；运行时后占领者需协调或等待释放。 |
 | `replace` / `FC_ACCESS_REPLACE` | 独占替换（例如接管完整离线宿主、独占 inline hook） | 无 `compatible_with` 豁免时产生冲突：若来自纯 `cap:*` 语义声明，桌面端允许用户勾选 **「强制启动」**；若涉及物理 Hook / 资源竞争或 `fc_mod_init()` 失败，则 fail-closed 自动回滚。 |
 
-### 3.3 示例 `mod.json` v2
+### 3.3 示例 `mod.json` v4
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 4,
   "id": "fc-my-cam",
   "name": "My Camera Tool",
   "version": "1.0.0",
   "author": "Author",
   "description": "使用自由视角租约与只读遥测的示例模组",
-  "runtime_dll": "fc_mod_my_cam.dll",
+  "target_host_build": "5161504",
+  "target_host_profiles": ["bf1_no_drm_5161504"],
+  "runtime_profiles": ["standard"],
+  "runtime_dll": "runtime/fc_mod_my_cam.dll",
   "load_stage": "runtime",
   "priority": 10,
   "enabled_by_default": false,
+  "network": {
+    "side": "client_only",
+    "scope": "client_tool",
+    "sync_config": false
+  },
   "capabilities": [
     { "name": "bf1.camera", "mode": "lease", "note": "启用自由视角时动态租用相机控制权" },
     { "name": "bf1.world.telemetry", "mode": "observe", "note": "读取本地玩家坐标" }
   ],
-  "load_after": ["fcbase_offline-basic"],
-  "config_file": "config.json",
+  "config_file": "defaults/config.json",
   "config_schema": [
     {
       "id": "general",
@@ -114,7 +127,7 @@ my-mod.fcmod (或 mods/my-mod/)
 
 ---
 
-## 4. 原生 C11 SDK (`runtime/sdk/fc_sdk.h` v2)
+## 4. 原生 C11 SDK (`runtime/sdk/fc_sdk.h` v4)
 
 ### 4.1 必须导出的入口函数
 
@@ -131,8 +144,8 @@ FC_MOD_EXPORT void fc_mod_shutdown(void);
 
 ```c
 if (!host) return FC_ERR_INVALID_ARG;
-if (host->abi_version < FC_SDK_ABI_VERSION_1) return FC_ERR_ABI_MISMATCH;
-if (host->abi_version >= 2u && host->struct_size < sizeof(FcHostApi)) {
+if (host->abi_version != FC_SDK_ABI_VERSION) return FC_ERR_ABI_MISMATCH;
+if (host->struct_size < sizeof(FcHostApi)) {
     return FC_ERR_BUFFER_TOO_SMALL;
 }
 ```

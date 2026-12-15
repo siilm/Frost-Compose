@@ -88,6 +88,10 @@ public partial class ModConfigWindow : Window
             _context.Log(res.Ok ? "OK" : "ERR", $"[{_context.ModId}] {res.Message}");
             if (res.Ok)
             {
+                if (_context.IsRuntimeConnected())
+                {
+                    await _context.RefreshConfigSnapshotAsync();
+                }
                 DialogResult = true;
                 Close();
             }

@@ -132,7 +132,10 @@ uint32_t host_is_camera_override_active(void) {
 }
 
 uint64_t host_register_frame_callback(FcFrameCallback fn, void* user_data) {
-    return RuntimeHost::instance().camera_controller().register_frame_callback(fn, user_data);
+    auto& host = RuntimeHost::instance();
+    auto owner = host.callback_owner(reinterpret_cast<const void*>(fn));
+    core::CallbackOwner::Lease lease(owner);
+    return lease ? host.camera_controller().register_frame_callback(fn, user_data, owner) : 0;
 }
 
 FcResult host_unregister_frame_callback(uint64_t callback_id) {
@@ -239,13 +242,18 @@ FcResult host_register_ipc_handler(
     if (!mod_id || !*mod_id || !method_name || !*method_name || !cb) {
         return FC_ERR_INVALID_ARG;
     }
+    auto owner = RuntimeHost::instance().callback_owner(reinterpret_cast<const void*>(cb));
+    core::CallbackOwner::Lease lease(owner);
+    if (!lease) return FC_ERR_NOT_INITIALIZED;
     const std::string method_copy(method_name);
     const bool ok = RuntimeHost::instance().ipc_server().register_mod_method(
         mod_id,
         method_copy,
-        [cb, user_data, method_copy](const std::string& params_json,
+        [cb, user_data, method_copy, owner](const std::string& params_json,
                                      std::string& out_result_json,
                                      std::string& out_error_msg) -> bool {
+            core::CallbackOwner::Lease call(owner);
+            if (!call) { out_error_msg = "Mod unavailable"; return false; }
             std::vector<char> buf(65536u, '\0');
             size_t out_len = 0;
             FcResult rc = cb(method_copy.c_str(), params_json.c_str(),
@@ -309,6 +317,37 @@ FcResult host_enqueue_engine_task(
     return RuntimeHost::instance().enqueue_engine_task_abi(fn, user_data, wait_for_completion, timeout_ms);
 }
 
+/* ---- C11 ABI v4 Render-Independent Tick, Externalized State & Declared Assets ---- */
+uint64_t host_register_tick_callback(FcTickCallback fn, void* user_data) {
+    return RuntimeHost::instance().register_tick_callback_abi(fn, user_data);
+}
+
+FcResult host_unregister_tick_callback(uint64_t callback_id) {
+    return RuntimeHost::instance().unregister_tick_callback_abi(callback_id);
+}
+
+FcResult host_get_mod_data_dir(
+    const char* mod_id,
+    uint32_t    data_kind,
+    char*       out_path_utf8,
+    size_t      out_cap,
+    size_t*     out_len) {
+    return RuntimeHost::instance().get_mod_data_dir_abi(mod_id, data_kind, out_path_utf8, out_cap, out_len);
+}
+
+FcResult host_resolve_declared_asset_path(
+    const char* mod_id,
+    const char* asset_id,
+    char*       out_path_utf8,
+    size_t      out_cap,
+    size_t*     out_len) {
+    return RuntimeHost::instance().resolve_declared_asset_path_abi(mod_id, asset_id, out_path_utf8, out_cap, out_len);
+}
+
+FcResult host_refresh_mod_config_snapshot(const char* mod_id) {
+    return RuntimeHost::instance().refresh_mod_config_snapshot_abi(mod_id);
+}
+
 int64_t query_qpc_now() {
     LARGE_INTEGER li{};
     QueryPerformanceCounter(&li);
@@ -345,8 +384,9 @@ bool run_on_engine_thread(
     bool                         bind_generation,
     decltype(fn())&              out_value,
     std::string&                 out_err) {
-    auto fut = queue.enqueue(std::forward<Fn>(fn), timeout_ms, bind_generation);
-    if (fut.wait_for(std::chrono::milliseconds(timeout_ms)) != std::future_status::ready) {
+    auto start = std::make_shared<ipc::TaskStart>();
+    auto fut = queue.enqueue(std::forward<Fn>(fn), timeout_ms, bind_generation, {}, start);
+    if (fut.wait_for(std::chrono::milliseconds(timeout_ms)) != std::future_status::ready && start->claim()) {
         out_err = "Engine task timed out waiting for engine tick";
         return false;
     }
@@ -363,9 +403,7 @@ bool run_on_engine_thread(
 } // namespace
 
 RuntimeHost& RuntimeHost::instance() {
-    // Immortal heap singleton: avoids std::terminate (0xC0000409) from joining background std::thread
-    // inside static destructors when host or bootstrapper calls CRT exit(0). Dynamic unload still
-    // invokes on_dll_detach() -> shutdown_internal() cleanly.
+    // Controlled unload runs outside DllMain; process exit needs no worker teardown.
     static RuntimeHost* inst = new RuntimeHost();
     return *inst;
 }
@@ -385,14 +423,7 @@ void RuntimeHost::on_dll_attach(HMODULE self_module) {
     DisableThreadLibraryCalls(self_module);
 
     // Never run heavy initialization inside DllMain loader lock.
-    HANDLE hThread = CreateThread(nullptr, 0, &RuntimeHost::init_thread_proc, this, 0, nullptr);
-    if (hThread) {
-        CloseHandle(hThread);
-    }
-}
-
-void RuntimeHost::on_dll_detach() {
-    shutdown_internal();
+    init_thread_ = CreateThread(nullptr, 0, &RuntimeHost::init_thread_proc, this, 0, nullptr);
 }
 
 DWORD WINAPI RuntimeHost::init_thread_proc(LPVOID param) {
@@ -409,6 +440,11 @@ DWORD WINAPI RuntimeHost::unload_thread_proc(LPVOID param) {
 
     // Brief yield so IPC response for "unload" flushes cleanly to client before stopping pipe.
     Sleep(50);
+    if (self->init_thread_) {
+        if (WaitForSingleObject(self->init_thread_, INFINITE) != WAIT_OBJECT_0) return 1;
+        CloseHandle(self->init_thread_);
+        self->init_thread_ = nullptr;
+    }
     self->shutdown_internal();
     HMODULE mod = self->self_module_;
     if (mod) {
@@ -502,7 +538,7 @@ void RuntimeHost::initialize_worker() {
         if (delay_ms > 0 && delay_ms <= 60000) {
             fc::log::warn("runtime", "Stage 0 test delay active", {{"delay_ms", std::to_string(delay_ms)}});
             Sleep(static_cast<DWORD>(delay_ms));
-            if (shutting_down_.load(std::memory_order_acquire)) return;
+            if (unload_requested_.load(std::memory_order_acquire)) return;
         }
     }
 
@@ -554,12 +590,13 @@ void RuntimeHost::initialize_worker() {
         host_code_verified = !fc::scan::scan_module_exec(fp_copy, host_probe).empty();
     }
 
-    if (shutting_down_.load(std::memory_order_acquire)) {
+    if (unload_requested_.load(std::memory_order_acquire)) {
         return;
     }
 
     if (!host_code_verified) {
         if (is_bf1_offline) {
+            activation_failed_.store(true);
             fc::log::error("runtime", "BF1 host executable signature probe failed; blocking Stage 2 initialization (fail-closed)", {
                 {"instance_id", instance_id_}
             });
@@ -578,7 +615,13 @@ void RuntimeHost::initialize_worker() {
     }
 
     // Stage 2 (early): Load enabled "early" mods before Frostbite engine services initialize.
-    load_manifest_mods_for_stage("early");
+    struct ActivationGuard {
+        RuntimeHost* host;
+        ~ActivationGuard() {
+            if (!host->mods_ready_qpc_.load() && !host->unload_requested_.load()) host->rollback_activation();
+        }
+    } activation{this};
+    if (!load_manifest_mods_for_stage("early")) return;
 
     if (!world_service_.init(fp_copy)) {
         fc::log::error("runtime", "WorldService initialization failed; blocking EngineReady (fail-closed)", {
@@ -593,7 +636,7 @@ void RuntimeHost::initialize_worker() {
     size_t prev_count = 0;
     int stable_hits = 0;
     bool rtti_stabilized = false;
-    for (int attempt = 0; attempt < 150 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
+    for (int attempt = 0; attempt < 150 && !unload_requested_.load(std::memory_order_acquire); ++attempt) {
         uintptr_t ptr_va = 0, head_va = 0;
         size_t cur_count = 0;
         if (fc::bf1::rtti::probe_typeinfo_list_state(fp_copy, ptr_va, head_va, cur_count)) {
@@ -612,7 +655,7 @@ void RuntimeHost::initialize_worker() {
         Sleep(100);
     }
 
-    if (shutting_down_.load(std::memory_order_acquire)) {
+    if (unload_requested_.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -653,7 +696,7 @@ void RuntimeHost::initialize_worker() {
         fp_copy, &inline_hooks_, &world_service_, &ipc_server_.engine_queue());
     bool engine_ready = false;
     if (tick_installed) {
-        for (int attempt = 0; attempt < 300 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
+        for (int attempt = 0; attempt < 300 && !unload_requested_.load(std::memory_order_acquire); ++attempt) {
             if (engine_tick_pump_.tick_count() > 0) {
                 engine_ready = true;
                 break;
@@ -662,8 +705,8 @@ void RuntimeHost::initialize_worker() {
         }
     }
 
-    if (!engine_ready || shutting_down_.load(std::memory_order_acquire)) {
-        if (!shutting_down_.load(std::memory_order_acquire)) {
+    if (!engine_ready || unload_requested_.load(std::memory_order_acquire)) {
+        if (!unload_requested_.load(std::memory_order_acquire)) {
             fc::log::error("runtime", "EngineReady timed out waiting for verified GameLoop tick (fail-closed)", {
                 {"instance_id", instance_id_},
                 {"tick_installed", tick_installed ? "true" : "false"}
@@ -672,6 +715,13 @@ void RuntimeHost::initialize_worker() {
         return;
     }
 
+    uintptr_t current_ptr = 0, current_head = 0;
+    size_t current_count = 0;
+    if (!bf1::rtti::probe_typeinfo_list_state(fp_copy, current_ptr, current_head, current_count) ||
+        current_count < 4096 || ((current_head != prev_head || current_count != prev_count) && !ensure_rtti_catalog(true))) {
+        fc::log::error("runtime", "TypeInfo verification failed at first tick");
+        return;
+    }
     engine_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
     const auto tick_st = engine_tick_pump_.get_status();
     fc::log::info("runtime", "EngineReady (non-render GameLoop tick pump verified)", {
@@ -695,23 +745,21 @@ void RuntimeHost::initialize_worker() {
             }
             self->last_composer_check_ms_.store(now_ms, std::memory_order_release);
 
-            std::unique_lock<std::mutex> lk(self->state_mu_, std::try_to_lock);
-            const fc::bf1::rtti::TypeInfoCatalog* cat =
-                (lk.owns_lock() && !self->rtti_catalog_.types.empty()) ? &self->rtti_catalog_ : nullptr;
-            self->world_composer_.on_level_check_engine_thread(cat);
-            const auto ws = self->world_service_.read_world_status();
-            self->asset_composer_.on_level_changed_engine_thread(ws.level_name);
+            if (level_changed) self->asset_composer_.invalidate_scene_on_engine_thread();
+            std::unique_lock lock(self->state_mu_, std::try_to_lock);
+            const bool ready = lock.owns_lock() && self->mods_ready_qpc_.load() && !self->shutting_down_.load();
+            self->world_composer_.on_level_check_engine_thread(ready ? &self->rtti_catalog_ : nullptr,
+                                                                level_changed, now_ms);
         },
         this);
 
-    // Rules / Runtime Mods -> ModsReady (guarded by runtime_mods_loaded_ so RenderReady changes never re-init).
-    if (!runtime_mods_loaded_.exchange(true, std::memory_order_acq_rel)) {
-        load_manifest_rules_if_present();
+    {
+        if (unload_requested_.load() || !load_manifest_rules_if_present()) return;
         if (mod_headroom.base()) {
             const bool released = mod_headroom.release();
             fc::log::info("runtime", "runtime mod address headroom", {{"released", released ? "true" : "false"}});
         }
-        load_manifest_mods_for_stage("runtime");
+        if (!load_manifest_mods_for_stage("runtime") || unload_requested_.load()) return;
         mods_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
         fc::log::info("runtime", "ModsReady (engine and runtime mods initialized without render dependency)", {
             {"instance_id", instance_id_}
@@ -719,7 +767,7 @@ void RuntimeHost::initialize_worker() {
     }
 
     // Optional RenderReady branch: attach CameraController when GameRenderer becomes available.
-    for (int attempt = 0; attempt < 240 && !shutting_down_.load(std::memory_order_acquire); ++attempt) {
+    for (int attempt = 0; attempt < 240 && !unload_requested_.load(std::memory_order_acquire); ++attempt) {
         if (world_service_.get_game_renderer() != 0 &&
             camera_controller_.init(fp_copy, &world_service_, &inline_hooks_)) {
             render_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
@@ -735,7 +783,28 @@ void RuntimeHost::initialize_worker() {
     }
 }
 
+void RuntimeHost::rollback_activation() {
+    activation_failed_.store(true, std::memory_order_release);
+    fc::log::error("runtime", "Activation failed; rolling back loaded mods and rules");
+    world_composer_.clear_rules();
+    asset_composer_.clear_rules();
+    for (;;) {
+        std::string name;
+        {
+            std::lock_guard lock(mods_mu_);
+            if (loaded_mods_.empty()) break;
+            name = loaded_mods_.back().name;
+        }
+        std::string err;
+        if (!unload_mod(name, err)) {
+            fc::log::error("runtime", "Rollback incomplete; module retained", {{"error", err}});
+            break;
+        }
+    }
+}
+
 std::string RuntimeHost::current_lifecycle_stage() const {
+    if (activation_failed_.load(std::memory_order_acquire)) return "activation_failed";
     if (mods_ready_qpc_.load(std::memory_order_acquire) != 0) return "mods_ready";
     if (engine_ready_qpc_.load(std::memory_order_acquire) != 0) return "engine_ready";
     if (reflection_ready_qpc_.load(std::memory_order_acquire) != 0) return "reflection_ready";
@@ -764,7 +833,7 @@ bool RuntimeHost::ensure_rtti_catalog(bool force_refresh) {
     }
     fc::bf1::rtti::TypeInfoCatalog cat;
     if (!fc::bf1::rtti::discover_and_build_catalog(fp_copy, cat)) {
-        return existing_count > 0;
+        return !force_refresh && existing_count > 0;
     }
     std::lock_guard<std::mutex> lk(state_mu_);
     rtti_probed_ = true;
@@ -814,6 +883,13 @@ void RuntimeHost::init_host_api() {
     host_api_.find_type_field = &host_find_type_field;
     host_api_.get_settings_object = &host_get_settings_object;
     host_api_.enqueue_engine_task = &host_enqueue_engine_task;
+
+    // ABI v4 render-independent tick, externalized state & declared assets
+    host_api_.register_tick_callback = &host_register_tick_callback;
+    host_api_.unregister_tick_callback = &host_unregister_tick_callback;
+    host_api_.get_mod_data_dir = &host_get_mod_data_dir;
+    host_api_.resolve_declared_asset_path = &host_resolve_declared_asset_path;
+    host_api_.refresh_mod_config_snapshot = &host_refresh_mod_config_snapshot;
 }
 
 FcResult RuntimeHost::get_loaded_mods_manifest_abi(
@@ -835,19 +911,24 @@ FcResult RuntimeHost::get_loaded_mods_manifest_abi(
             std::snprintf(rec.version, sizeof(rec.version), "%s", m.version.c_str());
             rec.network_tier = static_cast<uint32_t>(m.network_tier);
             switch (m.state) {
-                case fc::conflict::LifecycleState::Active:          rec.runtime_state = FC_MOD_STATE_ACTIVE; break;
-                case fc::conflict::LifecycleState::Partial:         rec.runtime_state = FC_MOD_STATE_PARTIAL; break;
-                case fc::conflict::LifecycleState::Yielded:         rec.runtime_state = FC_MOD_STATE_YIELDED; break;
-                case fc::conflict::LifecycleState::ConflictBlocked: rec.runtime_state = FC_MOD_STATE_CONFLICT_BLOCKED; break;
-                case fc::conflict::LifecycleState::OutdatedMod:     rec.runtime_state = FC_MOD_STATE_OUTDATED; break;
-                case fc::conflict::LifecycleState::AuditBlocked:    rec.runtime_state = FC_MOD_STATE_AUDIT_BLOCKED; break;
-                default:                                            rec.runtime_state = FC_MOD_STATE_FAILED; break;
+                case fc::conflict::LifecycleState::Active:           rec.runtime_state = FC_MOD_STATE_ACTIVE; break;
+                case fc::conflict::LifecycleState::Partial:          rec.runtime_state = FC_MOD_STATE_PARTIAL; break;
+                case fc::conflict::LifecycleState::Yielded:          rec.runtime_state = FC_MOD_STATE_YIELDED; break;
+                case fc::conflict::LifecycleState::ConflictBlocked:  rec.runtime_state = FC_MOD_STATE_CONFLICT_BLOCKED; break;
+                case fc::conflict::LifecycleState::OutdatedMod:      rec.runtime_state = FC_MOD_STATE_OUTDATED; break;
+                case fc::conflict::LifecycleState::AuditBlocked:     rec.runtime_state = FC_MOD_STATE_AUDIT_BLOCKED; break;
+                case fc::conflict::LifecycleState::IncompatibleHost: rec.runtime_state = FC_MOD_STATE_INCOMPATIBLE_HOST; break;
+                case fc::conflict::LifecycleState::ProfileSkipped:   rec.runtime_state = FC_MOD_STATE_PROFILE_SKIPPED; break;
+                case fc::conflict::LifecycleState::AssetMissing:     rec.runtime_state = FC_MOD_STATE_ASSET_MISSING; break;
+                default:                                             rec.runtime_state = FC_MOD_STATE_FAILED; break;
             }
             const auto fit = manifest_fingerprints_.find(to_lower_ascii(m.id));
             if (fit != manifest_fingerprints_.end() && fit->second.ok) {
                 std::memcpy(rec.package_sha256, fit->second.package_sha256, 32);
                 rec.has_gameplay_config = fit->second.has_gameplay_config ? 1u : 0u;
                 std::memcpy(rec.gameplay_config_sha256, fit->second.gameplay_config_sha256, 32);
+                rec.has_shared_assets = fit->second.has_shared_assets ? 1u : 0u;
+                std::memcpy(rec.shared_assets_sha256, fit->second.shared_assets_sha256, 32);
             }
             records.push_back(rec);
         }
@@ -934,6 +1015,196 @@ FcResult RuntimeHost::get_settings_object_abi(const char* settings_type_name, vo
     return FC_OK;
 }
 
+std::shared_ptr<core::CallbackOwner> RuntimeHost::callback_owner(const void* fn) {
+    if (!fn || unload_requested_.load(std::memory_order_acquire)) return {};
+    MEMORY_BASIC_INFORMATION mem{};
+    if (!VirtualQuery(fn, &mem, sizeof(mem)) || mem.Type != MEM_IMAGE) return {};
+    std::lock_guard lock(mods_mu_);
+    auto it = owners_.find(static_cast<HMODULE>(mem.AllocationBase));
+    return it == owners_.end() ? nullptr : it->second;
+}
+
+void RuntimeHost::retire_callbacks(HMODULE module, const std::shared_ptr<core::CallbackOwner>& owner) {
+    owner->close();
+    {
+        std::lock_guard lock(mods_mu_);
+        owners_.erase(module);
+    }
+    ipc_server_.engine_queue().cancel_owner(owner);
+    owner->wait_idle();
+    // A producer admitted just before close may have finished enqueueing during the wait.
+    ipc_server_.engine_queue().cancel_owner(owner);
+    engine_tick_pump_.remove_owner(owner);
+    camera_controller_.remove_owner(owner);
+}
+
+uint64_t RuntimeHost::register_tick_callback_abi(FcTickCallback fn, void* user_data) {
+    if (!fn) return 0;
+    auto owner = callback_owner(reinterpret_cast<const void*>(fn));
+    core::CallbackOwner::Lease lease(owner);
+    if (!lease) return 0;
+    return engine_tick_pump_.register_abi_tick_callback(fn, user_data, owner);
+}
+
+FcResult RuntimeHost::unregister_tick_callback_abi(uint64_t callback_id) {
+    if (callback_id == 0) return FC_ERR_INVALID_ARG;
+    return engine_tick_pump_.unregister_tick_callback(callback_id) ? FC_OK : FC_ERR_NOT_FOUND;
+}
+
+FcResult RuntimeHost::get_mod_data_dir_abi(
+    const char* mod_id,
+    uint32_t    data_kind,
+    char*       out_path_utf8,
+    size_t      out_cap,
+    size_t*     out_len) {
+    if (!mod_id || !*mod_id) return FC_ERR_INVALID_ARG;
+    if (data_kind > static_cast<uint32_t>(fc::state::ModDataKind::Workspace)) return FC_ERR_INVALID_ARG;
+
+    std::filesystem::path root;
+    std::string inst;
+    {
+        std::lock_guard<std::mutex> lk(mods_mu_);
+        root = moddata_root_;
+    }
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        inst = instance_id_.empty() ? "default" : instance_id_;
+    }
+    std::string err;
+    if (root.empty() && !fc::state::default_moddata_root(root, err)) {
+        return FC_ERR_IO;
+    }
+
+    std::filesystem::path target_dir;
+    if (!fc::state::resolve_mod_data_dir(
+            root, mod_id, static_cast<fc::state::ModDataKind>(data_kind), inst, target_dir, err, true)) {
+        fc::log::warn("modhost", "failed resolving externalized mod data directory", {
+            {"mod_id", mod_id},
+            {"error", err}
+        });
+        return FC_ERR_IO;
+    }
+
+    const std::string utf8 = fc::pe::wide_to_utf8(target_dir.wstring());
+    if (out_len) *out_len = utf8.size();
+    if (!out_path_utf8) return FC_OK;
+    if (out_cap <= utf8.size()) return FC_ERR_BUFFER_TOO_SMALL;
+    std::memcpy(out_path_utf8, utf8.data(), utf8.size());
+    out_path_utf8[utf8.size()] = '\0';
+    return FC_OK;
+}
+
+FcResult RuntimeHost::resolve_declared_asset_path_abi(
+    const char* mod_id,
+    const char* asset_id,
+    char*       out_path_utf8,
+    size_t      out_cap,
+    size_t*     out_len) {
+    if (!mod_id || !*mod_id || !asset_id || !*asset_id) return FC_ERR_INVALID_ARG;
+    ensure_mod_resolution_plan();
+
+    const std::string mod_key = to_lower_ascii(mod_id);
+    const std::string asset_key = to_lower_ascii(asset_id);
+    fc::assets::ExternalAssetDeclaration decl{};
+    bool found_decl = false;
+    std::filesystem::path assets_root;
+    std::string active_host_build;
+    {
+        std::lock_guard<std::mutex> lk(mods_mu_);
+        assets_root = shared_assets_root_;
+        auto it = manifest_records_.find(mod_key);
+        if (it != manifest_records_.end()) {
+            for (const auto& ea : it->second.external_assets) {
+                if (to_lower_ascii(ea.asset_id) == asset_key) {
+                    decl = ea;
+                    found_decl = true;
+                    break;
+                }
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        active_host_build = host_build_.empty() ? fc::conflict::kDefaultHostBuild : host_build_;
+    }
+    if (!found_decl) {
+        return FC_ERR_NOT_FOUND;
+    }
+    std::string err;
+    if (assets_root.empty() && !fc::assets::default_shared_assets_root(assets_root, err)) {
+        return FC_ERR_IO;
+    }
+
+    const auto vr = fc::assets::verify_installed_asset(
+        assets_root, decl.asset_id, decl.sha256, decl.size, active_host_build, false);
+    if (vr.status == fc::assets::AssetVerifyStatus::Missing) {
+        return FC_ERR_NOT_FOUND;
+    }
+    if (vr.status != fc::assets::AssetVerifyStatus::Ok) {
+        fc::log::warn("modhost", "declared external asset verification failed", {
+            {"mod_id", mod_id},
+            {"asset_id", asset_id},
+            {"error", vr.error}
+        });
+        return FC_ERR_INTEGRITY;
+    }
+
+    const std::string utf8 = fc::pe::wide_to_utf8(vr.payload_path.wstring());
+    if (out_len) *out_len = utf8.size();
+    if (!out_path_utf8) return FC_OK;
+    if (out_cap <= utf8.size()) return FC_ERR_BUFFER_TOO_SMALL;
+    std::memcpy(out_path_utf8, utf8.data(), utf8.size());
+    out_path_utf8[utf8.size()] = '\0';
+    return FC_OK;
+}
+
+FcResult RuntimeHost::refresh_mod_config_snapshot_abi(const char* mod_id) {
+    if (!mod_id || !*mod_id) return FC_ERR_INVALID_ARG;
+    ensure_mod_resolution_plan();
+
+    const std::string mod_key = to_lower_ascii(mod_id);
+    fc::conflict::ModManifest manifest{};
+    std::wstring mod_dir;
+    std::filesystem::path data_root;
+    {
+        std::lock_guard<std::mutex> lk(mods_mu_);
+        auto mit = manifest_records_.find(mod_key);
+        auto dit = manifest_dirs_.find(mod_key);
+        if (mit == manifest_records_.end() || dit == manifest_dirs_.end()) {
+            return FC_ERR_NOT_FOUND;
+        }
+        manifest = mit->second;
+        mod_dir = dit->second;
+        data_root = moddata_root_;
+    }
+
+    std::string err;
+    if (data_root.empty() && !fc::state::default_moddata_root(data_root, err)) {
+        return FC_ERR_IO;
+    }
+
+    fc::audit::ModFingerprintResult fp{};
+    if (!fc::audit::compute_mod_fingerprint(mod_dir, manifest, data_root, fp)) {
+        return FC_ERR_IO;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mods_mu_);
+        manifest_fingerprints_[mod_key] = fp;
+        for (auto& st : mod_resolution_.mods) {
+            if (to_lower_ascii(st.id) == mod_key) {
+                st.package_sha256 = fp.package_sha256_hex;
+                st.has_gameplay_config = fp.has_gameplay_config;
+                st.gameplay_config_sha256 = fp.gameplay_config_sha256_hex;
+                st.has_shared_assets = fp.has_shared_assets;
+                st.shared_assets_sha256 = fp.shared_assets_sha256_hex;
+                break;
+            }
+        }
+    }
+    return FC_OK;
+}
+
 FcResult RuntimeHost::enqueue_engine_task_abi(
     FcEngineTaskCallback fn,
     void*                user_data,
@@ -941,21 +1212,26 @@ FcResult RuntimeHost::enqueue_engine_task_abi(
     uint32_t             timeout_ms) {
     if (!fn) return FC_ERR_INVALID_ARG;
     if (!engine_tick_pump_.is_active()) return FC_ERR_NOT_INITIALIZED;
+    if (wait_for_completion && engine_tick_pump_.on_tick_thread()) return FC_ERR_BUSY;
+    auto owner = callback_owner(reinterpret_cast<const void*>(fn));
+    core::CallbackOwner::Lease lease(owner);
+    if (!lease) return FC_ERR_NOT_INITIALIZED;
+    auto start = wait_for_completion ? std::make_shared<ipc::TaskStart>() : nullptr;
     const uint32_t wait_ms = (timeout_ms == 0) ? 3000u : timeout_ms;
     auto fut = ipc_server_.engine_queue().enqueue(
         [fn, user_data]() {
             fn(user_data);
             return true;
         },
-        wait_ms,
-        true);
-    if (wait_for_completion) {
-        if (fut.wait_for(std::chrono::milliseconds(wait_ms)) != std::future_status::ready) {
+        wait_ms, true, owner, start);
+    if (wait_for_completion || fut.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+        if (wait_for_completion && fut.wait_for(std::chrono::milliseconds(wait_ms)) != std::future_status::ready && start->claim()) {
             return FC_ERR_BUSY;
         }
         const auto outcome = fut.get();
         switch (outcome.status) {
             case fc::ipc::EngineTaskStatus::Completed:   return FC_OK;
+            case fc::ipc::EngineTaskStatus::Failed:      return FC_ERR_INTERNAL;
             case fc::ipc::EngineTaskStatus::TimedOut:
             case fc::ipc::EngineTaskStatus::QueueFull:   return FC_ERR_BUSY;
             case fc::ipc::EngineTaskStatus::Invalidated:
@@ -1033,10 +1309,23 @@ bool RuntimeHost::load_mod(
         return false;
     }
 
-    const FcResult res = init_fn(&host_api_);
+    auto owner = std::make_shared<core::CallbackOwner>();
+    bool registered;
+    {
+        std::lock_guard lock(mods_mu_);
+        registered = owners_.emplace(hMod, owner).second;
+    }
+    if (!registered) {
+        FreeLibrary(hMod);
+        out_err = "Module is already initializing";
+        return false;
+    }
+    FcResult res = FC_ERR_INTERNAL;
+    try { res = init_fn(&host_api_); }
+    catch (...) { fc::log::error("modhost", "Mod initialization threw"); }
     if (out_init_rc) *out_init_rc = res;
     if (res != FC_OK) {
-        // Automatic startup-barrier rollback: release all hooks, IPC handlers & resources claimed during failed init
+        retire_callbacks(hMod, owner);
         ipc_server_.unregister_all_mod_methods(effective_id);
         resource_registry_.rollback_mod(effective_id);
         FreeLibrary(hMod);
@@ -1052,7 +1341,7 @@ bool RuntimeHost::load_mod(
 
     {
         std::lock_guard<std::mutex> lk(mods_mu_);
-        loaded_mods_.push_back(LoadedMod{mod_name, effective_id, p.wstring(), hMod, shutdown_fn});
+        loaded_mods_.push_back(LoadedMod{mod_name, effective_id, p.wstring(), hMod, shutdown_fn, owner});
     }
 
     out_name = mod_name;
@@ -1078,8 +1367,8 @@ bool RuntimeHost::unload_mod(const std::string& name, std::string& out_err) {
         for (auto it = loaded_mods_.begin(); it != loaded_mods_.end(); ++it) {
             if (to_lower_ascii(it->name) == needle ||
                 to_lower_ascii(fc::pe::wide_to_utf8(it->path)) == needle) {
+                it->closing = true;
                 target = *it;
-                loaded_mods_.erase(it);
                 found = true;
                 break;
             }
@@ -1091,8 +1380,7 @@ bool RuntimeHost::unload_mod(const std::string& name, std::string& out_err) {
         return false;
     }
 
-    // Run fc_mod_shutdown on the engine thread if the engine tick pump is active so no logic tick
-    // callback can be executing concurrently when FreeLibrary unmaps the mod DLL.
+    retire_callbacks(target.handle, target.owner);
     if (target.shutdown_fn) {
         if (engine_tick_pump_.is_active()) {
             bool done = false;
@@ -1100,23 +1388,20 @@ bool RuntimeHost::unload_mod(const std::string& name, std::string& out_err) {
             if (!run_on_engine_thread(
                     ipc_server_.engine_queue(),
                     [fn = target.shutdown_fn]() {
-                        fn();
+                        try { fn(); }
+                        catch (...) { fc::log::error("modhost", "Mod shutdown threw"); }
                         return true;
                     },
                     3000u,
                     false,
                     done,
                     task_err)) {
-                // Re-insert mod entry so FreeLibrary is never called while engine thread may still execute it.
-                {
-                    std::lock_guard<std::mutex> lk(mods_mu_);
-                    loaded_mods_.push_back(target);
-                }
+                // Ownership is closed; keep its position for a retry or reverse-order teardown.
                 out_err = "Failed to run mod shutdown on engine thread: " + task_err;
                 return false;
             }
         } else {
-            target.shutdown_fn();
+            try { target.shutdown_fn(); } catch (...) { fc::log::error("modhost", "Mod shutdown threw"); }
         }
     }
 
@@ -1125,6 +1410,11 @@ bool RuntimeHost::unload_mod(const std::string& name, std::string& out_err) {
     ipc_server_.unregister_all_mod_methods(effective_id);
     resource_registry_.rollback_mod(effective_id);
 
+    remove_manifest_rules(effective_id);
+    {
+        std::lock_guard lock(mods_mu_);
+        std::erase_if(loaded_mods_, [&](auto& m) { return m.handle == target.handle; });
+    }
     if (target.handle) {
         FreeLibrary(target.handle);
     }
@@ -1153,8 +1443,16 @@ void RuntimeHost::ensure_mod_resolution_plan() {
     }
     std::vector<fc::conflict::ModManifest> manifests;
     std::unordered_map<std::string, fc::audit::ModFingerprintResult> fingerprints;
+    std::unordered_map<std::string, fc::conflict::ModManifest> records_by_id;
+    std::unordered_map<std::string, std::wstring> dir_paths;
     std::unordered_map<std::string, std::wstring> dll_paths;
     std::unordered_map<std::string, std::vector<std::wstring>> rule_paths;
+
+    std::filesystem::path data_root;
+    std::filesystem::path assets_root;
+    std::string root_err;
+    fc::state::default_moddata_root(data_root, root_err);
+    fc::assets::default_shared_assets_root(assets_root, root_err);
 
     auto read_text_file = [](const std::filesystem::path& p, std::string& out) -> bool {
         std::ifstream ifs(p, std::ios::binary);
@@ -1210,6 +1508,7 @@ void RuntimeHost::ensure_mod_resolution_plan() {
             }
             const std::string low_id = to_lower_ascii(m.id);
             m.enabled = has_enabled_list ? (enabled_ids.count(low_id) > 0) : m.enabled_by_default;
+            dir_paths[low_id] = dir.wstring();
             if (!m.runtime_dll.empty()) {
                 dll_paths[low_id] = (dir / fc::pe::utf8_to_wide(m.runtime_dll)).wstring();
             }
@@ -1224,9 +1523,10 @@ void RuntimeHost::ensure_mod_resolution_plan() {
                 }
             }
             fc::audit::ModFingerprintResult fp_res{};
-            if (fc::audit::compute_mod_fingerprint(dir.wstring(), m, fp_res)) {
+            if (!data_root.empty() && fc::audit::compute_mod_fingerprint(dir.wstring(), m, data_root, fp_res)) {
                 fingerprints[low_id] = std::move(fp_res);
             }
+            records_by_id[low_id] = m;
             manifests.push_back(std::move(m));
         }
     }
@@ -1237,13 +1537,26 @@ void RuntimeHost::ensure_mod_resolution_plan() {
         force_launch = (fl_buf[0] == L'1' || fl_buf[0] == L't' || fl_buf[0] == L'T');
     }
 
-    auto plan = fc::conflict::solve_mod_graph(manifests, force_launch);
+    fc::conflict::SolveOptions solve_opts{};
+    solve_opts.force_launch = force_launch;
+    {
+        std::lock_guard<std::mutex> slk(state_mu_);
+        solve_opts.host_build = host_build_.empty() ? fc::conflict::kDefaultHostBuild : host_build_;
+        solve_opts.host_profile = host_profile_.empty() ? fc::conflict::kDefaultHostProfile : host_profile_;
+        solve_opts.runtime_profile = runtime_profile_.empty() ? fc::conflict::kDefaultRuntimeProfile : runtime_profile_;
+    }
+    solve_opts.check_external_assets = !assets_root.empty();
+    solve_opts.shared_assets_root = assets_root;
+
+    auto plan = fc::conflict::solve_mod_graph(manifests, solve_opts);
     for (auto& st : plan.mods) {
         const auto fit = fingerprints.find(to_lower_ascii(st.id));
         if (fit != fingerprints.end() && fit->second.ok) {
             st.package_sha256 = fit->second.package_sha256_hex;
             st.has_gameplay_config = fit->second.has_gameplay_config;
             st.gameplay_config_sha256 = fit->second.gameplay_config_sha256_hex;
+            st.has_shared_assets = fit->second.has_shared_assets;
+            st.shared_assets_sha256 = fit->second.shared_assets_sha256_hex;
         }
     }
     resource_registry_.seed_manifests(manifests);
@@ -1278,14 +1591,39 @@ void RuntimeHost::ensure_mod_resolution_plan() {
     }
 
     std::lock_guard<std::mutex> lk(mods_mu_);
+    for (const auto& manifest : manifests) {
+        auto& required = required_by_mod_[to_lower_ascii(manifest.id)];
+        for (const auto& dep : manifest.depends) required.push_back(to_lower_ascii(dep.mod));
+    }
     mod_resolution_ = std::move(plan);
     manifest_fingerprints_ = std::move(fingerprints);
+    manifest_records_ = std::move(records_by_id);
+    manifest_dirs_ = std::move(dir_paths);
     manifest_dll_paths_ = std::move(dll_paths);
     manifest_rule_paths_ = std::move(rule_paths);
+    moddata_root_ = std::move(data_root);
+    shared_assets_root_ = std::move(assets_root);
     mod_plan_resolved_ = true;
 }
 
-void RuntimeHost::load_manifest_rules_if_present() {
+void RuntimeHost::remove_manifest_rules(const std::string& id) {
+    const auto key = to_lower_ascii(id);
+    std::vector<uint64_t> w_ids;
+    std::vector<uint64_t> a_ids;
+    {
+        std::lock_guard<std::mutex> lk(mods_mu_);
+        if (auto ids = world_rule_ids_.extract(key)) {
+            w_ids = std::move(ids.mapped());
+        }
+        if (auto ids = asset_rule_ids_.extract(key)) {
+            a_ids = std::move(ids.mapped());
+        }
+    }
+    for (auto rule : w_ids) world_composer_.remove_rule(rule);
+    for (auto rule : a_ids) asset_composer_.remove_rule(rule);
+}
+
+bool RuntimeHost::load_manifest_rules_if_present() {
     ensure_mod_resolution_plan();
 
     struct RuleJob {
@@ -1297,6 +1635,9 @@ void RuntimeHost::load_manifest_rules_if_present() {
         std::lock_guard<std::mutex> lk(mods_mu_);
         for (const auto& id : mod_resolution_.load_order) {
             const std::string low_id = to_lower_ascii(id);
+            if (std::any_of(mod_resolution_.mods.begin(), mod_resolution_.mods.end(), [&](const auto& m) {
+                    return to_lower_ascii(m.id) == low_id && m.state != conflict::LifecycleState::Active;
+                })) continue;
             auto rit = manifest_rule_paths_.find(low_id);
             if (rit == manifest_rule_paths_.end() || rit->second.empty()) continue;
             jobs.push_back(RuleJob{id, rit->second});
@@ -1338,22 +1679,33 @@ void RuntimeHost::load_manifest_rules_if_present() {
         size_t asset_added = 0;
         for (const auto& file_path : job.files) {
             std::ifstream ifs(std::filesystem::path(file_path), std::ios::binary);
-            if (!ifs) continue;
+            if (!ifs) {
+                fc::log::error("modhost", "Declared rules file missing", {{"id", job.id}});
+                return false;
+            }
             std::ostringstream ss;
             ss << ifs.rdbuf();
             const std::string raw = ss.str();
 
-            std::string w_arr;
-            if (fc::json::extract_raw_param(raw, "world_rules", w_arr)) {
+            std::string w_arr, a_arr;
+            const bool world_rules = fc::json::extract_raw_param(raw, "world_rules", w_arr);
+            const bool asset_rules = fc::json::extract_raw_param(raw, "asset_rules", a_arr);
+            if ((!world_rules && !asset_rules) || (world_rules && !w_arr.starts_with('[')) ||
+                (asset_rules && !a_arr.starts_with('['))) {
+                fc::log::error("modhost", "Invalid declared rules file", {{"id", job.id}});
+                return false;
+            }
+            if (world_rules) {
                 for (const auto& elem : split_json_array(w_arr)) {
                     fc::bf1::factory::WorldRule wr{};
-                    std::string act = "delete";
-                    fc::json::extract_string_param(elem, "action", act);
+                    std::string act;
+                    if (!fc::json::extract_string_param(elem, "action", act)) return false;
                     act = to_lower_ascii(act);
                     if (act == "replace" || act == "replace_mesh") wr.action = fc::bf1::factory::RuleAction::ReplaceMesh;
                     else if (act == "move") wr.action = fc::bf1::factory::RuleAction::Move;
                     else if (act == "disable_collision") wr.action = fc::bf1::factory::RuleAction::DisableCollision;
-                    else wr.action = fc::bf1::factory::RuleAction::Delete;
+                    else if (act == "delete") wr.action = fc::bf1::factory::RuleAction::Delete;
+                    else return false;
 
                     fc::json::extract_string_param(elem, "entity_class", wr.entity_class);
                     if (wr.entity_class.empty()) wr.entity_class = "*";
@@ -1367,18 +1719,21 @@ void RuntimeHost::load_manifest_rules_if_present() {
                     }
                     wr.has_offset = parse_vec3(elem, "offset", wr.offset);
                     wr.has_target_pos = parse_vec3(elem, "target_pos", wr.target_pos);
-                    world_composer_.add_rule(std::move(wr));
+                    const uint64_t rid = world_composer_.add_rule(std::move(wr));
+                    {
+                        std::lock_guard<std::mutex> lk(mods_mu_);
+                        world_rule_ids_[to_lower_ascii(job.id)].push_back(rid);
+                    }
                     ++world_added;
                 }
             }
 
-            std::string a_arr;
-            if (fc::json::extract_raw_param(raw, "asset_rules", a_arr)) {
+            if (asset_rules) {
                 for (const auto& elem : split_json_array(a_arr)) {
                     std::string kind_str = "replace_weapon";
                     fc::json::extract_string_param(elem, "kind", kind_str);
                     fc::bf1::assets::AssetRuleKind kind{};
-                    if (!fc::bf1::assets::AssetComposer::parse_rule_kind(kind_str, kind)) continue;
+                    if (!fc::bf1::assets::AssetComposer::parse_rule_kind(kind_str, kind)) return false;
 
                     fc::bf1::assets::AssetRule ar{};
                     ar.kind = kind;
@@ -1386,13 +1741,17 @@ void RuntimeHost::load_manifest_rules_if_present() {
                     fc::json::extract_string_param(elem, "view", ar.view);
                     if (ar.view.empty()) ar.view = "both";
                     fc::json::extract_string_param(elem, "target", ar.target_mesh);
-                    if (ar.target_mesh.empty()) continue;
+                    if (ar.target_mesh.empty()) return false;
                     double idx_d = -1.0;
                     if (fc::json::extract_double_param(elem, "index", idx_d)) {
                         ar.part_index = static_cast<int32_t>(idx_d);
                     }
                     fc::json::extract_bool_param(elem, "allow_cross_type", ar.allow_cross_type);
-                    asset_composer_.add_rule(std::move(ar));
+                    const uint64_t rid = asset_composer_.add_rule(std::move(ar));
+                    {
+                        std::lock_guard<std::mutex> lk(mods_mu_);
+                        asset_rule_ids_[to_lower_ascii(job.id)].push_back(rid);
+                    }
                     ++asset_added;
                 }
             }
@@ -1405,9 +1764,10 @@ void RuntimeHost::load_manifest_rules_if_present() {
             });
         }
     }
+    return true;
 }
 
-void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) {
+bool RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) {
     ensure_mod_resolution_plan();
 
     const std::string stage_low = to_lower_ascii(target_stage);
@@ -1420,6 +1780,8 @@ void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) 
     std::vector<LoadJob> jobs;
     {
         std::lock_guard<std::mutex> lk(mods_mu_);
+        if (mod_resolution_.has_fatal_errors() ||
+            (mod_resolution_.has_semantic_conflicts() && !mod_resolution_.force_launched)) return false;
         for (const auto& id : mod_resolution_.load_order) {
             const std::string low_id = to_lower_ascii(id);
             const auto* st = static_cast<const fc::conflict::ResolvedModState*>(nullptr);
@@ -1438,6 +1800,7 @@ void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) 
     }
 
     for (const auto& job : jobs) {
+        if (unload_requested_.load()) return false;
         std::string loaded_name;
         std::string err;
         FcResult init_rc = FC_OK;
@@ -1450,20 +1813,36 @@ void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) 
                 {"path", fc::pe::wide_to_utf8(job.dll_path)},
                 {"error", err}
             });
-            std::lock_guard<std::mutex> lk(mods_mu_);
-            for (auto& m : mod_resolution_.mods) {
-                if (to_lower_ascii(m.id) == to_lower_ascii(job.id)) {
-                    if (init_rc == FC_ERR_CONFLICT) {
-                        m.state = fc::conflict::LifecycleState::ConflictBlocked;
-                    } else if (init_rc == FC_ERR_YIELDED) {
-                        m.state = fc::conflict::LifecycleState::Yielded;
-                    } else {
-                        m.state = fc::conflict::LifecycleState::Failed;
+            bool blocks_dependent = false;
+            {
+                std::lock_guard<std::mutex> lk(mods_mu_);
+                for (auto& m : mod_resolution_.mods) {
+                    if (to_lower_ascii(m.id) == to_lower_ascii(job.id)) {
+                        if (init_rc == FC_ERR_CONFLICT) {
+                            m.state = fc::conflict::LifecycleState::ConflictBlocked;
+                        } else if (init_rc == FC_ERR_YIELDED) {
+                            m.state = fc::conflict::LifecycleState::Yielded;
+                        } else {
+                            m.state = fc::conflict::LifecycleState::Failed;
+                        }
+                        m.reason = err;
+                        break;
                     }
-                    m.reason = err;
-                    break;
+                }
+                if (init_rc == FC_ERR_YIELDED) {
+                    const auto yielded = to_lower_ascii(job.id);
+                    for (const auto& id : mod_resolution_.load_order) {
+                        const auto& deps = required_by_mod_[to_lower_ascii(id)];
+                        if (std::find(deps.begin(), deps.end(), yielded) != deps.end()) {
+                            blocks_dependent = true;
+                            break;
+                        }
+                    }
                 }
             }
+            if (init_rc != FC_ERR_YIELDED) return false;
+            remove_manifest_rules(job.id);
+            if (blocks_dependent) return false;
         } else {
             fc::log::info("modhost", "loaded manifest mod (topological order)", {
                 {"id", job.id},
@@ -1485,10 +1864,12 @@ void RuntimeHost::load_manifest_mods_for_stage(const std::string& target_stage) 
         });
     }
 
+    if (!audit_diags.empty()) return false;
     {
         std::lock_guard<std::mutex> lk(mods_mu_);
         mod_stage_completed_ = stage_low;
     }
+    return true;
 }
 
 fc::conflict::ResolutionResult RuntimeHost::build_merged_diagnostics_snapshot() {
@@ -1533,6 +1914,33 @@ void RuntimeHost::register_ipc_methods() {
             stage = mod_stage_completed_;
         }
         out_res = fc::conflict::format_diagnostics_json(snap, stage);
+        return true;
+    });
+
+    ipc_server_.register_method("refresh_mod_config_snapshot", [this](const std::string& params, std::string& out_res, std::string& out_err) {
+        std::string mod_id;
+        if (!fc::json::extract_string_param(params, "mod_id", mod_id) || mod_id.empty()) {
+            out_err = "missing mod_id";
+            return false;
+        }
+        const FcResult rc = refresh_mod_config_snapshot_abi(mod_id.c_str());
+        if (rc != FC_OK) {
+            out_err = "refresh_mod_config_snapshot failed with code " + std::to_string(static_cast<int>(rc));
+            return false;
+        }
+        const auto snap = build_merged_diagnostics_snapshot();
+        std::string gcfg;
+        bool has_gcfg = false;
+        for (const auto& m : snap.mods) {
+            if (to_lower_ascii(m.id) == to_lower_ascii(mod_id)) {
+                has_gcfg = m.has_gameplay_config;
+                gcfg = m.gameplay_config_sha256;
+                break;
+            }
+        }
+        out_res = "{\"ok\":true,\"mod_id\":" + fc::json::quote(mod_id) +
+                  ",\"has_gameplay_config\":" + std::string(has_gcfg ? "true" : "false") +
+                  ",\"gameplay_config_sha256\":" + fc::json::quote(gcfg) + "}";
         return true;
     });
 
@@ -2157,7 +2565,7 @@ void RuntimeHost::register_ipc_methods() {
                         return world_composer_.restore_all_on_engine_thread();
                     },
                     5000u,
-                    false,
+                    true,
                     restored,
                     err)) {
                 return false;
@@ -2236,6 +2644,7 @@ void RuntimeHost::register_ipc_methods() {
         for (size_t i = 0; i < loaded_mods_.size(); ++i) {
             oss << (i == 0 ? "" : ",")
                 << "{\"name\":" << fc::json::quote(loaded_mods_[i].name)
+                << ",\"closing\":" << (loaded_mods_[i].closing ? "true" : "false")
                 << ",\"path\":" << fc::json::quote(fc::pe::wide_to_utf8(loaded_mods_[i].path))
                 << "}";
         }
@@ -2245,6 +2654,7 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("load_mod", [this](const std::string& params, std::string& out_res, std::string& err) {
+        if (!mods_ready_qpc_.load() || unload_requested_.load()) { err = "Mods not ready"; return false; }
         std::string path_utf8;
         if (!fc::json::extract_string_param(params, "path", path_utf8) || path_utf8.empty()) {
             err = "Missing required string param: path";
@@ -2259,6 +2669,7 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("unload_mod", [this](const std::string& params, std::string& out_res, std::string& err) {
+        if (!mods_ready_qpc_.load() || unload_requested_.load()) { err = "Mods not ready"; return false; }
         std::string name;
         if (!fc::json::extract_string_param(params, "name", name) || name.empty()) {
             err = "Missing required string param: name";
@@ -2545,7 +2956,7 @@ void RuntimeHost::register_ipc_methods() {
                     return asset_composer_.restore_all_on_engine_thread();
                 },
                 5000u,
-                false,
+                true,
                 restored,
                 err)) {
             return false;
@@ -2801,8 +3212,11 @@ void RuntimeHost::register_ipc_methods() {
         return settings_service_.inspect_settings_json(rtti_catalog_, name, out_res, err);
     });
 
-    ipc_server_.register_method("unload", [this](const std::string&, std::string& out_res, std::string&) {
-        request_async_unload();
+    ipc_server_.register_method("unload", [this](const std::string&, std::string& out_res, std::string& err) {
+        if (request_async_unload() != FC_OK) {
+            err = "Cannot start controlled unload";
+            return false;
+        }
         out_res = "{\"unloading\":true}";
         return true;
     });
@@ -2817,16 +3231,20 @@ void RuntimeHost::shutdown_internal() {
     ipc_server_.stop();
 
     // 0. Restore any live WorldComposer/AssetComposer mutations on the engine thread while tick pump is active.
-    if (composer_tick_cb_id_ != 0) {
-        engine_tick_pump_.unregister_tick_callback(composer_tick_cb_id_);
-        composer_tick_cb_id_ = 0;
-    }
     if ((world_composer_.mutated_count() > 0 || asset_composer_.mutated_count() > 0) && engine_tick_pump_.is_active()) {
         auto fut = ipc_server_.engine_queue().enqueue([this]() {
             asset_composer_.restore_all_on_engine_thread();
             return world_composer_.restore_all_on_engine_thread();
-        }, 2000u, false);
-        fut.wait_for(std::chrono::seconds(2));
+        }, 2000u, true);
+        if (fut.wait_for(std::chrono::seconds(2)) != std::future_status::ready ||
+            fut.get().status != ipc::EngineTaskStatus::Completed) {
+            fc::log::warn("runtime", "Scene restore did not complete before unload");
+        }
+    }
+
+    if (composer_tick_cb_id_ != 0) {
+        engine_tick_pump_.unregister_tick_callback(composer_tick_cb_id_);
+        composer_tick_cb_id_ = 0;
     }
 
     // 1. Notify all loaded C-ABI mods to clean up callbacks/overrides in reverse load order.
@@ -2841,6 +3259,7 @@ void RuntimeHost::shutdown_internal() {
     for (size_t ri = mods_to_free.size(); ri > 0; --ri) {
         const size_t idx = ri - 1;
         auto& mod = mods_to_free[idx];
+        retire_callbacks(mod.handle, mod.owner);
         bool shutdown_ran = false;
         if (mod.shutdown_fn) {
             if (engine_tick_pump_.is_active()) {
@@ -2849,7 +3268,8 @@ void RuntimeHost::shutdown_internal() {
                 shutdown_ran = run_on_engine_thread(
                     ipc_server_.engine_queue(),
                     [fn = mod.shutdown_fn]() {
-                        fn();
+                        try { fn(); }
+                        catch (...) { fc::log::error("modhost", "Mod shutdown threw"); }
                         return true;
                     },
                     2000u,
@@ -2878,7 +3298,7 @@ void RuntimeHost::shutdown_internal() {
     for (size_t idx : deferred_shutdown_indices) {
         auto& mod = mods_to_free[idx];
         if (mod.shutdown_fn) {
-            mod.shutdown_fn();
+            try { mod.shutdown_fn(); } catch (...) { fc::log::error("modhost", "Mod shutdown threw"); }
         }
         const std::string eid = mod.manifest_id.empty() ? mod.name : mod.manifest_id;
         ipc_server_.unregister_all_mod_methods(eid);
@@ -2914,6 +3334,9 @@ FcResult RuntimeHost::get_runtime_info(FcRuntimeInfo* out_info) {
         return FC_ERR_ABI_MISMATCH;
     }
 
+    const auto tick_st = engine_tick_pump_.get_status();
+    const auto cam_st = camera_controller_.get_status();
+
     std::lock_guard<std::mutex> lk(state_mu_);
     out_info->struct_size = static_cast<uint32_t>(sizeof(FcRuntimeInfo));
     out_info->abi_version = FC_SDK_ABI_VERSION;
@@ -2923,6 +3346,25 @@ FcResult RuntimeHost::get_runtime_info(FcRuntimeInfo* out_info) {
     out_info->module_size = host_fingerprint_.size_of_image;
     out_info->ipc_running = ipc_server_.is_running() ? 1u : 0u;
     std::snprintf(out_info->version, sizeof(out_info->version), "%s", kRuntimeVersion);
+    std::snprintf(out_info->host_build, sizeof(out_info->host_build), "%s",
+                  host_build_.empty() ? fc::conflict::kDefaultHostBuild : host_build_.c_str());
+    std::snprintf(out_info->host_profile, sizeof(out_info->host_profile), "%s",
+                  host_profile_.empty() ? fc::conflict::kDefaultHostProfile : host_profile_.c_str());
+    std::snprintf(out_info->runtime_profile, sizeof(out_info->runtime_profile), "%s",
+                  runtime_profile_.empty() ? fc::conflict::kDefaultRuntimeProfile : runtime_profile_.c_str());
+    std::snprintf(out_info->instance_id, sizeof(out_info->instance_id), "%s", instance_id_.c_str());
+    out_info->render_ready = cam_st.render_hooked ? 1u : 0u;
+    out_info->engine_ready = engine_ready_qpc_.load(std::memory_order_acquire) != 0 ? 1u : 0u;
+    out_info->mods_ready = mods_ready_qpc_.load(std::memory_order_acquire) != 0 ? 1u : 0u;
+    if (!tick_st.active) {
+        out_info->tick_source = static_cast<uint32_t>(FC_TICK_SOURCE_NONE);
+    } else if (tick_st.synthetic) {
+        out_info->tick_source = static_cast<uint32_t>(FC_TICK_SOURCE_SYNTHETIC);
+    } else {
+        out_info->tick_source = static_cast<uint32_t>(FC_TICK_SOURCE_ENGINE);
+    }
+    out_info->pending_engine_tasks = static_cast<uint32_t>(tick_st.queue_stats.pending_count);
+    out_info->reserved0 = 0u;
     return FC_OK;
 }
 
@@ -2932,6 +3374,7 @@ FcResult RuntimeHost::request_async_unload() {
     }
     HANDLE hThread = CreateThread(nullptr, 0, &RuntimeHost::unload_thread_proc, this, 0, nullptr);
     if (!hThread) {
+        unload_requested_.store(false, std::memory_order_release);
         return FC_ERR_INTERNAL;
     }
     CloseHandle(hThread);

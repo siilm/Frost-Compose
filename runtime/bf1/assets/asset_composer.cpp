@@ -952,15 +952,11 @@ size_t AssetComposer::mutated_count() const {
     return orig_weapon_entries_.size() + orig_part_entries_.size() + orig_part_counts_.size();
 }
 
-void AssetComposer::on_level_changed_engine_thread(const std::string& new_level_name) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (new_level_name != last_level_name_) {
-        last_level_name_ = new_level_name;
-        // Entity addresses are invalidated on level reload; drop stale backups.
-        orig_weapon_entries_.clear();
-        orig_part_entries_.clear();
-        orig_part_counts_.clear();
-    }
+void AssetComposer::invalidate_scene_on_engine_thread() {
+    std::lock_guard lock(mu_);
+    orig_weapon_entries_.clear();
+    orig_part_entries_.clear();
+    orig_part_counts_.clear();
 }
 
 std::vector<std::string> AssetComposer::list_registered_superbundles(const std::string& filter) const {

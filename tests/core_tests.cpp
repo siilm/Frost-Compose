@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winioctl.h>
 #include <bcrypt.h>
 
 #include "bf1/assets/asset_composer.hpp"
@@ -12,6 +13,7 @@
 #include "bf1/tick/engine_tick_pump.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
 #include "core/conflict_solver.hpp"
+#include "core/external_asset.hpp"
 #include "core/hook_hub.hpp"
 #include "core/inline_hook.hpp"
 #include "core/startup_headroom.hpp"
@@ -20,6 +22,7 @@
 #include "core/log.hpp"
 #include "core/memory.hpp"
 #include "core/mod_audit.hpp"
+#include "core/mod_state.hpp"
 #include "core/pattern_scanner.hpp"
 #include "core/pe_info.hpp"
 #include "core/resource_registry.hpp"
@@ -563,14 +566,26 @@ void test_conflict_solver_shared_vectors() {
     };
 
     const auto vec_objs = split_array(vectors_arr);
-    EXPECT_TRUE(vec_objs.size() == 14u);
+    EXPECT_TRUE(vec_objs.size() == 22u);
 
     for (const auto& vobj : vec_objs) {
         std::string vname;
         EXPECT_TRUE(fc::json::extract_string_param(vobj, "name", vname));
 
-        bool force_launch = false;
-        fc::json::extract_bool_param(vobj, "force_launch", force_launch);
+        SolveOptions sopts{};
+        fc::json::extract_bool_param(vobj, "force_launch", sopts.force_launch);
+        std::string rp_str;
+        if (fc::json::extract_string_param(vobj, "runtime_profile", rp_str) && !rp_str.empty()) {
+            sopts.runtime_profile = rp_str;
+        }
+        std::string hb_str;
+        if (fc::json::extract_string_param(vobj, "host_build", hb_str) && !hb_str.empty()) {
+            sopts.host_build = hb_str;
+        }
+        std::string hp_str;
+        if (fc::json::extract_string_param(vobj, "host_profile", hp_str) && !hp_str.empty()) {
+            sopts.host_profile = hp_str;
+        }
 
         std::string mods_arr;
         EXPECT_TRUE(fc::json::extract_raw_param(vobj, "mods", mods_arr));
@@ -581,7 +596,7 @@ void test_conflict_solver_shared_vectors() {
             manifests.push_back(std::move(m));
         }
 
-        const auto res = solve_mod_graph(manifests, force_launch);
+        const auto res = solve_mod_graph(manifests, sopts);
 
         std::string exp_obj;
         EXPECT_TRUE(fc::json::extract_raw_param(vobj, "expect", exp_obj));
@@ -831,16 +846,18 @@ void test_declarative_rules_extraction_and_conflict() {
     ModManifest a{};
     a.schema_version = kRequiredManifestSchemaVersion;
     a.id = "rule-mod-a";
+    a.target_host_build = kDefaultHostBuild;
     a.enabled = true;
-    a.network = {true, "both", "gameplay_shared", false};
+    a.network = {true, "both", "gameplay_shared", false, {}};
     EXPECT_TRUE(extract_rule_claims_from_json(rule_json_a, a.capabilities));
     EXPECT_TRUE(a.capabilities.size() == 3u);
 
     ModManifest b{};
     b.schema_version = kRequiredManifestSchemaVersion;
     b.id = "rule-mod-b";
+    b.target_host_build = kDefaultHostBuild;
     b.enabled = true;
-    b.network = {true, "both", "gameplay_shared", false};
+    b.network = {true, "both", "gameplay_shared", false, {}};
     EXPECT_TRUE(extract_rule_claims_from_json(rule_json_b, b.capabilities));
     EXPECT_TRUE(b.capabilities.size() == 3u);
 
@@ -868,58 +885,308 @@ void test_mod_audit_and_fingerprint() {
     ModManifest bad_visual{};
     bad_visual.schema_version = kRequiredManifestSchemaVersion;
     bad_visual.id = "sneaky-visual";
-    bad_visual.network = {true, "client_only", "visual_only", false};
+    bad_visual.target_host_build = kDefaultHostBuild;
+    bad_visual.network = {true, "client_only", "visual_only", false, {}};
     bad_visual.capabilities.push_back({"rule:world:static:wall", "replace", ""});
     const auto bad_res = audit_mod_manifest(bad_visual);
     EXPECT_TRUE(!bad_res.ok && bad_res.audit_violation);
 
-    // 2. Deterministic SHA-256 PackageHash & personal config isolation
-    const fs::path tmp_dir = fs::temp_directory_path() / L"fc_test_mod_fingerprint_v02";
+    // 2. Deterministic SHA-256 PackageHash (immutable mods/<id>/ incl. defaults/) vs externalized moddata/
+    const fs::path tmp_root = fs::temp_directory_path() / L"fc_test_mod_fingerprint_v03";
+    const fs::path mod_dir = tmp_root / L"mods" / L"fp-mod";
+    const fs::path moddata_root = tmp_root / L"moddata";
     std::error_code ec;
-    fs::remove_all(tmp_dir, ec);
-    fs::create_directories(tmp_dir / L"assets", ec);
-    fs::create_directories(tmp_dir / L"runtime", ec);
+    fs::remove_all(tmp_root, ec);
+    fs::create_directories(mod_dir / L"assets", ec);
+    fs::create_directories(mod_dir / L"defaults", ec);
+    fs::create_directories(mod_dir / L"runtime", ec);
+    fs::create_directories(moddata_root, ec);
 
     auto write_str = [](const fs::path& p, const std::string& s) {
         std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
         ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
     };
 
-    const std::string manifest_txt = R"({"schema_version":3,"id":"fp-mod","version":"1.0.0","network":{"side":"client_only","scope":"visual_only","sync_config":false}})";
-    write_str(tmp_dir / L"mod.json", manifest_txt);
-    write_str(tmp_dir / L"assets" / L"skin.json", R"({"tint":"white"})");
-    write_str(tmp_dir / L"runtime" / L"debug.pdb", "ignored pdb symbols");
-    write_str(tmp_dir / L"config.json", R"({"hotkey":"F1"})");
+    const std::string manifest_txt = R"({
+        "schema_version": 4,
+        "id": "fp-mod",
+        "version": "1.0.0",
+        "target_host_build": "5161504",
+        "config_file": "defaults/config.json",
+        "network": { "side": "both", "scope": "gameplay_shared", "sync_config": true, "sync_fields": ["damage_scale", "ticket_count"] },
+        "external_assets": [
+            {
+                "asset_id": "shared-nav",
+                "version": "1.0.0",
+                "size": 2200000000,
+                "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "target_host_build": "5161504",
+                "required_scope": "both",
+                "sync_policy": "shared"
+            }
+        ]
+    })";
+    write_str(mod_dir / L"mod.json", manifest_txt);
+    write_str(mod_dir / L"defaults" / L"config.json", R"({"ticket_count": 1000, "damage_scale": 1.5, "player_name": "DefaultUser", "log_path": "C:/temp/a.log"})");
+    write_str(mod_dir / L"assets" / L"skin.json", R"({"tint":"white"})");
+    write_str(mod_dir / L"runtime" / L"debug.pdb", "ignored pdb symbols");
 
     ModManifest m{};
     EXPECT_TRUE(parse_mod_manifest_json(manifest_txt, m));
+    EXPECT_TRUE(audit_mod_manifest(m).ok);
+
+    ModFingerprintResult fp0{};
+    EXPECT_TRUE(compute_mod_fingerprint(mod_dir.wstring(), m, moddata_root, fp0));
+    EXPECT_TRUE(fp0.ok && fp0.package_sha256_hex.size() == 64u);
+    EXPECT_TRUE(fp0.hashed_file_count == 3u); // mod.json + defaults/config.json + assets/skin.json (.pdb excluded)
+    EXPECT_TRUE(fp0.has_gameplay_config && fp0.gameplay_config_sha256_hex.size() == 64u);
+    EXPECT_TRUE(fp0.has_shared_assets && fp0.shared_assets_sha256_hex.size() == 64u);
+
+    // Cross-language canonical SHA-256 parity vectors (checked identically in C# FrostCompose.App.Tests!)
+    // Canonical JSON: {"damage_scale":1.5,"ticket_count":1000}
+    uint8_t exp_cfg_dig[32]{};
+    std::string exp_cfg_hex;
+    const std::string canon_expected = R"({"damage_scale":1.5,"ticket_count":1000})";
+    EXPECT_TRUE(sha256_buffer(reinterpret_cast<const uint8_t*>(canon_expected.data()), canon_expected.size(), exp_cfg_dig, exp_cfg_hex));
+    EXPECT_TRUE(fp0.gameplay_config_sha256_hex == exp_cfg_hex);
+
+    // Changing ONLY personal prefs / log_path / online_players in externalized moddata/<id>/config/config.json:
+    // MUST preserve PackageHash (H1 == H0) AND MUST NOT alter GameplayConfigHash!
+    const auto save1 = fc::state::save_mod_config_override_atomic(
+        moddata_root, "fp-mod",
+        R"({"player_name":"PersonalNick","log_path":"D:/other/run.log","online_players":64})",
+        0, "");
+    EXPECT_TRUE(save1.status == fc::state::ConfigSaveStatus::Ok && save1.revision == 1u);
 
     ModFingerprintResult fp1{};
-    EXPECT_TRUE(compute_mod_fingerprint(tmp_dir.wstring(), m, fp1));
-    EXPECT_TRUE(fp1.ok && fp1.package_sha256_hex.size() == 64u);
-    EXPECT_TRUE(fp1.hashed_file_count == 2u); // mod.json + assets/skin.json (pdb & config excluded)
-    EXPECT_TRUE(!fp1.has_gameplay_config);
+    EXPECT_TRUE(compute_mod_fingerprint(mod_dir.wstring(), m, moddata_root, fp1));
+    EXPECT_TRUE(fp1.package_sha256_hex == fp0.package_sha256_hex);
+    EXPECT_TRUE(fp1.gameplay_config_sha256_hex == fp0.gameplay_config_sha256_hex);
 
-    // Changing personal config.json (sync_config=false) and debug.pdb MUST NOT alter PackageHash
-    write_str(tmp_dir / L"config.json", R"({"hotkey":"F9"})");
-    write_str(tmp_dir / L"runtime" / L"debug.pdb", "changed pdb bytes");
+    // Changing a synchronized gameplay field in externalized override:
+    // MUST preserve PackageHash (H1 == H0) while deterministically changing GameplayConfigHash!
+    const auto save2 = fc::state::save_mod_config_override_atomic(
+        moddata_root, "fp-mod",
+        R"({"player_name":"PersonalNick","damage_scale":2.0})",
+        save1.revision, save1.override_sha256);
+    EXPECT_TRUE(save2.status == fc::state::ConfigSaveStatus::Ok && save2.revision == 2u);
+
     ModFingerprintResult fp2{};
-    EXPECT_TRUE(compute_mod_fingerprint(tmp_dir.wstring(), m, fp2));
-    EXPECT_TRUE(fp2.package_sha256_hex == fp1.package_sha256_hex);
+    EXPECT_TRUE(compute_mod_fingerprint(mod_dir.wstring(), m, moddata_root, fp2));
+    EXPECT_TRUE(fp2.package_sha256_hex == fp0.package_sha256_hex);
+    EXPECT_TRUE(fp2.gameplay_config_sha256_hex != fp0.gameplay_config_sha256_hex);
 
-    // Changing 1 byte in assets/skin.json MUST alter PackageHash immediately
-    write_str(tmp_dir / L"assets" / L"skin.json", R"({"tint":"black"})");
+    // Tampering 1 byte in audited payload MUST alter PackageHash immediately
+    write_str(mod_dir / L"assets" / L"skin.json", R"({"tint":"black"})");
     ModFingerprintResult fp3{};
-    EXPECT_TRUE(compute_mod_fingerprint(tmp_dir.wstring(), m, fp3));
-    EXPECT_TRUE(fp3.package_sha256_hex != fp1.package_sha256_hex);
+    EXPECT_TRUE(compute_mod_fingerprint(mod_dir.wstring(), m, moddata_root, fp3));
+    EXPECT_TRUE(fp3.package_sha256_hex != fp0.package_sha256_hex);
 
-    // Enabling sync_config=true hashes config.json into GameplayConfigHash separately
-    m.network.sync_config = true;
-    ModFingerprintResult fp4{};
-    EXPECT_TRUE(compute_mod_fingerprint(tmp_dir.wstring(), m, fp4));
-    EXPECT_TRUE(fp4.has_gameplay_config && fp4.gameplay_config_sha256_hex.size() == 64u);
+    fs::remove_all(tmp_root, ec);
+}
 
-    fs::remove_all(tmp_dir, ec);
+void test_mod_state_concurrency_and_readonly_failure() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_root = fs::temp_directory_path() / L"fc_test_mod_state_v03";
+    const fs::path mod_dir = tmp_root / L"mods" / L"state-mod";
+    const fs::path moddata_root = tmp_root / L"moddata";
+    std::error_code ec;
+    fs::remove_all(tmp_root, ec);
+    fs::create_directories(mod_dir / L"defaults", ec);
+    fs::create_directories(moddata_root, ec);
+
+    {
+        std::ofstream ofs(mod_dir / L"defaults" / L"config.json", std::ios::binary);
+        ofs << R"({"a":1,"b":2})";
+    }
+
+    // Two concurrent editors load revision 0
+    const auto s1 = fc::state::load_mod_config_state(mod_dir, moddata_root, "state-mod", "defaults/config.json");
+    const auto s2 = fc::state::load_mod_config_state(mod_dir, moddata_root, "state-mod", "defaults/config.json");
+    EXPECT_TRUE(s1.ok && s2.ok && s1.revision == 0 && s2.revision == 0);
+
+    // Editor 1 saves first -> succeeds (revision 1)
+    const auto r1 = fc::state::save_mod_config_override_atomic(
+        moddata_root, "state-mod", R"({"a":10})", s1.revision, s1.override_sha256);
+    EXPECT_TRUE(r1.status == fc::state::ConfigSaveStatus::Ok && r1.revision == 1u);
+
+    // Editor 2 attempts stale save with revision 0 -> MUST fail with Conflict and NOT clobber Editor 1
+    const auto r2 = fc::state::save_mod_config_override_atomic(
+        moddata_root, "state-mod", R"({"a":999})", s2.revision, s2.override_sha256);
+    EXPECT_TRUE(r2.status == fc::state::ConfigSaveStatus::Conflict);
+    const auto after = fc::state::load_mod_config_state(mod_dir, moddata_root, "state-mod", "defaults/config.json");
+    EXPECT_TRUE(after.ok && after.effective_json == R"({"a":10,"b":2})");
+
+    // Unwritable moddata target (occupied by a regular file at moddata_root/ro-mod):
+    // MUST fail closed with IoError and NEVER write into mods/ro-mod/!
+    const fs::path ro_mod_dir = tmp_root / L"mods" / L"ro-mod";
+    fs::create_directories(ro_mod_dir, ec);
+    {
+        std::ofstream blocker(moddata_root / L"ro-mod", std::ios::binary);
+        blocker << "file blocking directory creation";
+    }
+    const auto ro_save = fc::state::save_mod_config_override_atomic(
+        moddata_root, "ro-mod", R"({"x":1})", 0, "");
+    EXPECT_TRUE(ro_save.status == fc::state::ConfigSaveStatus::IoError);
+    EXPECT_TRUE(!fs::exists(ro_mod_dir / L"config.json", ec));
+
+    fs::remove_all(tmp_root, ec);
+}
+
+void test_external_asset_pipeline_large_tamper_recovery_and_gc() {
+    namespace fs = std::filesystem;
+    using namespace fc::assets;
+    using namespace fc::conflict;
+
+    const fs::path tmp_root = fs::temp_directory_path() / L"fc_test_fcasset_v03";
+    const fs::path shared_root = tmp_root / L"shared_assets";
+    std::error_code ec;
+    fs::remove_all(tmp_root, ec);
+    fs::create_directories(tmp_root, ec);
+
+    // 1. Small asset: import -> trust reuse (0 bytes read) -> same-size 1-byte tamper with restored mtime -> detected!
+    const fs::path small_src = tmp_root / L"small_payload.bin";
+    {
+        std::ofstream ofs(small_src, std::ios::binary);
+        std::string data(65536, 'A');
+        data[1024] = 'X';
+        ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+    }
+    ExternalAssetManifest sm{};
+    sm.schema_version = 1;
+    sm.format = "fcasset";
+    sm.asset_id = "synth-nav-small";
+    sm.version = "1.0.0";
+    sm.target_host_build = "5161504";
+    sm.payload_file = "nav_small.bin";
+
+    const fs::path small_arc = tmp_root / L"synth-nav-small.fcasset";
+    std::string err;
+    EXPECT_TRUE(create_fcasset_archive(small_src, sm, small_arc, err));
+
+    // Simulate slow-disk interruption mid-import
+    ImportAssetOptions abort_opt{};
+    abort_opt.abort_after_bytes = 16384;
+    const auto interrupted = import_fcasset_archive(small_arc, shared_root, abort_opt);
+    EXPECT_TRUE(!interrupted.ok);
+    EXPECT_TRUE(fs::exists(shared_root / L".staging", ec));
+
+    // Retry clean import succeeds and publishes atomically
+    const auto imp = import_fcasset_archive(small_arc, shared_root);
+    EXPECT_TRUE(imp.ok && !imp.already_installed);
+    EXPECT_TRUE(imp.payload_bytes_read == 65536u);
+    const std::string valid_sha = imp.manifest.sha256;
+
+    // Re-importing same version preserves active version without overwriting in place
+    const auto imp_dup = import_fcasset_archive(small_arc, shared_root);
+    EXPECT_TRUE(imp_dup.ok && imp_dup.already_installed);
+
+    // Cold-start verify reuses trust record with 0 bytes payload read (on NTFS with USN)
+    const auto vr_cold = verify_installed_asset(shared_root, "synth-nav-small", valid_sha, 65536u, "5161504", false);
+    EXPECT_TRUE(vr_cold.status == AssetVerifyStatus::Ok);
+    if (vr_cold.reused_trust_record) {
+        EXPECT_TRUE(vr_cold.payload_bytes_read == 0u);
+    }
+
+    // Strict solver passes when external asset is installed and valid
+    ModManifest m_asset{};
+    m_asset.schema_version = kRequiredManifestSchemaVersion;
+    m_asset.id = "asset-consumer";
+    m_asset.target_host_build = "5161504";
+    m_asset.enabled = true;
+    m_asset.network = {true, "both", "gameplay_shared", false, {}};
+    m_asset.external_assets.push_back(ExternalAssetDeclaration{
+        "synth-nav-small", "1.0.0", 65536u, valid_sha, "5161504", "both", "shared", ""
+    });
+    SolveOptions sopts{};
+    sopts.check_external_assets = true;
+    sopts.shared_assets_root = shared_root;
+    const auto solve_ok = solve_mod_graph({m_asset}, sopts);
+    EXPECT_TRUE(solve_ok.can_launch_normally());
+
+    // Same-size 1-byte in-place tamper + restore original LastWriteTime!
+    {
+        HANDLE h = CreateFileW(imp.payload_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        EXPECT_TRUE(h != INVALID_HANDLE_VALUE);
+        FILETIME ft_create{}, ft_access{}, ft_write{};
+        EXPECT_TRUE(GetFileTime(h, &ft_create, &ft_access, &ft_write) != FALSE);
+        LARGE_INTEGER pos{};
+        pos.QuadPart = 1024;
+        EXPECT_TRUE(SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) != FALSE);
+        uint8_t flipped = 'Y';
+        DWORD written = 0;
+        EXPECT_TRUE(WriteFile(h, &flipped, 1, &written, nullptr) != FALSE && written == 1);
+        EXPECT_TRUE(SetFileTime(h, &ft_create, &ft_access, &ft_write) != FALSE);
+        CloseHandle(h);
+    }
+
+    // Verification MUST detect the same-size 1-byte tamper (USN changed -> forced rehash -> IntegrityFailed)
+    const auto vr_tamper = verify_installed_asset(shared_root, "synth-nav-small", valid_sha, 65536u, "5161504", false);
+    EXPECT_TRUE(vr_tamper.status == AssetVerifyStatus::IntegrityFailed && vr_tamper.tampered);
+
+    // Strict solver MUST block tampered external asset even with force_launch=true
+    sopts.force_launch = true;
+    const auto solve_tamper = solve_mod_graph({m_asset}, sopts);
+    EXPECT_TRUE(solve_tamper.has_fatal_errors() && !solve_tamper.can_force_launch());
+
+    // 2. > 2 GiB real 64-bit sparse file streaming test (2,200,000,000 bytes logical size, ~few KB on NTFS)
+    constexpr uint64_t kLargeSize = 2200000000ULL; /* > 2 GiB (INT32_MAX) */
+    const fs::path large_src = tmp_root / L"large_2gib.bin";
+    {
+        HANDLE h = CreateFileW(large_src.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        EXPECT_TRUE(h != INVALID_HANDLE_VALUE);
+        DWORD br = 0;
+        DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &br, nullptr);
+        LARGE_INTEGER eof{};
+        eof.QuadPart = static_cast<LONGLONG>(kLargeSize);
+        EXPECT_TRUE(SetFilePointerEx(h, eof, nullptr, FILE_BEGIN) != FALSE);
+        EXPECT_TRUE(SetEndOfFile(h) != FALSE);
+        /* Write non-zero sentinel bytes at start and past 2 GiB offset */
+        LARGE_INTEGER p0{};
+        p0.QuadPart = 0;
+        SetFilePointerEx(h, p0, nullptr, FILE_BEGIN);
+        const char head[8] = {'F','C','B','I','G','6','4','!'};
+        DWORD w = 0;
+        EXPECT_TRUE(WriteFile(h, head, 8, &w, nullptr) != FALSE);
+        LARGE_INTEGER p_hi{};
+        p_hi.QuadPart = static_cast<LONGLONG>(kLargeSize - 8);
+        SetFilePointerEx(h, p_hi, nullptr, FILE_BEGIN);
+        const char tail[8] = {'E','N','D','2','G','I','B','!'};
+        EXPECT_TRUE(WriteFile(h, tail, 8, &w, nullptr) != FALSE);
+        CloseHandle(h);
+    }
+    ExternalAssetManifest lm{};
+    lm.schema_version = 1;
+    lm.format = "fcasset";
+    lm.asset_id = "synth-large-2gib";
+    lm.version = "1.0.0";
+    lm.target_host_build = "5161504";
+    lm.payload_file = "big_2gib.bin";
+    const fs::path large_arc = tmp_root / L"synth-large-2gib.fcasset";
+    EXPECT_TRUE(create_fcasset_archive(large_src, lm, large_arc, err));
+    const auto imp_large = import_fcasset_archive(large_arc, shared_root);
+    EXPECT_TRUE(imp_large.ok && imp_large.manifest.size == kLargeSize);
+    EXPECT_TRUE(imp_large.payload_bytes_read == kLargeSize);
+
+    // Cold-start verify of >2 GiB asset reuses trust record with 0 bytes payload read!
+    const auto vr_large = verify_installed_asset(
+        shared_root, "synth-large-2gib", imp_large.manifest.sha256, kLargeSize, "5161504", false);
+    EXPECT_TRUE(vr_large.status == AssetVerifyStatus::Ok);
+    if (vr_large.reused_trust_record) {
+        EXPECT_TRUE(vr_large.payload_bytes_read == 0u);
+    }
+
+    // 3. Safe GC keeps referenced large asset, removes unreferenced tampered asset & stale .staging/
+    std::set<std::pair<std::string, std::string>> refs;
+    refs.insert({"synth-large-2gib", imp_large.manifest.sha256});
+    const auto gc = gc_unreferenced_assets(shared_root, refs, false);
+    EXPECT_TRUE(gc.ok && gc.removed_versions == 1u && gc.removed_staging_dirs >= 1u);
+    EXPECT_TRUE(fs::exists(imp_large.payload_path, ec));
+    EXPECT_TRUE(!fs::exists(imp.installed_dir, ec));
+
+    fs::remove_all(tmp_root, ec);
 }
 
 void test_mod_ipc_routing() {
@@ -1243,6 +1510,87 @@ void test_engine_command_queue_budget_expiry_and_generation() {
     EXPECT_TRUE(!q.has_consumer());
 }
 
+void test_callback_lifetime_and_deadlines() {
+    using namespace fc::ipc;
+    fc::bf1::camera::CameraController cam;
+    auto owner = std::make_shared<fc::core::CallbackOwner>();
+    const auto cb = [](float, void*) {};
+    auto id = cam.register_frame_callback(cb, nullptr, owner);
+    EXPECT_TRUE(id != 0 && !cam.init({}, nullptr, nullptr));
+    EXPECT_TRUE(cam.unregister_frame_callback(id));
+    id = cam.register_frame_callback(cb, nullptr, owner);
+    auto other = cam.register_frame_callback(cb, nullptr);
+    cam.remove_owner(owner);
+    EXPECT_TRUE(!cam.unregister_frame_callback(id) && cam.unregister_frame_callback(other));
+
+    EngineCommandQueue q;
+    int ran = 0;
+    auto old = q.enqueue([&] { ++ran; }, 1000, true, owner);
+    auto current = q.enqueue([&] { ++ran; });
+    owner->close();
+    q.cancel_owner(owner);
+    EXPECT_TRUE(old.get().status == EngineTaskStatus::Invalidated);
+    auto late = q.enqueue([&] { ++ran; }, 1000, true, owner);
+    q.drain();
+    EXPECT_TRUE(late.get().status == EngineTaskStatus::Invalidated);
+    EXPECT_TRUE(current.get().status == EngineTaskStatus::Completed && ran == 1);
+    owner->wait_idle();
+
+    auto canceled = std::make_shared<TaskStart>();
+    auto never = q.enqueue([&] { ++ran; }, 1000, false, {}, canceled);
+    EXPECT_TRUE(canceled->claim());
+    q.drain();
+    EXPECT_TRUE(never.get().status == EngineTaskStatus::TimedOut && ran == 1);
+    auto running = std::make_shared<TaskStart>();
+    std::promise<void> entered, release;
+    auto unblock = release.get_future();
+    auto once = q.enqueue([&] { entered.set_value(); unblock.wait(); ++ran; }, 0, false, {}, running);
+    std::thread consumer([&] { q.drain(); });
+    entered.get_future().wait();
+    const bool retry = running->claim();
+    release.set_value();
+    consumer.join();
+    EXPECT_TRUE(!retry && once.get().status == EngineTaskStatus::Completed && ran == 2);
+
+    for (int i = 0; i < 64; ++i) q.enqueue([&] { ++ran; }, 1);
+    Sleep(20);
+    EXPECT_TRUE(q.drain(1, 1) == 0 && q.stats().pending_count == 63 && ran == 2);
+    q.close_and_fail_pending();
+    q.reset_open();
+    q.enqueue([] { Sleep(10); });
+    q.enqueue([&] { ++ran; });
+    EXPECT_TRUE(q.drain(16, 500) == 1 && q.stats().pending_count == 1 && ran == 2);
+    q.close_and_fail_pending();
+}
+
+void test_scene_barrier_and_rule_timer() {
+    fc::bf1::factory::RuleSettleTimer timer;
+    timer.reset(500, true);
+    EXPECT_TRUE(!timer.consume(2499, true));
+    EXPECT_TRUE(!timer.consume(2500, false));
+    EXPECT_TRUE(timer.consume(3500, true));
+    EXPECT_TRUE(!timer.consume(4500, true));
+    timer.reset(5000, true);
+    timer.reset(5500, false);
+    EXPECT_TRUE(!timer.consume(8000, true));
+
+    fc::ipc::EngineCommandQueue q;
+    fc::bf1::tick::EngineTickPump pump;
+    EXPECT_TRUE(pump.init_synthetic(&q));
+    int transitions = 0;
+    pump.register_tick_callback([](float, bool changed, void* ud) {
+        if (changed) ++*static_cast<int*>(ud);
+    }, &transitions);
+    pump.pump_synthetic_tick(0.016f, 1);
+    auto cleanup = q.enqueue([&] { return transitions; }, 5000, false);
+    pump.pump_synthetic_tick(0.016f, 0);
+    EXPECT_TRUE(cleanup.get().value == 1);
+    auto stale = q.enqueue([] {});
+    pump.pump_synthetic_tick(0.016f, 1);
+    EXPECT_TRUE(transitions == 2 && stale.get().status == fc::ipc::EngineTaskStatus::Invalidated);
+    EXPECT_TRUE(pump.on_tick_thread());
+}
+
 void test_engine_tick_pump_synthetic_no_camera_and_unregister() {
     fc::ipc::EngineCommandQueue q;
     fc::bf1::camera::CameraController cam;
@@ -1370,12 +1718,16 @@ int main() {
         {"resource_registry_arbitration_and_rollback", test_resource_registry_arbitration_and_rollback},
         {"declarative_rules_extraction_and_conflict", test_declarative_rules_extraction_and_conflict},
         {"mod_audit_and_fingerprint", test_mod_audit_and_fingerprint},
+        {"mod_state_concurrency_and_readonly_failure", test_mod_state_concurrency_and_readonly_failure},
+        {"external_asset_pipeline_large_tamper_recovery_and_gc", test_external_asset_pipeline_large_tamper_recovery_and_gc},
         {"mod_ipc_routing", test_mod_ipc_routing},
         {"lsx_crypto_m1_vectors", test_lsx_crypto_m1_vectors},
         {"native_lsx_server_loopback_and_dual_instance", test_native_lsx_server_loopback_and_dual_instance},
         {"offline_bootstrap_registry_virtualizer", test_offline_bootstrap_registry_virtualizer},
         {"json_unicode_unescape", test_json_unicode_unescape},
         {"engine_command_queue_budget_expiry_and_generation", test_engine_command_queue_budget_expiry_and_generation},
+        {"callback_lifetime_and_deadlines", test_callback_lifetime_and_deadlines},
+        {"scene_barrier_and_rule_timer", test_scene_barrier_and_rule_timer},
         {"engine_tick_pump_synthetic_no_camera_and_unregister", test_engine_tick_pump_synthetic_no_camera_and_unregister}
     };
 

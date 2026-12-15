@@ -20,7 +20,10 @@ public enum ModLifecycleState
     ConflictBlocked = 4,
     Failed = 5,
     OutdatedMod = 6,
-    AuditBlocked = 7
+    AuditBlocked = 7,
+    IncompatibleHost = 8,
+    ProfileSkipped = 9,
+    AssetMissing = 10
 }
 
 public enum ConflictSeverity
@@ -36,6 +39,9 @@ public sealed class SolverModInput
     public int SchemaVersion { get; set; } = 1;
     public string Id { get; set; } = "";
     public string Version { get; set; } = "1.0.0";
+    public string TargetHostBuild { get; set; } = "";
+    public List<string> TargetHostProfiles { get; set; } = [];
+    public List<string> RuntimeProfiles { get; set; } = ["standard"];
     public string RuntimeDll { get; set; } = "";
     public string LoadStage { get; set; } = "runtime";
     public int Priority { get; set; }
@@ -43,6 +49,7 @@ public sealed class SolverModInput
     public NetworkManifestDto? Network { get; set; }
     public List<CapabilityClaimDto> Capabilities { get; set; } = [];
     public List<AssetEntryDto> Assets { get; set; } = [];
+    public List<ExternalAssetDeclarationDto> ExternalAssets { get; set; } = [];
     public List<ModConstraintDto> Depends { get; set; } = [];
     public List<ModConstraintDto> Conflicts { get; set; } = [];
     public List<CompatWaiverDto> CompatibleWith { get; set; } = [];
@@ -53,6 +60,11 @@ public sealed class SolverModInput
         SchemaVersion = manifest.SchemaVersion,
         Id = manifest.Id.Trim(),
         Version = string.IsNullOrWhiteSpace(manifest.Version) ? "1.0.0" : manifest.Version.Trim(),
+        TargetHostBuild = (manifest.TargetHostBuild ?? "").Trim(),
+        TargetHostProfiles = manifest.TargetHostProfiles ?? [],
+        RuntimeProfiles = manifest.RuntimeProfiles is null
+            ? ["standard"]
+            : manifest.RuntimeProfiles.Select(p => (p ?? "").Trim().ToLowerInvariant()).ToList(),
         RuntimeDll = (manifest.RuntimeDll ?? "").Trim(),
         LoadStage = string.IsNullOrWhiteSpace(manifest.LoadStage) ? "runtime" : manifest.LoadStage.Trim().ToLowerInvariant(),
         Priority = manifest.Priority,
@@ -60,11 +72,26 @@ public sealed class SolverModInput
         Network = manifest.Network,
         Capabilities = manifest.Capabilities ?? [],
         Assets = manifest.Assets ?? [],
+        ExternalAssets = manifest.ExternalAssets ?? [],
         Depends = manifest.Depends ?? [],
         Conflicts = manifest.Conflicts ?? [],
         CompatibleWith = manifest.CompatibleWith ?? [],
         LoadAfter = manifest.LoadAfter ?? []
     };
+}
+
+public sealed class ModSolveOptions
+{
+    public const string DefaultHostBuild = "5161504";
+    public const string DefaultHostProfile = "bf1_no_drm_5161504";
+    public const string DefaultRuntimeProfile = "standard";
+
+    public bool ForceLaunch { get; set; }
+    public string HostBuild { get; set; } = DefaultHostBuild;
+    public string HostProfile { get; set; } = DefaultHostProfile;
+    public string RuntimeProfile { get; set; } = DefaultRuntimeProfile;
+    public bool CheckExternalAssets { get; set; }
+    public string SharedAssetsRoot { get; set; } = "";
 }
 
 public sealed class ResolvedModState
@@ -79,6 +106,8 @@ public sealed class ResolvedModState
     public string PackageSha256 { get; set; } = "";
     public bool HasGameplayConfig { get; set; }
     public string GameplayConfigSha256 { get; set; } = "";
+    public bool HasSharedAssets { get; set; }
+    public string SharedAssetsSha256 { get; set; } = "";
     public string YieldedTo { get; set; } = "";
     public string Reason { get; set; } = "";
     public List<string> ClaimedResources { get; set; } = [];
@@ -364,9 +393,44 @@ public static class ModConflictSolver
         return string.Compare(a.Id, b.Id, StringComparison.OrdinalIgnoreCase);
     }
 
-    public static ModResolutionResult Solve(IReadOnlyList<SolverModInput> inputs, bool forceLaunch = false)
+    public static bool IsValidRuntimeProfile(string? profile) =>
+        (profile ?? "").Trim().ToLowerInvariant() is "standard" or "server";
+
+    public static ModResolutionResult Solve(IReadOnlyList<SolverModInput> inputs, bool forceLaunch = false) =>
+        Solve(inputs, new ModSolveOptions { ForceLaunch = forceLaunch });
+
+    public static ModResolutionResult Solve(IReadOnlyList<SolverModInput> inputs, ModSolveOptions options)
     {
+        bool forceLaunch = options.ForceLaunch;
+        string activeHostBuild = string.IsNullOrWhiteSpace(options.HostBuild)
+            ? ModSolveOptions.DefaultHostBuild : options.HostBuild.Trim();
+        string activeHostProfile = string.IsNullOrWhiteSpace(options.HostProfile)
+            ? ModSolveOptions.DefaultHostProfile : options.HostProfile.Trim().ToLowerInvariant();
+        string activeRuntimeProfile = string.IsNullOrWhiteSpace(options.RuntimeProfile)
+            ? ModSolveOptions.DefaultRuntimeProfile : options.RuntimeProfile.Trim().ToLowerInvariant();
+
         var result = new ModResolutionResult { ForceLaunched = forceLaunch };
+        if (!IsValidRuntimeProfile(activeRuntimeProfile))
+        {
+            result.Diagnostics.Add(new ConflictDiagnostic
+            {
+                Severity = ConflictSeverity.Fatal,
+                Kind = "unsupported_runtime_profile",
+                Resource = "profile:" + activeRuntimeProfile,
+                ActionTaken = "blocked",
+                Message = $"unsupported runtime profile: {activeRuntimeProfile} (allowed: standard, server)"
+            });
+            return result;
+        }
+
+        bool AssetRequiredForProfile(ExternalAssetDeclarationDto ea) => (ea.RequiredScope ?? "").Trim().ToLowerInvariant() switch
+        {
+            "both" => true,
+            "server_only" => activeRuntimeProfile == "server",
+            "client_only" => activeRuntimeProfile == "standard",
+            _ => false
+        };
+
         var byLowerId = new Dictionary<string, SolverModInput>(StringComparer.OrdinalIgnoreCase);
         var stateByLowerId = new Dictionary<string, ResolvedModState>(StringComparer.OrdinalIgnoreCase);
 
@@ -383,6 +447,7 @@ public static class ModConflictSolver
             byLowerId[key] = m;
 
             var audit = ModAuditService.AuditManifest(m);
+            ExternalAssetService.TryComputeSharedAssetsSnapshotHash(m.ExternalAssets, out bool hasShared, out string sharedHex);
             var st = new ResolvedModState
             {
                 Id = m.Id,
@@ -391,7 +456,9 @@ public static class ModConflictSolver
                 Priority = m.Priority,
                 LoadOrder = -1,
                 State = m.Enabled ? ModLifecycleState.Active : ModLifecycleState.Disabled,
-                NetworkTier = audit.NetworkTier
+                NetworkTier = audit.NetworkTier,
+                HasSharedAssets = hasShared,
+                SharedAssetsSha256 = sharedHex
             };
 
             if (m.Enabled)
@@ -405,7 +472,7 @@ public static class ModConflictSolver
                         Severity = ConflictSeverity.Fatal,
                         Kind = "outdated_mod",
                         ModA = m.Id,
-                        Resource = "schema:v3",
+                        Resource = "schema:v4",
                         ActionTaken = "blocked",
                         Message = $"{m.Id}: {audit.Reason}"
                     });
@@ -426,12 +493,115 @@ public static class ModConflictSolver
                 }
                 else
                 {
-                    var claims = ExtractClaims(m);
-                    st.ClaimedResources = claims
-                        .Select(c => c.Key)
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
-                        .ToList();
+                    bool hostOk = string.Equals((m.TargetHostBuild ?? "").Trim(), activeHostBuild, StringComparison.Ordinal);
+                    string hostErr = "";
+                    if (!hostOk)
+                    {
+                        hostErr = $"target_host_build={(m.TargetHostBuild ?? "").Trim()} does not match active host build {activeHostBuild}";
+                    }
+                    else if (!string.IsNullOrWhiteSpace(m.RuntimeDll) || m.TargetHostProfiles.Count > 0)
+                    {
+                        bool profMatch = m.TargetHostProfiles.Any(hp =>
+                            string.Equals((hp ?? "").Trim(), activeHostProfile, StringComparison.OrdinalIgnoreCase));
+                        if (!profMatch)
+                        {
+                            hostOk = false;
+                            hostErr = $"target_host_profiles does not include active host profile {activeHostProfile}";
+                        }
+                    }
+
+                    if (!hostOk)
+                    {
+                        st.State = ModLifecycleState.IncompatibleHost;
+                        st.Reason = hostErr;
+                        result.Diagnostics.Add(new ConflictDiagnostic
+                        {
+                            Severity = ConflictSeverity.Fatal,
+                            Kind = "incompatible_host",
+                            ModA = m.Id,
+                            Resource = $"host:{activeHostBuild}/{activeHostProfile}",
+                            ActionTaken = "blocked",
+                            Message = $"{m.Id}: {hostErr}"
+                        });
+                    }
+                    else
+                    {
+                        bool supportsProfile = m.RuntimeProfiles.Any(rp =>
+                            string.Equals((rp ?? "").Trim(), activeRuntimeProfile, StringComparison.OrdinalIgnoreCase));
+                        if (!supportsProfile)
+                        {
+                            st.State = ModLifecycleState.ProfileSkipped;
+                            st.Reason = $"skipped under runtime profile \"{activeRuntimeProfile}\"";
+                            result.Diagnostics.Add(new ConflictDiagnostic
+                            {
+                                Severity = ConflictSeverity.Info,
+                                Kind = "profile_skipped",
+                                ModA = m.Id,
+                                Resource = "profile:" + activeRuntimeProfile,
+                                ActionTaken = "skipped_loading",
+                                Message = $"{m.Id} does not declare runtime_profiles containing \"{activeRuntimeProfile}\""
+                            });
+                        }
+                        else
+                        {
+                            bool assetBlocked = false;
+                            if (options.CheckExternalAssets && m.ExternalAssets.Count > 0)
+                            {
+                                string assetsRoot = string.IsNullOrWhiteSpace(options.SharedAssetsRoot)
+                                    ? ExternalAssetService.DefaultSharedAssetsRoot
+                                    : options.SharedAssetsRoot;
+                                foreach (var ea in m.ExternalAssets)
+                                {
+                                    if (!AssetRequiredForProfile(ea)) continue;
+                                    if (!string.Equals((ea.TargetHostBuild ?? "").Trim(), activeHostBuild, StringComparison.Ordinal))
+                                    {
+                                        st.State = ModLifecycleState.IncompatibleHost;
+                                        st.Reason = $"external asset {ea.AssetId} targets host build {ea.TargetHostBuild} (active: {activeHostBuild})";
+                                        result.Diagnostics.Add(new ConflictDiagnostic
+                                        {
+                                            Severity = ConflictSeverity.Fatal,
+                                            Kind = "incompatible_host",
+                                            ModA = m.Id,
+                                            Resource = "asset:" + ea.AssetId,
+                                            ActionTaken = "blocked",
+                                            Message = $"{m.Id}: {st.Reason}"
+                                        });
+                                        assetBlocked = true;
+                                        break;
+                                    }
+                                    var vr = ExternalAssetService.VerifyInstalledAsset(
+                                        assetsRoot, ea.AssetId, ea.Sha256, ea.Size, activeHostBuild, forceRehash: false);
+                                    if (vr.Status != ExternalAssetVerifyStatus.Ok)
+                                    {
+                                        st.State = ModLifecycleState.AssetMissing;
+                                        st.Reason = string.IsNullOrWhiteSpace(vr.Error)
+                                            ? $"missing or invalid external asset: {ea.AssetId}"
+                                            : vr.Error;
+                                        result.Diagnostics.Add(new ConflictDiagnostic
+                                        {
+                                            Severity = ConflictSeverity.Fatal,
+                                            Kind = vr.Tampered ? "external_asset_tampered" : "external_asset_missing",
+                                            ModA = m.Id,
+                                            Resource = "asset:" + ea.AssetId,
+                                            ActionTaken = "blocked",
+                                            Message = $"{m.Id}: {st.Reason}"
+                                        });
+                                        assetBlocked = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!assetBlocked)
+                            {
+                                var claims = ExtractClaims(m);
+                                st.ClaimedResources = claims
+                                    .Select(c => c.Key)
+                                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                                    .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+                                    .ToList();
+                            }
+                        }
+                    }
                 }
             }
             else if (audit.Outdated || audit.AuditViolation)
