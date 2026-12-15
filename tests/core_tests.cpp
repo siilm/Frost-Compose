@@ -566,7 +566,7 @@ void test_conflict_solver_shared_vectors() {
     };
 
     const auto vec_objs = split_array(vectors_arr);
-    EXPECT_TRUE(vec_objs.size() == 22u);
+    EXPECT_TRUE(vec_objs.size() == 25u);
 
     for (const auto& vobj : vec_objs) {
         std::string vname;
@@ -757,7 +757,13 @@ void test_resource_registry_arbitration_and_rollback() {
 
     // 1. Resource claim EXCLUSIVE collision + FcConflictInfo + Observe non-conflict
     FcConflictInfo ci{};
+    ci.struct_size = sizeof(ci) - 1;
+    EXPECT_TRUE(reg.claim_resource("a", "cap:small", FC_ACCESS_REPLACE, 0, &ci) == FC_ERR_BUFFER_TOO_SMALL);
     ci.struct_size = sizeof(ci);
+    EXPECT_TRUE(reg.claim_resource("a", "cap:small", FC_ACCESS_REPLACE, 0, &ci) == FC_ERR_ABI_MISMATCH);
+    ci.abi_version = FC_SDK_ABI_VERSION;
+    EXPECT_TRUE(reg.claim_resource("a", "cap:small", FC_ACCESS_REPLACE, 0, &ci) == FC_OK);
+    EXPECT_TRUE(reg.release_resource("a", "cap:small") == FC_OK);
     EXPECT_TRUE(reg.claim_resource("mod-a", "sparta:localeState", FC_ACCESS_REPLACE, 0, &ci) == FC_OK);
     EXPECT_TRUE(reg.claim_resource("mod-obs", "sparta:localeState", FC_ACCESS_OBSERVE, 0, &ci) == FC_OK);
     EXPECT_TRUE(reg.claim_resource("mod-b", "sparta:localeState", FC_ACCESS_REPLACE, 0, &ci) == FC_ERR_CONFLICT);
@@ -780,6 +786,7 @@ void test_resource_registry_arbitration_and_rollback() {
     uint64_t hid_fail = 0;
     FcConflictInfo hook_ci{};
     hook_ci.struct_size = sizeof(hook_ci);
+    hook_ci.abi_version = FC_SDK_ABI_VERSION;
     EXPECT_TRUE(reg.hook_inline("mod-b", reinterpret_cast<uintptr_t>(&sample_hook_target_a),
                                 reinterpret_cast<void*>(&detour_double_x), &t_fail,
                                 nullptr, 0, FC_ACCESS_LAYER, 0, &hid_fail, &hook_ci) == FC_ERR_CONFLICT);
@@ -810,6 +817,8 @@ void test_resource_registry_arbitration_and_rollback() {
 
     const auto audit = reg.audit_managed_hooks();
     EXPECT_TRUE(audit.size() == 1u && audit[0].kind == "external_memory_collision");
+    EXPECT_TRUE(!reg.rollback_mod("mod-a"));
+    EXPECT_TRUE(hooks.active_hook_count() == 1 && target_bytes[0] == 0x90u);
 
     target_bytes[0] = saved_b0;
     FlushInstructionCache(GetCurrentProcess(), target_bytes, 1);
@@ -934,6 +943,15 @@ void test_mod_audit_and_fingerprint() {
     ModManifest m{};
     EXPECT_TRUE(parse_mod_manifest_json(manifest_txt, m));
     EXPECT_TRUE(audit_mod_manifest(m).ok);
+    m.enabled = true;
+    EXPECT_TRUE(solve_mod_graph({m, m}, true).has_fatal_errors());
+    auto invalid = m;
+    invalid.id.assign(64, 'a');
+    EXPECT_TRUE(!audit_mod_manifest(invalid).ok);
+    invalid = m;
+    invalid.rules.push_back("rules/missing.json");
+    ModFingerprintResult missing{};
+    EXPECT_TRUE(!compute_mod_fingerprint(mod_dir.wstring(), invalid, moddata_root, missing));
 
     ModFingerprintResult fp0{};
     EXPECT_TRUE(compute_mod_fingerprint(mod_dir.wstring(), m, moddata_root, fp0));
@@ -1000,6 +1018,9 @@ void test_mod_state_concurrency_and_readonly_failure() {
         ofs << R"({"a":1,"b":2})";
     }
 
+    std::string normalized, err;
+    EXPECT_TRUE(fc::state::canonicalize_sync_config_json(R"({"scale":0.00001})", {}, normalized, err));
+    EXPECT_TRUE(normalized == R"({"scale":1.0000000000000001e-05})");
     // Two concurrent editors load revision 0
     const auto s1 = fc::state::load_mod_config_state(mod_dir, moddata_root, "state-mod", "defaults/config.json");
     const auto s2 = fc::state::load_mod_config_state(mod_dir, moddata_root, "state-mod", "defaults/config.json");
@@ -1124,6 +1145,14 @@ void test_external_asset_pipeline_large_tamper_recovery_and_gc() {
     // Verification MUST detect the same-size 1-byte tamper (USN changed -> forced rehash -> IntegrityFailed)
     const auto vr_tamper = verify_installed_asset(shared_root, "synth-nav-small", valid_sha, 65536u, "5161504", false);
     EXPECT_TRUE(vr_tamper.status == AssetVerifyStatus::IntegrityFailed && vr_tamper.tampered);
+    EXPECT_TRUE(!import_fcasset_archive(small_arc, shared_root, abort_opt).ok);
+    EXPECT_TRUE(fs::exists(imp.payload_path));
+    HANDLE lease = CreateFileW((shared_root / L".maintenance.lock").c_str(), GENERIC_READ,
+                                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    EXPECT_TRUE(lease != INVALID_HANDLE_VALUE);
+    EXPECT_TRUE(!gc_unreferenced_assets(shared_root, {}, false).ok);
+    EXPECT_TRUE(!import_fcasset_archive(small_arc, shared_root).ok);
+    CloseHandle(lease);
 
     // Strict solver MUST block tampered external asset even with force_launch=true
     sopts.force_launch = true;
@@ -1212,6 +1241,10 @@ void test_mod_ipc_routing() {
     std::string resp;
     EXPECT_TRUE(fc::ipc::send_pipe_rpc(pipe, R"({"jsonrpc":"2.0","id":1,"method":"mod:demo-mod.echo","params":{"v":42}})", resp));
     EXPECT_TRUE(resp.find("\"echo\"") != std::string::npos);
+
+    srv.register_method("throw", [](const std::string&, std::string&, std::string&) -> bool { throw 1; });
+    EXPECT_TRUE(fc::ipc::send_pipe_rpc(pipe, R"({"jsonrpc":"2.0","id":4,"method":"throw"})", resp));
+    EXPECT_TRUE(resp.find("-32603") != std::string::npos);
 
     // Built-in ping unaffected
     EXPECT_TRUE(fc::ipc::send_pipe_rpc(pipe, R"({"jsonrpc":"2.0","id":2,"method":"ping"})", resp));
@@ -1577,6 +1610,15 @@ void test_scene_barrier_and_rule_timer() {
     fc::ipc::EngineCommandQueue q;
     fc::bf1::tick::EngineTickPump pump;
     EXPECT_TRUE(pump.init_synthetic(&q));
+    int attempts = 0;
+    auto owner = std::make_shared<fc::core::CallbackOwner>("throwing-fixture");
+    auto throwing = pump.register_abi_tick_callback([](float, void* data) {
+        ++*static_cast<int*>(data);
+        throw 1;
+    }, &attempts, owner);
+    pump.pump_synthetic_tick(0.016f, 1);
+    pump.pump_synthetic_tick(0.016f, 1);
+    EXPECT_TRUE(attempts == 1 && pump.unregister_tick_callback(throwing));
     int transitions = 0;
     pump.register_tick_callback([](float, bool changed, void* ud) {
         if (changed) ++*static_cast<int*>(ud);

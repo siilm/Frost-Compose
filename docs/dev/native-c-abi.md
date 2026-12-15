@@ -1,6 +1,6 @@
 # 原生 C11 ABI（`fc_sdk.h` v4）开发指南
 
-> 头文件：[`docs/dev/api/native/fc_sdk.h`](./api/native/fc_sdk.h)（同步自 [`runtime/sdk/fc_sdk.h`](../../runtime/sdk/fc_sdk.h)）  
+> 头文件：[`docs/dev/api/native/fc_sdk.h`](./api/native/fc_sdk.h)（同步自 [`runtime/sdk/fc_sdk.h`](../../runtime/sdk/fc_sdk.h)）
 > 常量与结构体大小在构建测试中通过 [`tests/sdk_c11_check.c`](../../tests/sdk_c11_check.c) 进行编译期静态断言验证。
 
 ---
@@ -15,7 +15,7 @@
 ```c
 #include "fc_sdk.h"
 
-FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi* host);
+FC_MOD_EXPORT FcResult fc_mod_init_v4(const FcHostApi* host);
 FC_MOD_EXPORT void     fc_mod_shutdown(void);
 ```
 
@@ -24,7 +24,7 @@ FC_MOD_EXPORT void     fc_mod_shutdown(void);
 ```c
 static const FcHostApi* g_host = NULL;
 
-FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi* host) {
+FC_MOD_EXPORT FcResult fc_mod_init_v4(const FcHostApi* host) {
     if (!host) return FC_ERR_INVALID_ARG;
     if (host->abi_version != FC_SDK_ABI_VERSION) return FC_ERR_ABI_MISMATCH;
     if (host->struct_size < sizeof(FcHostApi)) return FC_ERR_BUFFER_TOO_SMALL;
@@ -93,7 +93,7 @@ FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi* host) {
 
 ### 3.2 引擎帧回调与世界查询（ABI v1+）
 - `uint64_t register_frame_callback(FcFrameCallback fn, void* user_data)` / `FcResult unregister_frame_callback(uint64_t callback_id)`  
-  可在 `fc_mod_init` 注册。渲染服务就绪后，`GameRenderer` 每帧调用 `void fn(float dt_seconds, void* user_data)`；没有渲染回调时不要依靠它推进逻辑。返回值 `0` 表示注册失败。
+  可在 `fc_mod_init_v4` 注册。渲染服务就绪后，`GameRenderer` 每帧调用 `void fn(float dt_seconds, void* user_data)`；没有渲染回调时不要依靠它推进逻辑。返回值 `0` 表示注册失败。
 - `FcResult get_local_player_pos(float out_pos[3])`  
   **必须在引擎帧回调线程内调用**。
 - `FcResult raycast(const float from[3], const float to[3], int32_t flags, FcRayCastHit* out_hit)`  
@@ -101,8 +101,8 @@ FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi* host) {
 - `void* get_game_window(void)`  
   返回主游戏窗口 `HWND`（转换为 `HWND` 使用）。
 
-### 3.3 启动仲裁、中心 Inline Hook 与 Probe-then-Claim（ABI v2）
-使用前须先判断 `host->abi_version >= 2u && host->struct_size >= sizeof(FcHostApi)`。
+### 3.3 启动仲裁、中心 Inline Hook 与 Probe-then-Claim（ABI v4）
+使用前须先判断 `host->abi_version == FC_SDK_ABI_VERSION && host->struct_size >= sizeof(FcHostApi)`。
 
 1. **资源占领与释放**
    ```c
@@ -115,7 +115,7 @@ FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi* host) {
    }
    ```
    - 在 `fc_mod_shutdown()` 中调用 `host->release_resource("my-mod", ...)` 成对释放。
-   - **重要原则**：即便某些底层 Hook 需等待延迟加载的系统/引擎 DLL（如在运行时触发点再挂载），也应在 `fc_mod_init()` 阶段先用逻辑资源键同步占位。
+   - **重要原则**：即便某些底层 Hook 需等待延迟加载的系统/引擎 DLL（如在运行时触发点再挂载），也应在 `fc_mod_init_v4()` 阶段先用逻辑资源键同步占位。
 
 2. **中心 W^X 近址 Inline Hook (`hook_inline` / `unhook_inline`)**
    ```c
@@ -133,19 +133,20 @@ FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi* host) {
    );
    ```
    - 宿主统一维护 2 页 RX/RW 近址跳板池与外部字节完整性审计，无需各模组自建内存分配器或 Detours/MinHook 副本。
-   - 使用 `FC_ACCESS_LAYER` 在同一函数地址安装多层 Hook 时，非 LIFO 卸载依然安全。
+   - 使用 `FC_ACCESS_LAYER` 在同一函数地址安装多层 Hook 时，允许非 LIFO 移除入口，但不保证在途调用已返回。
 
 3. **启动探测与状态报告**
    - `uint32_t is_mod_enabled(const char* mod_id)`：探测另一模组是否启用。
    - `uint32_t is_resource_claimed(const char* resource_key, char* out_owner_buf, size_t out_owner_cap)`：探测资源当前是否已被在先模组占位。
    - `FcResult set_mod_runtime_state(const char* mod_id, FcModRuntimeState state, const char* reason)`：当探测到可退让或部分降级场景时显式汇报 `FC_MOD_STATE_PARTIAL` 或 `FC_MOD_STATE_YIELDED`。
 
-### 3.4 平台通用原语（ABI v3+）
+### 3.4 平台通用原语（ABI v4）
 
 1. **模组私有 IPC 路由（`register_ipc_handler` / `unregister_ipc_handler`）**
    - 注册到命名空间 `mod:<mod_id>.<method_name>`，桌面端 Tier-2 WPF UI 可直接通过 `ModConfigContext.InvokeModIpcAsync(methodName, params)` 实时双向通信。
-   - 模组卸载或 `fc_mod_init()` 失败回滚时，宿主自动清空该模组注册的全部 IPC 路由。
+   - 模组卸载或 `fc_mod_init_v4()` 失败回滚时，宿主自动清空该模组注册的全部 IPC 路由。
 2. **客观审计清单与确定性 SHA-256 指纹（`get_loaded_mods_manifest`）**
+   - `get_loaded_mods_manifest(records, capacity, sizeof(FcModAuditRecord), &count)`；只查询数量时传 `NULL, 0`，仍须传入正确记录尺寸。
    - 返回每个已启用模组的 `FcModAuditRecord`（含 `FcNetworkTier`、`package_sha256[32]`、`gameplay_config_sha256[32]` 以及 ABI v4 共享外部资产摘要 `shared_assets_sha256[32]`）。
 3. **通用 RTTI 与 `SettingsManager` 反射查询**
    - `find_type_info(type_name, &FcTypeInfoView)` / `find_type_field(type_name, field_name, &FcFieldInfoView)`
@@ -170,9 +171,11 @@ FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi* host) {
 
 ---
 
-## 4. `fc_mod_init()` 失败自动回滚与附加运行库 API
+## 4. `fc_mod_init_v4()` 失败自动回滚与附加运行库 API
 
-- 若 `fc_mod_init()` 返回任何非 `FC_OK` 值：宿主自动回滚该模组通过 `claim_resource` 与 `hook_inline` 登记的所有条目，将诊断状态标为 `ConflictBlocked` / `Yielded` / `Failed` 并卸载 DLL。
+- 若 `fc_mod_init_v4()` 返回任何非 `FC_OK` 值：宿主自动回滚该模组通过 `claim_resource` 与 `hook_inline` 登记的所有条目，将诊断状态标为 `ConflictBlocked` / `Yielded` / `Failed` 。已发布过原生 Hook 时，相关代码保留至进程退出。
+- 仅识别版本化初始化符号，旧导出不会进入初始化。DLL 入口不得执行模组业务逻辑。传入的 `FcConflictInfo` 必须初始化尺寸与 ABI。
+- Tick / Frame 回调抛出 C++ 异常时会被禁用，IPC 返回错误。原生 Hook 不具备通用返回边界；移除入口后，模组负责等待在途调用并在退出时清理私有状态。注册过原生 Hook 的实例返回 `FC_ERR_UNSUPPORTED`，请退出游戏。
 - 导出给进程内辅助查询的附加函数：
   - `fc_runtime_get_info(FcRuntimeInfo* out_info)`
   - `fc_runtime_request_unload(void)` 请求异步卸载整个运行时，仅供调试。离线服务也会停止，不能保证游戏继续运行。正常结束会话请退出游戏；关闭启动器不等于卸载运行时。
@@ -189,7 +192,7 @@ g++ -std=c++20 -m64 -O2 -DNDEBUG -DUNICODE -D_UNICODE -Wall -Wextra -Werror `
     -o fc_mod_example.dll
 
 # 检查导出符号与导入表（绝不允许出现 libstdc++ / libgcc / libwinpthread）
-objdump -p fc_mod_example.dll | Select-String "DLL Name:|fc_mod_init|fc_mod_shutdown"
+objdump -p fc_mod_example.dll | Select-String "DLL Name:|fc_mod_init_v4|fc_mod_shutdown"
 ```
 
 > 纯 C11 模组可使用：`gcc -std=c11 -O2 -Wall -Wextra -Werror -shared -static -static-libgcc -mcrtdll=ucrtbase ...`。

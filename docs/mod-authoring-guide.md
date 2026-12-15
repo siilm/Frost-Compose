@@ -1,6 +1,6 @@
 # Frost Compose 模组与插件开发指南
 
-> 本文档面向 **Frost Compose** 模组与 UI 插件开发者，完整覆盖原生 `.fcmod` 包格式、`mod.json` 清单契约、C11 ABI (`fc_sdk.h`)、声明式世界/资产规则（`rules/*.json`）以及 Tier-1 / Tier-2 桌面配置界面开发规范。  
+> 本文档面向 **Frost Compose** 模组与 UI 插件开发者，完整覆盖原生 `.fcmod` 包格式、`mod.json` 清单契约、C11 ABI (`fc_sdk.h`)、声明式世界/资产规则（`rules/*.json`）以及 Tier-1 / Tier-2 桌面配置界面开发规范。
 > **分章节详细文档与配套源码级 API 已整理至 [`docs/dev/`](./dev/README.md)**（含可直接复制使用的 `fc_sdk.h` 与 `FrostCompose.ModUI.Contracts`）。
 
 ---
@@ -83,7 +83,7 @@ my-mod.fcmod (或只读的 mods/my-mod/)
 | `observe` / `FC_ACCESS_OBSERVE` | 只读观测（例如遥测、视角读取、日志诊断） | **永不冲突**，可与任意模式共存。 |
 | `layer` / `FC_ACCESS_LAYER` | 可叠加分层（例如链式 Hook、UI/装备叠层规则） | `layer + layer` **安全共存**（按优先级排序执行）。 |
 | `lease` / `FC_ACCESS_LEASE` | 运行时动态租约（例如自由视角接管焦点栈） | 静态允许共存；运行时后占领者需协调或等待释放。 |
-| `replace` / `FC_ACCESS_REPLACE` | 独占替换（例如接管完整离线宿主、独占 inline hook） | 无 `compatible_with` 豁免时产生冲突：若来自纯 `cap:*` 语义声明，桌面端允许用户勾选 **「强制启动」**；若涉及物理 Hook / 资源竞争或 `fc_mod_init()` 失败，则 fail-closed 自动回滚。 |
+| `replace` / `FC_ACCESS_REPLACE` | 独占替换（例如接管完整离线宿主、独占 inline hook） | 无 `compatible_with` 豁免时产生冲突：若来自纯 `cap:*` 语义声明，桌面端允许用户勾选 **「强制启动」**；若涉及物理 Hook / 资源竞争或 `fc_mod_init_v4()` 失败，则 fail-closed 自动回滚。 |
 
 ### 3.3 示例 `mod.json` v4
 
@@ -136,7 +136,7 @@ my-mod.fcmod (或只读的 mods/my-mod/)
 ```c
 #include "sdk/fc_sdk.h"
 
-FC_MOD_EXPORT FcResult fc_mod_init(const FcHostApi* host);
+FC_MOD_EXPORT FcResult fc_mod_init_v4(const FcHostApi* host);
 FC_MOD_EXPORT void fc_mod_shutdown(void);
 ```
 
@@ -160,24 +160,24 @@ if (host->struct_size < sizeof(FcHostApi)) {
 - `register_frame_callback(FcFrameCallback fn, void* user_data)` / `unregister_frame_callback(uint64_t callback_id)`：在 `GameRenderer` 引擎线程每帧执行回调。**注意：`get_local_player_pos` 与 `raycast` 必须在引擎帧回调线程内调用。**
 - `get_local_player_pos(float out_pos[3])` / `raycast(from, to, flags, FcRayCastHit* out_hit)` / `get_game_window()`。
 
-#### 启动仲裁、中心 Hook 与状态同步（ABI v2，需检查 `host->abi_version >= 2u`）
+#### 启动仲裁、中心 Hook 与状态同步（ABI v4，需检查 `host->abi_version == FC_SDK_ABI_VERSION`）
 - `claim_resource(mod_id, resource_key, access_mode, priority, out_conflict)`
-  在 `fc_mod_init()` 安装 Hook 或加载负载前同步占位（例如 `"cap:bf1.offline_host"`、`"hook:0x..."`）。发生未豁免冲突时返回 `FC_ERR_CONFLICT`，并在 `FcConflictInfo` 中填充 `existing_owner`、`resource_key`、`existing_mode` 与 `detail`。
+  在 `fc_mod_init_v4()` 安装 Hook 或加载负载前同步占位（例如 `"cap:bf1.offline_host"`、`"hook:0x..."`）。发生未豁免冲突时返回 `FC_ERR_CONFLICT`，并在 `FcConflictInfo` 中填充 `existing_owner`、`resource_key`、`existing_mode` 与 `detail`。
 - `release_resource(mod_id, resource_key)`：释放已占位资源（建议在 `fc_mod_shutdown()` 与错误回滚路径中成对调用）。
 - `hook_inline(mod_id, target_va, detour_fn, out_trampoline, expect_bytes, expect_len, access_mode, priority, out_hook_id, out_conflict)`
   由宿主统一分配 2 页 RX/RW 近址跳板池管理的 W^X Inline Hook：
   - 支持 `EXPECT` 前导字节校验；
-  - `FC_ACCESS_LAYER` 模式下同地址按 `priority` 自动链式调度多个模组，非 LIFO 顺序卸载安全；
+  - `FC_ACCESS_LAYER` 模式下同地址按 `priority` 自动链式调度多个模组，允许非 LIFO 移除入口，模组仍须等待在途调用退出；
   - `FC_ACCESS_REPLACE` 为独占 Hook，冲突时返回 `FC_ERR_CONFLICT`。
 - `unhook_inline(uint64_t hook_id)`：安全卸载对应 Hook。
 - `is_mod_enabled(const char* mod_id)` / `is_resource_claimed(resource_key, out_owner_buf, cap)`：启动期探测其他模组或资源占用状态（Probe-then-Claim）。
 - `set_mod_runtime_state(mod_id, FcModRuntimeState state, reason)`：向宿主汇报五态运行状态（`FC_MOD_STATE_ACTIVE` / `PARTIAL` / `YIELDED` / `CONFLICT_BLOCKED` / `FAILED`），实时同步至桌面端诊断徽章。
 
-### 4.3 `fc_mod_init()` 失败自动回滚
+### 4.3 `fc_mod_init_v4()` 失败自动回滚
 
-若 `fc_mod_init()` 返回非 `FC_OK`（例如 `FC_ERR_CONFLICT` 或 `FC_ERR_YIELDED`）：
-1. 宿主会自动通过 `ResourceRegistry::rollback_mod()` 回收该模组已登记的所有资源与 Hook，并从进程中卸载对应 DLL（除非该模组已主动 Pin 自己）；
-2. 模组状态在 `get_mod_diagnostics` 中准确标记为 `ConflictBlocked` / `Yielded` / `Failed`，不会影响其余无冲突模组继续加载。
+若 `fc_mod_init_v4()` 返回非 `FC_OK`（例如 `FC_ERR_CONFLICT` 或 `FC_ERR_YIELDED`）：
+1. 宿主会自动通过 `ResourceRegistry::rollback_mod()` 回收该模组已登记的所有资源与 Hook。发布过原生 Hook 时不再允许调试热卸载，回滚时保留可能在途的代码至进程退出；
+2. 模组状态在 `get_mod_diagnostics` 中准确标记为 `ConflictBlocked` / `Yielded` / `Failed`。只有不影响硬依赖的主动退让允许继续加载；其余初始化错误中止激活并逆序回滚。
 
 ---
 
@@ -285,6 +285,6 @@ public sealed class MyModConfigProvider : IModConfigProvider
    ```
    （纯 C 模组可用 `gcc -O2 -shared -static -static-libgcc -mcrtdll=ucrtbase`。）
 2. **校验导出与导入表**：
-   - `objdump -p fc_mod_main.dll` 必须包含导出 `fc_mod_init` 与 `fc_mod_shutdown`；
+   - `objdump -p fc_mod_main.dll` 必须包含导出 `fc_mod_init_v4` 与 `fc_mod_shutdown`；
    - 导入表仅允许 Windows 系统 DLL / UCRT，不得包含 `libstdc++`、`libgcc`、`libwinpthread` 或 `msys-*`。
 3. **打包 `.fcmod`**：使用 `System.IO.Compression.ZipFile`（PowerShell 5.1 需同时 `Add-Type -AssemblyName System.IO.Compression` 与 `System.IO.Compression.FileSystem`）仅打包运行所需文件（`mod.json`、DLL、配置、`rules/`、`assets/`、`ui/*.dll` & `*.deps.json`），勿将源码 `src/` 或中间构建物 `obj/` 打入分发包。

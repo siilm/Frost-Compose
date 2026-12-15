@@ -15,6 +15,7 @@ extern "C" {
  */
 
 #define FC_SDK_ABI_VERSION             4u
+#define FC_MOD_INIT_EXPORT_NAME "fc_mod_init_v4"
 #define FC_SDK_MANIFEST_SCHEMA_VERSION 4u
 
 typedef enum FcResult {
@@ -205,7 +206,7 @@ typedef struct FcFieldInfoView {
     char     field_type_name[128];
 } FcFieldInfoView;
 
-/* Host service table passed to external/local C-ABI mod DLLs at fc_mod_init(). */
+/* Host service table passed to external/local C-ABI mod DLLs at fc_mod_init_v4(). */
 typedef struct FcHostApi {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -271,6 +272,7 @@ typedef struct FcHostApi {
     FcResult (*get_loaded_mods_manifest)(
         FcModAuditRecord* out_records,
         size_t            capacity,
+        size_t            record_size, /* sizeof(FcModAuditRecord), also for count-only queries */
         size_t*           out_count
     );
 
@@ -337,10 +339,12 @@ typedef struct FcHostApi {
 /* Query runtime status across C ABI (out_info->struct_size must be set by caller). */
 FC_API FcResult fc_runtime_get_info(FcRuntimeInfo* out_info);
 
-/* Request clean asynchronous unload of fc_runtime.dll. */
+/* Debug only. Once a raw mod detour has been published, returns FC_ERR_UNSUPPORTED; exit the game instead. */
 FC_API FcResult fc_runtime_request_unload(void);
 
-/* Entry points implemented by external/local C-ABI mod DLLs */
+/* Export fc_mod_init_v4 and fc_mod_shutdown with C linkage. No legacy init fallback.
+ * Raw detours must stop accessing mod state before shutdown releases it; the host
+ * retains published code until process exit, not the mod's private allocations. */
 typedef FcResult (*FcModInitFn)(const FcHostApi* host);
 typedef void     (*FcModShutdownFn)(void);
 

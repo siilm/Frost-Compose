@@ -3,6 +3,7 @@
 #include "core/external_asset.hpp"
 #include "core/json_mini.hpp"
 #include "core/mod_state.hpp"
+#include "core/mod_audit.hpp"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -297,61 +298,6 @@ fc::conflict::ResolutionResult resolve_mods_prelaunch(
         }
     }
 
-    auto read_text = [](const std::filesystem::path& path, std::string& out) -> bool {
-        std::ifstream ifs(path, std::ios::binary);
-        if (!ifs) return false;
-        std::ostringstream ss;
-        ss << ifs.rdbuf();
-        out = ss.str();
-        return true;
-    };
-
-    bool has_enabled_list = false;
-    std::unordered_set<std::string> enabled_ids;
-    std::string enabled_raw;
-    if (std::filesystem::exists(mods_dir, ec) && read_text(mods_dir / L"enabled_mods.json", enabled_raw)) {
-        has_enabled_list = true;
-        size_t pos = 0;
-        while (pos < enabled_raw.size()) {
-            const size_t q1 = enabled_raw.find('"', pos);
-            if (q1 == std::string::npos) break;
-            const size_t q2 = enabled_raw.find('"', q1 + 1);
-            if (q2 == std::string::npos) break;
-            std::string tok = enabled_raw.substr(q1 + 1, q2 - q1 - 1);
-            if (!tok.empty() && tok != "enabled") {
-                enabled_ids.insert(fc::conflict::to_lower_ascii(tok));
-            }
-            pos = q2 + 1;
-        }
-    }
-
-    std::vector<fc::conflict::ModManifest> manifests;
-    if (std::filesystem::exists(mods_dir, ec) && std::filesystem::is_directory(mods_dir, ec)) {
-        std::vector<std::filesystem::path> dirs;
-        for (const auto& entry : std::filesystem::directory_iterator(mods_dir, ec)) {
-            if (entry.is_directory(ec)) dirs.push_back(entry.path());
-        }
-        std::sort(dirs.begin(), dirs.end());
-
-        for (const auto& dir : dirs) {
-            std::string raw;
-            if (!read_text(dir / L"mod.json", raw)) continue;
-            fc::conflict::ModManifest m{};
-            if (!fc::conflict::parse_mod_manifest_json(raw, m)) continue;
-            if (m.id.empty()) m.id = wide_to_utf8(dir.filename().wstring());
-            const std::string low_id = fc::conflict::to_lower_ascii(m.id);
-            m.enabled = has_enabled_list ? (enabled_ids.count(low_id) > 0) : m.enabled_by_default;
-            for (const auto& rel_rule : m.rules) {
-                if (rel_rule.empty()) continue;
-                std::string r_raw;
-                if (read_text(dir / utf8_to_wide(rel_rule), r_raw)) {
-                    fc::conflict::extract_rule_claims_from_json(r_raw, m.capabilities);
-                }
-            }
-            manifests.push_back(std::move(m));
-        }
-    }
-
     fc::conflict::SolveOptions opts{};
     opts.force_launch = force_launch;
     opts.host_build = host_build.empty() ? fc::conflict::kDefaultHostBuild : host_build;
@@ -364,9 +310,9 @@ fc::conflict::ResolutionResult resolve_mods_prelaunch(
         std::string err;
         fc::assets::default_shared_assets_root(assets_root, err);
     }
-    opts.check_external_assets = !assets_root.empty();
+    opts.check_external_assets = true;
     opts.shared_assets_root = assets_root;
-    return fc::conflict::solve_mod_graph(manifests, opts);
+    return fc::audit::resolve_installed_mods(mods_dir, opts).resolution;
 }
 
 #pragma pack(push, 1)
@@ -885,7 +831,8 @@ int cmd_launch(const LaunchOptions& opt) {
     if (!persona.empty()) env_ov.emplace_back(L"FC_LSX_PERSONA_ID", persona);
     if (!opt.user_id.empty())            env_ov.emplace_back(L"FC_LSX_USER_ID", opt.user_id);
     if (!opt.language.empty())           env_ov.emplace_back(L"FC_LSX_LANGUAGE", opt.language);
-    if (!opt.mods_dir_override.empty())  env_ov.emplace_back(L"FC_MODS_DIR", opt.mods_dir_override);
+    env_ov.emplace_back(L"FC_MODS_DIR", opt.mods_dir_override.empty() ? L"" : std::filesystem::absolute(opt.mods_dir_override).wstring());
+    env_ov.emplace_back(L"FC_SHARED_ASSETS_DIR", opt.shared_assets_dir_override.empty() ? L"" : std::filesystem::absolute(opt.shared_assets_dir_override).wstring());
 
     // Non-system helper DLLs belong in the verified manifest, not in a search path.
     wchar_t system_dir[MAX_PATH]{}, windows_dir[MAX_PATH]{};
@@ -1382,19 +1329,27 @@ int cmd_asset(const std::vector<std::string>& args) {
             mods_dir = rt_dir / L"mods";
             if (!std::filesystem::exists(mods_dir, ec)) mods_dir = rt_dir / L".." / L"mods";
         }
-        if (std::filesystem::exists(mods_dir, ec) && std::filesystem::is_directory(mods_dir, ec)) {
-            for (const auto& ent : std::filesystem::directory_iterator(mods_dir, ec)) {
-                if (!ent.is_directory(ec)) continue;
+        if (!std::filesystem::is_directory(mods_dir, ec)) {
+            std::cerr << "[ERROR] Cannot establish asset references: mods directory unavailable\n";
+            return 1;
+        }
+        try {
+            for (const auto& ent : std::filesystem::directory_iterator(mods_dir)) {
+                if (!ent.is_directory() || !std::filesystem::exists(ent.path() / L"mod.json")) continue;
                 std::ifstream ifs(ent.path() / L"mod.json", std::ios::binary);
-                if (!ifs.is_open()) continue;
+                if (!ifs.is_open()) throw std::runtime_error("Cannot read mod manifest");
                 std::ostringstream ss;
                 ss << ifs.rdbuf();
                 fc::conflict::ModManifest m{};
-                if (!fc::conflict::parse_mod_manifest_json(ss.str(), m)) continue;
+                if (!fc::conflict::parse_mod_manifest_json(ss.str(), m) || !fc::audit::audit_mod_manifest(m).ok)
+                    throw std::runtime_error("Invalid mod manifest; asset cleanup cancelled");
                 for (const auto& ea : m.external_assets) {
                     refs.insert({fc::conflict::to_lower_ascii(ea.asset_id), fc::conflict::to_lower_ascii(ea.sha256)});
                 }
             }
+        } catch (const std::exception& ex) {
+            std::cerr << "[ERROR] " << ex.what() << "\n";
+            return 1;
         }
         const auto gr = fc::assets::gc_unreferenced_assets(shared_root, refs, dry_run);
         if (json_out) {

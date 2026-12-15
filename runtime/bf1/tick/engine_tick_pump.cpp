@@ -439,14 +439,20 @@ void EngineTickPump::dispatch_tick(float dt_sec, bool has_explicit_level, uintpt
         core::CallbackOwner::Lease lease(slot->owner);
         if (slot->owner && !lease) continue;
         slot->in_flight.fetch_add(1, std::memory_order_acq_rel);
-        if (slot->active.load(std::memory_order_acquire)) {
-            if (slot->fn) {
-                slot->fn(dt_sec, level_changed, slot->user_data);
-            } else if (slot->abi_fn) {
-                slot->abi_fn(dt_sec, slot->user_data);
-            }
+        struct SlotGuard {
+            std::atomic<uint32_t>& count;
+            ~SlotGuard() { count.fetch_sub(1, std::memory_order_acq_rel); }
+        } slot_guard{slot->in_flight};
+        if (!slot->active.load(std::memory_order_acquire)) continue;
+        try {
+            if (slot->fn) slot->fn(dt_sec, level_changed, slot->user_data);
+            else if (slot->abi_fn) slot->abi_fn(dt_sec, slot->user_data);
+        } catch (...) {
+            slot->active.store(false, std::memory_order_release);
+            fc::log::error("tick", "Disabled throwing tick callback", {
+                {"id", std::to_string(slot->id)}, {"owner", slot->owner ? slot->owner->id : "runtime"}
+            });
         }
-        slot->in_flight.fetch_sub(1, std::memory_order_acq_rel);
     }
 
     // Sole consumer drain with bounded task count and time budget.

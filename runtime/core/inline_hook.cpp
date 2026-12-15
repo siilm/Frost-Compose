@@ -1,4 +1,5 @@
 #include "core/inline_hook.hpp"
+#include "core/memory.hpp"
 
 #include <windows.h>
 
@@ -357,7 +358,9 @@ void InlineHookManager::relink_target_locked(ManagedTarget& t) {
 }
 
 bool InlineHookManager::restore_target_bytes(const ManagedTarget& t) {
-    if (t.target_va == 0 || t.stolen_len == 0) return false;
+    uint8_t live[sizeof(t.patch_bytes)]{};
+    if (!t.stolen_len || t.stolen_len > sizeof(live) || !fc::mem::safe_read_bytes(t.target_va, live, t.stolen_len) ||
+        std::memcmp(live, t.patch_bytes, t.stolen_len) != 0) return false;
     DWORD old_prot = 0;
     if (!VirtualProtect(reinterpret_cast<LPVOID>(t.target_va), t.stolen_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
         return false;
@@ -559,7 +562,6 @@ bool InlineHookManager::uninstall(uint64_t hook_id) {
     auto hit = hook_to_target_.find(hook_id);
     if (hit == hook_to_target_.end()) return false;
     const uintptr_t target_va = hit->second;
-    hook_to_target_.erase(hit);
 
     auto tit = targets_.find(target_va);
     if (tit == targets_.end()) return false;
@@ -567,17 +569,15 @@ bool InlineHookManager::uninstall(uint64_t hook_id) {
 
     auto cit = std::find_if(mt.chain.begin(), mt.chain.end(),
                             [hook_id](const ChainEntry& e) { return e.hook_id == hook_id; });
-    if (cit != mt.chain.end()) {
-        mt.chain.erase(cit);
-    }
-
-    if (mt.chain.empty()) {
-        relink_target_locked(mt);
-        restore_target_bytes(mt);
+    if (cit == mt.chain.end()) return false;
+    if (mt.chain.size() == 1) {
+        if (!restore_target_bytes(mt)) return false;
         targets_.erase(tit);
     } else {
+        mt.chain.erase(cit);
         relink_target_locked(mt);
     }
+    hook_to_target_.erase(hit);
     return true;
 }
 
@@ -603,12 +603,12 @@ size_t InlineHookManager::uninstall_by_owner(const std::string& owner_mod_id) {
     return removed;
 }
 
-void InlineHookManager::shutdown() {
+bool InlineHookManager::shutdown() {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& [_, mt] : targets_) {
         mt.chain.clear();
         relink_target_locked(mt);
-        restore_target_bytes(mt);
+        if (!restore_target_bytes(mt)) return false;
     }
     targets_.clear();
     hook_to_target_.clear();
@@ -619,6 +619,7 @@ void InlineHookManager::shutdown() {
         }
     }
     slabs_.clear();
+    return true;
 }
 
 std::vector<InlineHookAuditFailure> InlineHookManager::verify_integrity() const {
@@ -626,8 +627,9 @@ std::vector<InlineHookAuditFailure> InlineHookManager::verify_integrity() const 
     std::vector<InlineHookAuditFailure> failures;
     for (const auto& [va, mt] : targets_) {
         if (mt.stolen_len == 0) continue;
-        const auto* live = reinterpret_cast<const uint8_t*>(va);
-        if (std::memcmp(live, mt.patch_bytes, mt.stolen_len) != 0) {
+        uint8_t live[sizeof(mt.patch_bytes)]{};
+        if (mt.stolen_len > sizeof(live) || !fc::mem::safe_read_bytes(va, live, mt.stolen_len) ||
+            std::memcmp(live, mt.patch_bytes, mt.stolen_len) != 0) {
             char buf[128]{};
             std::snprintf(buf, sizeof(buf),
                           "managed hook entry at 0x%llX was modified externally (expected E9=0x%02X, got 0x%02X)",

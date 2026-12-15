@@ -56,7 +56,7 @@ public:
     size_t uninstall_by_owner(const std::string& owner_mod_id);
 
     /* Remove all managed hooks in reverse order and release allocated slabs. */
-    void shutdown();
+    bool shutdown();
 
     /* Verify every active managed target still has our exact E9 entry bytes (External Byte Audit). */
     std::vector<InlineHookAuditFailure> verify_integrity() const;

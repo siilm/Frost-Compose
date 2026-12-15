@@ -68,6 +68,16 @@ def smoke(root):
     run('preflight', *common, '--profile', 'invalid', expected=1)
     run('launch', '--exe', host, '--force-launch', expected=1)
     run('preflight', *common, '--dev-mode')
+    fixture_mod = root / 'audit-fixtures' / 'audit-sample'
+    fixture_mod.mkdir(parents=True)
+    write(fixture_mod / 'mod.json', dict(schema_version=4, id='audit-sample', version='1.0.0',
+         enabled_by_default=True, target_host_build='5161504', config_file='defaults.json',
+         network=dict(side='both', scope='gameplay_shared', sync_config=True)))
+    check = ['preflight', *common, '--dev-mode', '--force-launch', '--json', '--mods-dir', fixture_mod.parent]
+    (fixture_mod / 'defaults.json').write_text('{', encoding='utf-8')
+    assert json.loads(run(*check, expected=2))['error'] == 'mod_fatal'
+    write(fixture_mod / 'defaults.json', {'scale': 0.00001})
+    assert json.loads(run(*check))['mods_active'] == 1
     for args, code in [('0', 0), ('180 --exit-test', 37)]:
         report = json.loads(run('launch', *common, '--dev-mode', '--instance-id', 'early_' + generation,
                                 '--args', args, '--observe-ms', '1200', '--json', expected=8))

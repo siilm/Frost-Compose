@@ -59,6 +59,9 @@ public:
     bool                               is_mod_enabled_query(const std::string& mod_id);
 
     /* ABI v3/v4 host service implementations */
+    FcResult install_mod_hook(const char* mod_id, uintptr_t target, void* detour, void** trampoline,
+                              const uint8_t* expected, size_t length, uint32_t mode, int32_t priority,
+                              uint64_t* hook_id, FcConflictInfo* conflict);
     FcResult get_loaded_mods_manifest_abi(FcModAuditRecord* out_records, size_t capacity, size_t* out_count);
     FcResult find_type_info_abi(const char* type_name, FcTypeInfoView* out_view);
     FcResult find_type_field_abi(const char* type_name, const char* field_name, FcFieldInfoView* out_field);
@@ -81,14 +84,14 @@ private:
     static DWORD WINAPI unload_thread_proc(LPVOID param);
 
     void initialize_worker();
-    void shutdown_internal();
+    bool shutdown_internal();
     void register_ipc_methods();
     void init_host_api();
     bool ensure_rtti_catalog(bool force_refresh = false);
     std::string current_lifecycle_stage() const;
 
     bool load_mod(const std::wstring& path, std::string& out_name, std::string& out_err,
-                  const std::string& manifest_mod_id = "", FcResult* out_init_rc = nullptr);
+                  const std::string& manifest_mod_id, FcResult* out_init_rc);
     void retire_callbacks(HMODULE module, const std::shared_ptr<core::CallbackOwner>& owner);
     bool unload_mod(const std::string& name, std::string& out_err);
     fc::conflict::ResolutionResult build_merged_diagnostics_snapshot();
@@ -99,6 +102,7 @@ private:
 
     std::wstring resolve_runtime_dir() const;
 
+    HANDLE                           asset_read_lease_ = INVALID_HANDLE_VALUE;
     HANDLE                           init_thread_ = nullptr;
     HMODULE                          self_module_ = nullptr;
     std::wstring                     runtime_dir_;
@@ -133,7 +137,11 @@ private:
     std::unordered_map<std::string, std::vector<std::wstring>>       manifest_rule_paths_;
     std::filesystem::path                                            moddata_root_;
     std::filesystem::path                                            shared_assets_root_;
-    bool                                                             mod_plan_resolved_ = false;
+    std::once_flag plan_once_;
+    std::mutex config_refresh_mu_;
+    std::mutex hook_admission_mu_;
+    std::atomic<bool> raw_mod_code_published_{false};
+    void build_mod_resolution_plan();
     std::unordered_map<std::string, std::vector<std::string>> required_by_mod_;
     std::unordered_map<std::string, std::vector<uint64_t>> world_rule_ids_, asset_rule_ids_;
     void remove_manifest_rules(const std::string& id);

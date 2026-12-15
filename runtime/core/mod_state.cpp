@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -308,10 +309,10 @@ struct JParser {
                 return true;
             }
         }
-        char* endp = nullptr;
-        errno = 0;
-        const double dv = std::strtod(token.c_str(), &endp);
-        if (errno != 0 || !endp || *endp != '\0' || !std::isfinite(dv)) {
+        double dv = 0;
+        const auto end = token.data() + token.size();
+        const auto parsed = std::from_chars(token.data(), end, dv, std::chars_format::general);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(dv)) {
             err = "invalid JSON float";
             return false;
         }
@@ -493,8 +494,8 @@ void serialize_canonical(const JVal& v, std::string& out) {
         case JVal::Kind::Double: {
             char buf[64]{};
             double val = (v.d == 0.0) ? 0.0 : v.d;
-            std::snprintf(buf, sizeof(buf), "%.15g", val);
-            out += buf;
+            auto result = std::to_chars(buf, buf + sizeof(buf), val, std::chars_format::general, 17);
+            out.append(buf, result.ptr);
             break;
         }
         case JVal::Kind::String:
@@ -670,7 +671,7 @@ fs::path resolve_readonly_default_config_path(const fs::path& mod_dir, std::stri
     };
 
     if (!trim_ascii(config_file).empty()) {
-        if (auto p = check_candidate(config_file); !p.empty()) return p;
+        return check_candidate(config_file);
     }
     if (auto p = check_candidate("defaults/config.json"); !p.empty()) return p;
     return {};
@@ -741,8 +742,15 @@ LoadedConfigState load_mod_config_state(const fs::path&  mod_dir,
     LoadedConfigState out{};
     std::string default_raw;
     const fs::path def_path = resolve_readonly_default_config_path(mod_dir, config_file);
-    if (!def_path.empty() && read_file_bytes(def_path, default_raw)) {
+    if (!def_path.empty()) {
+        if (!read_file_bytes(def_path, default_raw)) {
+            out.error = "Cannot read default config (4 MiB limit)";
+            return out;
+        }
         out.has_defaults = true;
+    } else if (!config_file.empty()) {
+        out.error = "Declared default config unavailable";
+        return out;
     }
 
     fs::path cfg_dir;
@@ -750,8 +758,11 @@ LoadedConfigState load_mod_config_state(const fs::path&  mod_dir,
     std::string override_raw;
     if (resolve_mod_data_dir(moddata_root, mod_id, ModDataKind::Config, "", cfg_dir, dir_err, false)) {
         const fs::path override_path = cfg_dir / L"config.json";
-        if (read_file_bytes(override_path, override_raw)) {
-            out.has_override = true;
+        std::error_code ec;
+        out.has_override = fs::exists(override_path, ec);
+        if (ec || (out.has_override && !read_file_bytes(override_path, override_raw))) {
+            out.error = "Cannot read override config (4 MiB limit)";
+            return out;
         }
         uint8_t digest[32]{};
         std::string cur_sha;
@@ -843,7 +854,12 @@ SaveConfigResult save_mod_config_override_atomic(const fs::path&  moddata_root,
 
     std::string existing_raw;
     const fs::path cfg_file = cfg_dir / L"config.json";
-    read_file_bytes(cfg_file, existing_raw);
+    std::error_code ec;
+    const bool existed = fs::exists(cfg_file, ec);
+    if (ec || (existed && !read_file_bytes(cfg_file, existing_raw)) || canonical_override.size() > 4u * 1024u * 1024u) {
+        res.error = "Invalid or unreadable config (4 MiB limit)";
+        return res;
+    }
     uint8_t cur_digest[32]{};
     std::string cur_sha;
     fc::audit::sha256_buffer(reinterpret_cast<const uint8_t*>(existing_raw.data()),
@@ -881,6 +897,10 @@ SaveConfigResult save_mod_config_override_atomic(const fs::path&  moddata_root,
     const std::string meta_json = "{\"revision\":" + std::to_string(next_rev) +
                                   ",\"content_sha256\":\"" + new_sha + "\"}\n";
     if (!write_file_atomic(cfg_dir / L"config.meta.json", meta_json, res.error)) {
+        std::string rollback_error;
+        if (!(existed ? write_file_atomic(cfg_file, existing_raw, rollback_error) : fs::remove(cfg_file, ec))) {
+            res.error += "; failed to restore previous config, reload required";
+        }
         res.status = ConfigSaveStatus::IoError;
         return res;
     }

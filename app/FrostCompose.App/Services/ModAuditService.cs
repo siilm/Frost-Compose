@@ -119,6 +119,15 @@ public static class ModAuditService
             return result;
         }
 
+        if (!ModStateService.IsValidToken(mod.Id) || mod.Id.Length > 63 || Encoding.UTF8.GetByteCount(mod.Version) > 31 ||
+            mod.LoadStage is not ("early" or "runtime"))
+        {
+            result.Ok = false;
+            result.AuditViolation = true;
+            result.DiagnosticKind = "manifest_audit_violation";
+            result.Reason = "Invalid mod id, version length or load_stage";
+            return result;
+        }
         string targetBuild = (mod.TargetHostBuild ?? "").Trim();
         if (!ModStateService.IsValidToken(targetBuild))
         {
@@ -218,7 +227,7 @@ public static class ModAuditService
                 !ExternalAssetService.IsValidSha256Hex(sha) ||
                 !ModStateService.IsValidToken(hostB) ||
                 !ExternalAssetService.IsValidRequiredScope(reqScope) ||
-                !ExternalAssetService.IsValidSyncPolicy(syncPol))
+                !ExternalAssetService.IsValidSyncPolicy(syncPol) || (syncPol == "shared" && reqScope != "both"))
             {
                 result.Ok = false;
                 result.AuditViolation = true;
@@ -391,15 +400,19 @@ public static class ModAuditService
 
         string root = Path.GetFullPath(modDirectory);
         string rootWithSep = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
-        var files = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        var files = new SortedDictionary<string, string>(ModStateService.Utf8Order);
 
+        bool complete = true;
         void TryAddFile(string candidatePath)
         {
             if (string.IsNullOrWhiteSpace(candidatePath)) return;
             string full = Path.GetFullPath(candidatePath);
-            if (!full.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase)) return;
-            if (!File.Exists(full)) return;
-            string rel = Path.GetRelativePath(root, full).Replace('\\', '/').ToLowerInvariant();
+            if (!full.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
+            {
+                complete = false;
+                return;
+            }
+            string rel = new string(Path.GetRelativePath(root, full).Replace('\\', '/').Select(c => char.IsAsciiLetterUpper(c) ? char.ToLowerInvariant(c) : c).ToArray());
             while (rel.StartsWith("./", StringComparison.Ordinal)) rel = rel[2..];
             if (string.IsNullOrEmpty(rel)) return;
             if (rel.EndsWith(".pdb", StringComparison.Ordinal) ||
@@ -446,7 +459,7 @@ public static class ModAuditService
             TryAddFile(Path.Combine(root, manifest.ConfigFile.Trim()));
         }
 
-        if (files.Count == 0) return result;
+        if (!complete || files.Count == 0) return result;
 
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] nul = [0];

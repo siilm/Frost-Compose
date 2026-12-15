@@ -348,6 +348,14 @@ public static class ExternalAssetService
         return true;
     }
 
+    internal static FileStream BeginMaintenance(string root)
+    {
+        Directory.CreateDirectory(root);
+        string path = Path.Combine(root, ".maintenance.lock");
+        if (HasReparsePoint(root) || HasReparsePoint(path)) throw new IOException("Invalid linked asset store");
+        return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    }
+
     public static ExternalAssetImportResult ImportArchive(
         string archivePath,
         string sharedAssetsRoot,
@@ -432,8 +440,11 @@ public static class ExternalAssetService
                 return result;
             }
 
+            using var maintenance = BeginMaintenance(sharedAssetsRoot);
             string finalParent = Path.Combine(sharedAssetsRoot, validManifest.AssetId);
             string finalDir = Path.Combine(finalParent, validManifest.Sha256);
+            if (HasReparsePoint(finalParent) || HasReparsePoint(finalDir) || HasReparsePoint(Path.Combine(sharedAssetsRoot, ".staging")))
+                throw new IOException("Invalid linked asset destination");
             if (Directory.Exists(finalDir))
             {
                 var existing = VerifyInstalledAsset(sharedAssetsRoot, validManifest.AssetId, validManifest.Sha256, validManifest.Size, validManifest.TargetHostBuild);
@@ -447,7 +458,7 @@ public static class ExternalAssetService
                     result.Manifest = validManifest;
                     return result;
                 }
-                Directory.Delete(finalDir, recursive: true);
+                if (existing.Status == ExternalAssetVerifyStatus.IoError) throw new IOException(existing.Error);
             }
 
             string stagingRoot = Path.Combine(sharedAssetsRoot, ".staging");
@@ -467,6 +478,7 @@ public static class ExternalAssetService
                 while ((n = src.Read(buf, 0, buf.Length)) > 0)
                 {
                     totalRead += (ulong)n;
+                    if (totalRead > validManifest.Size) throw new InvalidDataException("Payload exceeds declared size");
                     result.PayloadBytesRead = totalRead;
                     if (abortAfterBytes > 0 && totalRead >= abortAfterBytes)
                     {
@@ -489,14 +501,17 @@ public static class ExternalAssetService
 
             WriteTextAtomic(Path.Combine(stageDir, "asset.json"), JsonSerializer.Serialize(validManifest) + "\n");
             Directory.CreateDirectory(finalParent);
-            Directory.Move(stageDir, finalDir);
-            stageDir = "";
-
-            if (!WriteTrustRecord(finalDir, validManifest))
+            string backup = stageDir + ".previous";
+            if (Directory.Exists(finalDir)) Directory.Move(finalDir, backup);
+            try { Directory.Move(stageDir, finalDir); }
+            catch
             {
-                result.Error = "failed writing trust record";
-                return result;
+                if (Directory.Exists(backup)) Directory.Move(backup, finalDir);
+                throw;
             }
+            stageDir = "";
+            if (Directory.Exists(backup)) Directory.Delete(backup, recursive: true);
+            WriteTrustRecord(finalDir, validManifest);
 
             result.Ok = true;
             result.InstalledDirectory = finalDir;
@@ -742,11 +757,13 @@ public static class ExternalAssetService
 
         try
         {
+            using var maintenance = BeginMaintenance(sharedAssetsRoot);
             string stagingRoot = Path.Combine(sharedAssetsRoot, ".staging");
             if (Directory.Exists(stagingRoot) && !HasReparsePoint(stagingRoot))
             {
                 foreach (string entry in Directory.EnumerateFileSystemEntries(stagingRoot))
                 {
+                    if (HasReparsePoint(entry) || entry.EndsWith(".previous", StringComparison.OrdinalIgnoreCase)) continue;
                     ulong sz = Directory.Exists(entry) ? DirSize(entry) : (ulong)new FileInfo(entry).Length;
                     res.RemovedStagingDirs++;
                     res.ReclaimedBytes += sz;
@@ -770,7 +787,7 @@ public static class ExternalAssetService
                 {
                     if (HasReparsePoint(verDir)) continue;
                     string shaName = Path.GetFileName(verDir).ToLowerInvariant();
-                    if (referencedPairs.Contains((idName, shaName)))
+                    if (!ModStateService.IsValidToken(idName) || !IsValidSha256Hex(shaName) || referencedPairs.Contains((idName, shaName)))
                     {
                         kept++;
                         continue;

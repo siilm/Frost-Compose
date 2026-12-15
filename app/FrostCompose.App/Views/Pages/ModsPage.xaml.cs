@@ -52,16 +52,16 @@ public partial class ModsPage : UserControl
         await Vm.VerifyAndGcExternalAssetsAsync();
     }
 
-    private void ModToggle_Click(object sender, RoutedEventArgs e)
+    private async void ModToggle_Click(object sender, RoutedEventArgs e)
     {
         if (Vm is null) return;
         if (sender is FrameworkElement { DataContext: ModPackageItem mod })
         {
-            Vm.ToggleModEnabled(mod);
+            await Vm.ToggleModEnabledAsync(mod);
         }
     }
 
-    private void OpenModConfig_Click(object sender, RoutedEventArgs e)
+    private async void OpenModConfig_Click(object sender, RoutedEventArgs e)
     {
         if (Vm is null) return;
         if (sender is not FrameworkElement { DataContext: ModPackageItem mod }) return;
@@ -79,11 +79,11 @@ public partial class ModsPage : UserControl
         };
         if (win.ShowDialog() == true)
         {
-            Vm.RefreshModCatalogLocal();
+            await Vm.RefreshModCatalogInBackgroundAsync();
         }
     }
 
-    private void UninstallMod_Click(object sender, RoutedEventArgs e)
+    private async void UninstallMod_Click(object sender, RoutedEventArgs e)
     {
         if (Vm is null) return;
         if (sender is not FrameworkElement { DataContext: ModPackageItem mod }) return;
@@ -97,7 +97,7 @@ public partial class ModsPage : UserControl
 
         if (confirm == MessageBoxResult.Yes)
         {
-            Vm.UninstallMod(mod);
+            await Vm.UninstallModAsync(mod);
         }
     }
 

@@ -201,7 +201,7 @@ FcResult host_hook_inline(
     uint64_t*       out_hook_id,
     FcConflictInfo* out_conflict) {
     if (!mod_id || !*mod_id || target_va == 0 || !detour_fn || !out_trampoline) return FC_ERR_INVALID_ARG;
-    return RuntimeHost::instance().resource_registry().hook_inline(
+    return RuntimeHost::instance().install_mod_hook(
         mod_id, static_cast<uintptr_t>(target_va), detour_fn, out_trampoline,
         expect_bytes, expect_len, access_mode, priority, out_hook_id, out_conflict);
 }
@@ -245,6 +245,7 @@ FcResult host_register_ipc_handler(
     auto owner = RuntimeHost::instance().callback_owner(reinterpret_cast<const void*>(cb));
     core::CallbackOwner::Lease lease(owner);
     if (!lease) return FC_ERR_NOT_INITIALIZED;
+    if (owner->id != to_lower_ascii(mod_id)) return FC_ERR_INVALID_ARG;
     const std::string method_copy(method_name);
     const bool ok = RuntimeHost::instance().ipc_server().register_mod_method(
         mod_id,
@@ -293,7 +294,9 @@ FcResult host_unregister_ipc_handler(const char* mod_id, const char* method_name
 FcResult host_get_loaded_mods_manifest(
     FcModAuditRecord* out_records,
     size_t            capacity,
+    size_t            record_size,
     size_t*           out_count) {
+    if (record_size != sizeof(FcModAuditRecord)) return FC_ERR_ABI_MISMATCH;
     return RuntimeHost::instance().get_loaded_mods_manifest_abi(out_records, capacity, out_count);
 }
 
@@ -445,7 +448,7 @@ DWORD WINAPI RuntimeHost::unload_thread_proc(LPVOID param) {
         CloseHandle(self->init_thread_);
         self->init_thread_ = nullptr;
     }
-    self->shutdown_internal();
+    if (!self->shutdown_internal()) return 1;
     HMODULE mod = self->self_module_;
     if (mod) {
         FreeLibraryAndExitThread(mod, 0);
@@ -1024,6 +1027,20 @@ std::shared_ptr<core::CallbackOwner> RuntimeHost::callback_owner(const void* fn)
     return it == owners_.end() ? nullptr : it->second;
 }
 
+FcResult RuntimeHost::install_mod_hook(const char* mod_id, uintptr_t target, void* detour, void** trampoline,
+                                       const uint8_t* expected, size_t length, uint32_t mode, int32_t priority,
+                                       uint64_t* hook_id, FcConflictInfo* conflict) {
+    std::lock_guard guard(hook_admission_mu_);
+    auto owner = callback_owner(detour);
+    core::CallbackOwner::Lease lease(owner);
+    if (!lease || owner->id != to_lower_ascii(mod_id)) return FC_ERR_INVALID_ARG;
+    const auto rc = resource_registry_.hook_inline(mod_id, target, detour, trampoline, expected, length,
+                                                   mode, priority, hook_id, conflict);
+    // A raw detour has no generic return boundary; keep its code and dependencies mapped until exit.
+    if (rc == FC_OK) raw_mod_code_published_.store(true);
+    return rc;
+}
+
 void RuntimeHost::retire_callbacks(HMODULE module, const std::shared_ptr<core::CallbackOwner>& owner) {
     owner->close();
     {
@@ -1127,7 +1144,7 @@ FcResult RuntimeHost::resolve_declared_asset_path_abi(
         std::lock_guard<std::mutex> lk(state_mu_);
         active_host_build = host_build_.empty() ? fc::conflict::kDefaultHostBuild : host_build_;
     }
-    if (!found_decl) {
+    if (!found_decl || asset_read_lease_ == INVALID_HANDLE_VALUE) {
         return FC_ERR_NOT_FOUND;
     }
     std::string err;
@@ -1162,6 +1179,7 @@ FcResult RuntimeHost::refresh_mod_config_snapshot_abi(const char* mod_id) {
     if (!mod_id || !*mod_id) return FC_ERR_INVALID_ARG;
     ensure_mod_resolution_plan();
 
+    std::lock_guard refresh(config_refresh_mu_);
     const std::string mod_key = to_lower_ascii(mod_id);
     fc::conflict::ModManifest manifest{};
     std::wstring mod_dir;
@@ -1183,24 +1201,24 @@ FcResult RuntimeHost::refresh_mod_config_snapshot_abi(const char* mod_id) {
         return FC_ERR_IO;
     }
 
-    fc::audit::ModFingerprintResult fp{};
-    if (!fc::audit::compute_mod_fingerprint(mod_dir, manifest, data_root, fp)) {
-        return FC_ERR_IO;
-    }
+    if (!manifest.network.sync_config) return FC_OK;
+    fc::audit::ModFingerprintResult updated;
+    if (!fc::state::compute_effective_gameplay_config_hash(mod_dir, data_root, mod_key, manifest.config_file,
+            manifest.network.sync_fields, updated.has_gameplay_config, updated.gameplay_config_sha256,
+            updated.gameplay_config_sha256_hex, err)) return FC_ERR_IO;
 
-    {
-        std::lock_guard<std::mutex> lk(mods_mu_);
-        manifest_fingerprints_[mod_key] = fp;
-        for (auto& st : mod_resolution_.mods) {
-            if (to_lower_ascii(st.id) == mod_key) {
-                st.package_sha256 = fp.package_sha256_hex;
-                st.has_gameplay_config = fp.has_gameplay_config;
-                st.gameplay_config_sha256 = fp.gameplay_config_sha256_hex;
-                st.has_shared_assets = fp.has_shared_assets;
-                st.shared_assets_sha256 = fp.shared_assets_sha256_hex;
-                break;
-            }
-        }
+    std::lock_guard lock(mods_mu_);
+    auto it = manifest_fingerprints_.find(mod_key);
+    if (it == manifest_fingerprints_.end()) return FC_ERR_NOT_FOUND;
+    auto& fp = it->second;
+    fp.has_gameplay_config = updated.has_gameplay_config;
+    fp.gameplay_config_sha256_hex = updated.gameplay_config_sha256_hex;
+    std::memcpy(fp.gameplay_config_sha256, updated.gameplay_config_sha256, 32);
+    for (auto& st : mod_resolution_.mods) {
+        if (to_lower_ascii(st.id) != mod_key) continue;
+        st.has_gameplay_config = fp.has_gameplay_config;
+        st.gameplay_config_sha256 = fp.gameplay_config_sha256_hex;
+        break;
     }
     return FC_OK;
 }
@@ -1280,7 +1298,7 @@ bool RuntimeHost::load_mod(
 
     const std::string mod_name = fc::pe::wide_to_utf8(p.filename().wstring());
     const std::string mod_name_low = to_lower_ascii(mod_name);
-    const std::string effective_id = manifest_mod_id.empty() ? mod_name : manifest_mod_id;
+    const std::string& effective_id = manifest_mod_id;
 
     {
         std::lock_guard<std::mutex> lk(mods_mu_);
@@ -1299,17 +1317,17 @@ bool RuntimeHost::load_mod(
     }
 
     auto init_fn = reinterpret_cast<FcModInitFn>(
-        reinterpret_cast<uintptr_t>(GetProcAddress(hMod, "fc_mod_init")));
+        reinterpret_cast<uintptr_t>(GetProcAddress(hMod, FC_MOD_INIT_EXPORT_NAME)));
     auto shutdown_fn = reinterpret_cast<FcModShutdownFn>(
         reinterpret_cast<uintptr_t>(GetProcAddress(hMod, "fc_mod_shutdown")));
 
     if (!init_fn || !shutdown_fn) {
         FreeLibrary(hMod);
-        out_err = "Mod DLL missing required C-ABI exports (fc_mod_init / fc_mod_shutdown)";
+        out_err = "Mod DLL missing required C-ABI exports (fc_mod_init_v4 / fc_mod_shutdown)";
         return false;
     }
 
-    auto owner = std::make_shared<core::CallbackOwner>();
+    auto owner = std::make_shared<core::CallbackOwner>(to_lower_ascii(effective_id));
     bool registered;
     {
         std::lock_guard lock(mods_mu_);
@@ -1327,14 +1345,18 @@ bool RuntimeHost::load_mod(
     if (res != FC_OK) {
         retire_callbacks(hMod, owner);
         ipc_server_.unregister_all_mod_methods(effective_id);
-        resource_registry_.rollback_mod(effective_id);
-        FreeLibrary(hMod);
+        if (!resource_registry_.rollback_mod(effective_id)) {
+            out_err = "Hook rollback failed; restart required";
+            if (out_init_rc) *out_init_rc = FC_ERR_INTERNAL;
+            return false;
+        }
+        if (!raw_mod_code_published_.load()) FreeLibrary(hMod);
         if (res == FC_ERR_CONFLICT) {
             out_err = "startup conflict detected (FC_ERR_CONFLICT); rolled back all claims and hooks";
         } else if (res == FC_ERR_YIELDED) {
             out_err = "mod self-yielded during startup (FC_ERR_YIELDED)";
         } else {
-            out_err = "fc_mod_init returned error code " + std::to_string(static_cast<int>(res));
+            out_err = "fc_mod_init_v4 returned error code " + std::to_string(static_cast<int>(res));
         }
         return false;
     }
@@ -1381,6 +1403,12 @@ bool RuntimeHost::unload_mod(const std::string& name, std::string& out_err) {
     }
 
     retire_callbacks(target.handle, target.owner);
+    const std::string effective_id = target.manifest_id;
+    ipc_server_.unregister_all_mod_methods(effective_id);
+    if (!resource_registry_.rollback_mod(effective_id)) {
+        out_err = "Hook rollback failed; restart required";
+        return false;
+    }
     if (target.shutdown_fn) {
         if (engine_tick_pump_.is_active()) {
             bool done = false;
@@ -1405,30 +1433,22 @@ bool RuntimeHost::unload_mod(const std::string& name, std::string& out_err) {
         }
     }
 
-    // Safety net: ensure any IPC handlers, hooks or resources still held by this mod are released before FreeLibrary.
-    const std::string effective_id = target.manifest_id.empty() ? target.name : target.manifest_id;
-    ipc_server_.unregister_all_mod_methods(effective_id);
-    resource_registry_.rollback_mod(effective_id);
-
     remove_manifest_rules(effective_id);
     {
         std::lock_guard lock(mods_mu_);
         std::erase_if(loaded_mods_, [&](auto& m) { return m.handle == target.handle; });
     }
-    if (target.handle) {
-        FreeLibrary(target.handle);
-    }
-
-    fc::log::info("modhost", "unloaded C-ABI mod", {{"name", target.name}});
+    const bool retain = raw_mod_code_published_.load();
+    if (target.handle && !retain) FreeLibrary(target.handle);
+    fc::log::info("modhost", retain ? "Retired mod; code retained until exit" : "Unloaded mod", {{"name", target.name}});
     return true;
 }
 
 void RuntimeHost::ensure_mod_resolution_plan() {
-    {
-        std::lock_guard<std::mutex> lk(mods_mu_);
-        if (mod_plan_resolved_) return;
-    }
+    std::call_once(plan_once_, &RuntimeHost::build_mod_resolution_plan, this);
+}
 
+void RuntimeHost::build_mod_resolution_plan() {
     std::error_code ec;
     const std::filesystem::path rt_dir(runtime_dir_);
     const std::wstring env_mods = get_env_wstr(L"FC_MODS_DIR");
@@ -1441,95 +1461,9 @@ void RuntimeHost::ensure_mod_resolution_plan() {
             mods_dir = rt_dir / L".." / L"mods";
         }
     }
-    std::vector<fc::conflict::ModManifest> manifests;
-    std::unordered_map<std::string, fc::audit::ModFingerprintResult> fingerprints;
-    std::unordered_map<std::string, fc::conflict::ModManifest> records_by_id;
-    std::unordered_map<std::string, std::wstring> dir_paths;
-    std::unordered_map<std::string, std::wstring> dll_paths;
-    std::unordered_map<std::string, std::vector<std::wstring>> rule_paths;
-
-    std::filesystem::path data_root;
-    std::filesystem::path assets_root;
+    std::filesystem::path assets_root = get_env_wstr(L"FC_SHARED_ASSETS_DIR");
     std::string root_err;
-    fc::state::default_moddata_root(data_root, root_err);
-    fc::assets::default_shared_assets_root(assets_root, root_err);
-
-    auto read_text_file = [](const std::filesystem::path& p, std::string& out) -> bool {
-        std::ifstream ifs(p, std::ios::binary);
-        if (!ifs) return false;
-        std::ostringstream ss;
-        ss << ifs.rdbuf();
-        out = ss.str();
-        return true;
-    };
-
-    bool has_enabled_list = false;
-    std::unordered_set<std::string> enabled_ids;
-    std::string enabled_raw;
-    if (std::filesystem::exists(mods_dir, ec) && read_text_file(mods_dir / L"enabled_mods.json", enabled_raw)) {
-        has_enabled_list = true;
-        size_t pos = 0;
-        while (pos < enabled_raw.size()) {
-            const size_t q1 = enabled_raw.find('"', pos);
-            if (q1 == std::string::npos) break;
-            const size_t q2 = enabled_raw.find('"', q1 + 1);
-            if (q2 == std::string::npos) break;
-            std::string tok = enabled_raw.substr(q1 + 1, q2 - q1 - 1);
-            if (!tok.empty() && tok != "enabled") {
-                enabled_ids.insert(to_lower_ascii(tok));
-            }
-            pos = q2 + 1;
-        }
-    }
-
-    if (std::filesystem::exists(mods_dir, ec) && std::filesystem::is_directory(mods_dir, ec)) {
-        std::vector<std::filesystem::path> mod_dirs;
-        for (const auto& entry : std::filesystem::directory_iterator(mods_dir, ec)) {
-            if (entry.is_directory(ec)) {
-                mod_dirs.push_back(entry.path());
-            }
-        }
-        std::sort(mod_dirs.begin(), mod_dirs.end());
-
-        for (const auto& dir : mod_dirs) {
-            std::string manifest_raw;
-            if (!read_text_file(dir / L"mod.json", manifest_raw)) {
-                continue;
-            }
-            fc::conflict::ModManifest m{};
-            if (!fc::conflict::parse_mod_manifest_json(manifest_raw, m)) {
-                fc::log::warn("modhost", "skipping malformed mod.json", {
-                    {"dir", fc::pe::wide_to_utf8(dir.wstring())}
-                });
-                continue;
-            }
-            if (m.id.empty()) {
-                m.id = fc::pe::wide_to_utf8(dir.filename().wstring());
-            }
-            const std::string low_id = to_lower_ascii(m.id);
-            m.enabled = has_enabled_list ? (enabled_ids.count(low_id) > 0) : m.enabled_by_default;
-            dir_paths[low_id] = dir.wstring();
-            if (!m.runtime_dll.empty()) {
-                dll_paths[low_id] = (dir / fc::pe::utf8_to_wide(m.runtime_dll)).wstring();
-            }
-            // Automatically extract rule:* claims from declarative rules/*.json before solving
-            for (const auto& rel_rule : m.rules) {
-                if (rel_rule.empty()) continue;
-                const std::filesystem::path rp = dir / fc::pe::utf8_to_wide(rel_rule);
-                rule_paths[low_id].push_back(rp.wstring());
-                std::string rule_raw;
-                if (read_text_file(rp, rule_raw)) {
-                    fc::conflict::extract_rule_claims_from_json(rule_raw, m.capabilities);
-                }
-            }
-            fc::audit::ModFingerprintResult fp_res{};
-            if (!data_root.empty() && fc::audit::compute_mod_fingerprint(dir.wstring(), m, data_root, fp_res)) {
-                fingerprints[low_id] = std::move(fp_res);
-            }
-            records_by_id[low_id] = m;
-            manifests.push_back(std::move(m));
-        }
-    }
+    if (assets_root.empty()) fc::assets::default_shared_assets_root(assets_root, root_err);
 
     bool force_launch = false;
     wchar_t fl_buf[16]{};
@@ -1545,20 +1479,28 @@ void RuntimeHost::ensure_mod_resolution_plan() {
         solve_opts.host_profile = host_profile_.empty() ? fc::conflict::kDefaultHostProfile : host_profile_;
         solve_opts.runtime_profile = runtime_profile_.empty() ? fc::conflict::kDefaultRuntimeProfile : runtime_profile_;
     }
-    solve_opts.check_external_assets = !assets_root.empty();
+    solve_opts.check_external_assets = true;
     solve_opts.shared_assets_root = assets_root;
 
-    auto plan = fc::conflict::solve_mod_graph(manifests, solve_opts);
-    for (auto& st : plan.mods) {
-        const auto fit = fingerprints.find(to_lower_ascii(st.id));
-        if (fit != fingerprints.end() && fit->second.ok) {
-            st.package_sha256 = fit->second.package_sha256_hex;
-            st.has_gameplay_config = fit->second.has_gameplay_config;
-            st.gameplay_config_sha256 = fit->second.gameplay_config_sha256_hex;
-            st.has_shared_assets = fit->second.has_shared_assets;
-            st.shared_assets_sha256 = fit->second.shared_assets_sha256_hex;
-        }
+    if (!assets_root.empty() && std::filesystem::is_directory(assets_root, ec) &&
+        !(GetFileAttributesW(assets_root.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        asset_read_lease_ = CreateFileW((assets_root / L".maintenance.lock").c_str(), GENERIC_READ,
+                                        FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     }
+    auto discovered = fc::audit::resolve_installed_mods(mods_dir, solve_opts);
+    const bool needs_assets = std::any_of(discovered.manifests.begin(), discovered.manifests.end(), [&](const auto& m) {
+        return !m.external_assets.empty() && std::find(discovered.resolution.load_order.begin(),
+            discovered.resolution.load_order.end(), m.id) != discovered.resolution.load_order.end();
+    });
+    if (!needs_assets && asset_read_lease_ != INVALID_HANDLE_VALUE) {
+        CloseHandle(asset_read_lease_);
+        asset_read_lease_ = INVALID_HANDLE_VALUE;
+    } else if (needs_assets && asset_read_lease_ == INVALID_HANDLE_VALUE && std::filesystem::exists(assets_root, ec)) {
+        discovered.resolution.diagnostics.push_back({conflict::Severity::Fatal, "asset_store_busy", "", "", "", "blocked",
+                                                      "Cannot acquire shared asset read lease"});
+    }
+    auto& plan = discovered.resolution;
+    auto& manifests = discovered.manifests;
     resource_registry_.seed_manifests(manifests);
     fc::log::info("modhost", "resolved unified mod dependency & conflict plan", {
         {"mods_discovered", std::to_string(plan.mods.size())},
@@ -1592,18 +1534,19 @@ void RuntimeHost::ensure_mod_resolution_plan() {
 
     std::lock_guard<std::mutex> lk(mods_mu_);
     for (const auto& manifest : manifests) {
-        auto& required = required_by_mod_[to_lower_ascii(manifest.id)];
+        const auto id = to_lower_ascii(manifest.id);
+        const std::filesystem::path dir(discovered.dirs.at(id));
+        manifest_records_[id] = manifest;
+        if (!manifest.runtime_dll.empty()) manifest_dll_paths_[id] = (dir / fc::pe::utf8_to_wide(manifest.runtime_dll)).wstring();
+        for (const auto& rel : manifest.rules) manifest_rule_paths_[id].push_back((dir / fc::pe::utf8_to_wide(rel)).wstring());
+        auto& required = required_by_mod_[id];
         for (const auto& dep : manifest.depends) required.push_back(to_lower_ascii(dep.mod));
     }
     mod_resolution_ = std::move(plan);
-    manifest_fingerprints_ = std::move(fingerprints);
-    manifest_records_ = std::move(records_by_id);
-    manifest_dirs_ = std::move(dir_paths);
-    manifest_dll_paths_ = std::move(dll_paths);
-    manifest_rule_paths_ = std::move(rule_paths);
-    moddata_root_ = std::move(data_root);
+    manifest_fingerprints_ = std::move(discovered.fingerprints);
+    manifest_dirs_ = std::move(discovered.dirs);
+    moddata_root_ = std::move(discovered.data_root);
     shared_assets_root_ = std::move(assets_root);
-    mod_plan_resolved_ = true;
 }
 
 void RuntimeHost::remove_manifest_rules(const std::string& id) {
@@ -2653,35 +2596,6 @@ void RuntimeHost::register_ipc_methods() {
         return true;
     });
 
-    ipc_server_.register_method("load_mod", [this](const std::string& params, std::string& out_res, std::string& err) {
-        if (!mods_ready_qpc_.load() || unload_requested_.load()) { err = "Mods not ready"; return false; }
-        std::string path_utf8;
-        if (!fc::json::extract_string_param(params, "path", path_utf8) || path_utf8.empty()) {
-            err = "Missing required string param: path";
-            return false;
-        }
-        std::string loaded_name;
-        if (!load_mod(fc::pe::utf8_to_wide(path_utf8), loaded_name, err)) {
-            return false;
-        }
-        out_res = "{\"loaded\":true,\"name\":" + fc::json::quote(loaded_name) + "}";
-        return true;
-    });
-
-    ipc_server_.register_method("unload_mod", [this](const std::string& params, std::string& out_res, std::string& err) {
-        if (!mods_ready_qpc_.load() || unload_requested_.load()) { err = "Mods not ready"; return false; }
-        std::string name;
-        if (!fc::json::extract_string_param(params, "name", name) || name.empty()) {
-            err = "Missing required string param: name";
-            return false;
-        }
-        if (!unload_mod(name, err)) {
-            return false;
-        }
-        out_res = "{\"unloaded\":true,\"name\":" + fc::json::quote(name) + "}";
-        return true;
-    });
-
     // ---- M3 AssetComposer IPC commands ----
     ipc_server_.register_method("asset_list_meshes", [this](const std::string& params, std::string& out_res, std::string& err) {
         if (!asset_composer_.is_ready() || !engine_tick_pump_.is_active()) {
@@ -3214,7 +3128,7 @@ void RuntimeHost::register_ipc_methods() {
 
     ipc_server_.register_method("unload", [this](const std::string&, std::string& out_res, std::string& err) {
         if (request_async_unload() != FC_OK) {
-            err = "Cannot start controlled unload";
+            err = raw_mod_code_published_.load() ? "Native mod hooks require a game restart" : "Cannot start controlled unload";
             return false;
         }
         out_res = "{\"unloading\":true}";
@@ -3222,9 +3136,9 @@ void RuntimeHost::register_ipc_methods() {
     });
 }
 
-void RuntimeHost::shutdown_internal() {
+bool RuntimeHost::shutdown_internal() {
     if (shutting_down_.exchange(true, std::memory_order_acq_rel)) {
-        return;
+        return false;
     }
 
     fc::log::info("runtime", "shutting down fc_runtime");
@@ -3307,7 +3221,10 @@ void RuntimeHost::shutdown_internal() {
 
     // 2c. Unhook Stage 0 offline bootstrap & centralized mod inline hooks before FreeLibrary.
     offline_bootstrap_.shutdown(inline_hooks_);
-    inline_hooks_.shutdown();
+    if (!inline_hooks_.shutdown()) {
+        fc::log::error("runtime", "Hook restore failed; keeping runtime mapped until process exit");
+        return false;
+    }
     resource_registry_.clear();
 
     // 3. Unmap mod DLLs in reverse order now that zero engine hooks can call into them.
@@ -3318,13 +3235,34 @@ void RuntimeHost::shutdown_internal() {
         }
     }
 
+    if (asset_read_lease_ != INVALID_HANDLE_VALUE) {
+        CloseHandle(asset_read_lease_);
+        asset_read_lease_ = INVALID_HANDLE_VALUE;
+    }
     settings_service_.shutdown();
     asset_composer_.shutdown();
     world_composer_.shutdown();
     world_service_.shutdown();
     hook_hub_.shutdown();
     fc::log::info("runtime", "fc_runtime shutdown complete");
+    {
+        std::lock_guard lock(state_mu_);
+        rtti_catalog_ = {};
+    }
+    {
+        std::lock_guard lock(mods_mu_);
+        mod_resolution_ = {};
+        manifest_records_.clear();
+        manifest_fingerprints_.clear();
+        manifest_dirs_.clear();
+        manifest_dll_paths_.clear();
+        manifest_rule_paths_.clear();
+        required_by_mod_.clear();
+        world_rule_ids_.clear();
+        asset_rule_ids_.clear();
+    }
     fc::log::Logger::instance().shutdown();
+    return true;
 }
 
 FcResult RuntimeHost::get_runtime_info(FcRuntimeInfo* out_info) {
@@ -3369,6 +3307,8 @@ FcResult RuntimeHost::get_runtime_info(FcRuntimeInfo* out_info) {
 }
 
 FcResult RuntimeHost::request_async_unload() {
+    std::lock_guard guard(hook_admission_mu_);
+    if (raw_mod_code_published_.load()) return FC_ERR_UNSUPPORTED;
     if (unload_requested_.exchange(true, std::memory_order_acq_rel)) {
         return FC_OK;
     }

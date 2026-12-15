@@ -23,6 +23,8 @@ public sealed class SchemaConfigProvider : IModConfigProvider
     private string _modDataRoot = ModStateService.DefaultModDataRoot;
     private ulong _loadedRevision;
     private string _loadedOverrideSha256 = "";
+    private Dictionary<string, JsonElement> _overrides = new();
+    private readonly Dictionary<string, object?> _initial = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly JsonSerializerOptions PrettyJson = new() { WriteIndented = true };
 
@@ -43,9 +45,15 @@ public sealed class SchemaConfigProvider : IModConfigProvider
         }
 
         var loaded = ModStateService.LoadConfigState(context.ModDirectory, _modDataRoot, context.ModId, _manifest.ConfigFile);
+        if (!loaded.Ok)
+        {
+            _context = null;
+            return new TextBlock { Text = $"配置读取失败，已禁止覆盖：{loaded.Error}", TextWrapping = TextWrapping.Wrap };
+        }
+        _overrides = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(loaded.OverrideJson)!;
         _loadedRevision = loaded.Revision;
         _loadedOverrideSha256 = loaded.OverrideSha256;
-        Dictionary<string, JsonElement> existing = ParseObjectDict(loaded.Ok ? loaded.EffectiveJson : "{}");
+        Dictionary<string, JsonElement> existing = ParseObjectDict(loaded.EffectiveJson);
 
         var rootStack = new StackPanel { Margin = new Thickness(4, 2, 10, 8) };
         var sections = _manifest.ConfigSchema ?? [];
@@ -93,6 +101,7 @@ public sealed class SchemaConfigProvider : IModConfigProvider
 
                 JsonElement? current = existing.TryGetValue(field.Key, out var val) ? val : field.DefaultValue;
                 secPanel.Children.Add(BuildFieldRow(field, current));
+                if (_getters.TryGetValue(field.Key, out var get)) _initial[field.Key] = get();
             }
 
             card.Child = secPanel;
@@ -117,19 +126,15 @@ public sealed class SchemaConfigProvider : IModConfigProvider
 
         try
         {
-            var dict = new Dictionary<string, object?>(StringComparer.Ordinal);
-            foreach (var kv in _getters)
+            var dict = new Dictionary<string, JsonElement>(_overrides, StringComparer.Ordinal);
+            foreach (var (key, get) in _getters)
             {
-                dict[kv.Key] = kv.Value();
+                var value = get();
+                if (!Equals(value, _initial[key])) dict[key] = JsonSerializer.SerializeToElement(value);
             }
-
             string overrideJson = JsonSerializer.Serialize(dict, PrettyJson);
-            var outcome = ModStateService.SaveConfigOverrideAtomic(
-                _modDataRoot,
-                _context.ModId,
-                overrideJson,
-                _loadedRevision,
-                _loadedOverrideSha256);
+            var outcome = await Task.Run(() => ModStateService.SaveConfigOverrideAtomic(
+                _modDataRoot, _context.ModId, overrideJson, _loadedRevision, _loadedOverrideSha256));
 
             if (outcome.Status != ConfigSaveStatus.Ok)
             {
@@ -139,10 +144,8 @@ public sealed class SchemaConfigProvider : IModConfigProvider
             _loadedRevision = outcome.Revision;
             _loadedOverrideSha256 = outcome.OverrideSha256;
 
-            if (_context.IsRuntimeConnected())
-            {
-                await _context.RefreshConfigSnapshotAsync();
-            }
+            _overrides = dict;
+            foreach (var (key, get) in _getters) _initial[key] = get();
             return new ModConfigSaveResult(true, $"已原子保存配置到外置状态目录 (版本 #{outcome.Revision})");
         }
         catch (Exception ex)

@@ -371,8 +371,13 @@ std::string PipeServer::dispatch_request(const std::string& payload) {
 
     std::string result_json;
     std::string err_msg;
-    if (!handler(req.params_raw, result_json, err_msg)) {
-        return fc::json::make_rpc_error(req.id_raw, -32000, err_msg.empty() ? "Handler failed" : err_msg);
+    try {
+        if (!handler(req.params_raw, result_json, err_msg)) {
+            return fc::json::make_rpc_error(req.id_raw, -32000, err_msg.empty() ? "Handler failed" : err_msg);
+        }
+    } catch (...) {
+        fc::log::error("ipc", "RPC handler threw", {{"method", req.method}});
+        return fc::json::make_rpc_error(req.id_raw, -32603, "Handler threw");
     }
 
     return fc::json::make_rpc_ok(req.id_raw, result_json.empty() ? "null" : result_json);

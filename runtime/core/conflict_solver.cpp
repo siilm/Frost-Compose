@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <map>
 #include <set>
@@ -69,7 +70,7 @@ bool parse_string_array_param(std::string_view obj_json, std::string_view key, s
         std::string s;
         if (fc::json::detail::parse_string(e, pos, s)) {
             out.push_back(std::move(s));
-        }
+        } else return false;
     }
     return true;
 }
@@ -325,9 +326,31 @@ bool parse_mod_manifest_json(std::string_view json_text, ModManifest& out) {
     fc::json::detail::skip_ws(json_text, i);
     if (i >= json_text.size() || json_text[i] != '{') return false;
 
-    double num = 0.0;
-    if (fc::json::extract_double_param(json_text, "schema_version", num)) {
-        out.schema_version = static_cast<int>(num);
+    std::string raw_field;
+    if (fc::json::extract_raw_param(json_text, "schema_version", raw_field)) {
+        const auto token = trim_ascii(raw_field);
+        if (token.empty() || token.size() > 9 || token.find_first_not_of("0123456789") != std::string::npos) return false;
+        out.schema_version = std::stoi(token);
+    }
+    for (auto key : {"runtime_dll", "id", "version", "config_file", "load_stage", "target_host_build"}) {
+        std::string value;
+        if (fc::json::extract_raw_param(json_text, key, raw_field) &&
+            (!fc::json::extract_string_param(json_text, key, value) || value.find('\0') != std::string::npos)) return false;
+    }
+    for (auto key : {"rules", "assets", "external_assets", "runtime_profiles", "target_host_profiles",
+                     "depends", "conflicts", "capabilities", "compatible_with", "load_after"}) {
+        std::vector<std::string> entries;
+        if (!fc::json::extract_raw_param(json_text, key, raw_field)) continue;
+        if (!parse_json_array_elements(raw_field, entries)) return false;
+        const std::string_view name(key);
+        const bool strings = name == "rules" || name == "load_after" || name == "runtime_profiles" || name == "target_host_profiles";
+        for (const auto& entry : entries) {
+            if (entry.empty() || entry.front() != (strings ? '"' : '{')) return false;
+            if (name == "depends" || name == "conflicts") {
+                std::string id;
+                if (!fc::json::extract_string_param(entry, "mod", id) || trim_ascii(id).empty()) return false;
+            }
+        }
     }
     fc::json::extract_string_param(json_text, "id", out.id);
     fc::json::extract_string_param(json_text, "name", out.name);
@@ -353,8 +376,11 @@ bool parse_mod_manifest_json(std::string_view json_text, ModManifest& out) {
     out.load_stage = to_lower_ascii(trim_ascii(out.load_stage));
     if (out.load_stage.empty()) out.load_stage = "runtime";
 
-    if (fc::json::extract_double_param(json_text, "priority", num)) {
-        out.priority = static_cast<int32_t>(num);
+    if (fc::json::extract_raw_param(json_text, "priority", raw_field)) {
+        const auto token = trim_ascii(raw_field);
+        const auto end = token.data() + token.size();
+        const auto parsed = std::from_chars(token.data(), end, out.priority);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
     }
     fc::json::extract_bool_param(json_text, "enabled_by_default", out.enabled_by_default);
     fc::json::extract_bool_param(json_text, "enabled", out.enabled);
@@ -371,8 +397,10 @@ bool parse_mod_manifest_json(std::string_view json_text, ModManifest& out) {
             out.network.present = true;
             fc::json::extract_string_param(net_raw, "side", out.network.side);
             fc::json::extract_string_param(net_raw, "scope", out.network.scope);
-            fc::json::extract_bool_param(net_raw, "sync_config", out.network.sync_config);
-            parse_string_array_param(net_raw, "sync_fields", out.network.sync_fields);
+            if (fc::json::extract_raw_param(net_raw, "sync_config", raw_field) &&
+                !fc::json::extract_bool_param(net_raw, "sync_config", out.network.sync_config)) return false;
+            if (fc::json::extract_raw_param(net_raw, "sync_fields", raw_field) &&
+                !parse_string_array_param(net_raw, "sync_fields", out.network.sync_fields)) return false;
         }
     }
 
@@ -628,7 +656,10 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, const S
     std::vector<ModManifest> unique_inputs;
     for (auto& m : sorted_inputs) {
         const std::string key = to_lower_ascii(m.id);
-        if (index_by_lower.count(key) > 0) continue;
+        if (index_by_lower.count(key) > 0) {
+            res.diagnostics.push_back({Severity::Fatal, "duplicate_mod_id", m.id, "", "", "blocked", "Duplicate mod ID: " + m.id});
+            return res;
+        }
         index_by_lower[key] = unique_inputs.size();
 
         ResolvedModState st{};
@@ -641,10 +672,6 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, const S
 
         const auto audit_res = fc::audit::audit_mod_manifest(m);
         st.network_tier = audit_res.network_tier;
-
-        uint8_t shared_digest[32]{};
-        fc::assets::compute_shared_assets_snapshot_hash(
-            m.external_assets, st.has_shared_assets, shared_digest, st.shared_assets_sha256);
 
         if (m.enabled) {
             if (audit_res.outdated) {
@@ -765,6 +792,15 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, const S
                                     asset_blocked = true;
                                     break;
                                 }
+                            }
+                        }
+                        if (!asset_blocked && options.check_external_assets) {
+                            uint8_t digest[32]{};
+                            if (!fc::assets::compute_shared_assets_snapshot_hash(m.external_assets, st.has_shared_assets, digest, st.shared_assets_sha256)) {
+                                st.state = LifecycleState::AuditBlocked;
+                                st.reason = "Shared asset fingerprint failed";
+                                res.diagnostics.push_back({Severity::Fatal, "fingerprint_failed", m.id, "", "", "blocked", st.reason});
+                                asset_blocked = true;
                             }
                         }
                         if (!asset_blocked) {
@@ -907,6 +943,13 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, const S
                 }
 
                 const auto& dep_mod = unique_inputs[it->second];
+                if (mod.load_stage == "early" && dep_mod.load_stage != "early") {
+                    st.state = LifecycleState::ConflictBlocked;
+                    st.reason = "Early mod requires runtime provider: " + dep_id;
+                    res.diagnostics.push_back({Severity::Fatal, "dependency_stage_mismatch", mod.id, dep_id, "dep:" + dep_key, "blocked", st.reason});
+                    changed = true;
+                    break;
+                }
                 if (!matches_version_range(dep_mod.version, dep.version)) {
                     st.state = LifecycleState::ConflictBlocked;
                     st.reason = "dependency version mismatch: " + dep_mod.id + " " + dep_mod.version +

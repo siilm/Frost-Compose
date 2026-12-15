@@ -3,12 +3,16 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <utility>
 
 namespace fc::core {
 
 // One admission gate per DLL load, never reused across reloads at the same address.
 class CallbackOwner {
 public:
+    explicit CallbackOwner(std::string mod_id = {}) : id(std::move(mod_id)) {}
+    const std::string id;
     class Lease {
     public:
         explicit Lease(std::shared_ptr<CallbackOwner> owner) : owner_(std::move(owner)) {

@@ -319,7 +319,7 @@ await RunTestAsync("ConflictSolver_SharedSsotVectorsParity", () =>
 
     using var doc = JsonDocument.Parse(File.ReadAllText(vecPath));
     var vectors = doc.RootElement.GetProperty("vectors");
-    Assert(vectors.GetArrayLength() == 22, $"Expected 22 shared vectors, got {vectors.GetArrayLength()}");
+    Assert(vectors.GetArrayLength() == 25, $"Expected 25 shared vectors, got {vectors.GetArrayLength()}");
 
     var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 
@@ -525,6 +525,15 @@ await RunTestAsync("RulesAutoExtraction_And_FcmodArchiveInstall", () =>
 
         var rA = reg.InstallFcmodArchive(pkgA);
         Assert(rA.Ok && rA.ModId == "rule-mod-a", $"Install A failed: {rA.Error}");
+        string broken = Path.Combine(tmpRoot, "broken-update.fcmod");
+        using (var zip = ZipFile.Open(broken, ZipArchiveMode.Create))
+        {
+            using var writer = new StreamWriter(zip.CreateEntry("mod.json").Open());
+            writer.Write(File.ReadAllText(Path.Combine(rA.InstalledDir, "mod.json")));
+        }
+        Assert(!reg.InstallFcmodArchive(broken).Ok, "missing declared rule must fail at staging");
+        Assert(File.Exists(Path.Combine(rA.InstalledDir, "rules", "main.json")), "failed update removed working package");
+        Assert(!Directory.EnumerateDirectories(tmpRoot, ".fc-install-*").Any(), "stage leaked");
         var rB = reg.InstallFcmodArchive(pkgB);
         Assert(rB.Ok && rB.ModId == "rule-mod-b", $"Install B failed: {rB.Error}");
 
@@ -985,6 +994,8 @@ await RunTestAsync("ModStateService_ConcurrencyConflictAndReadOnlyNoFallback", (
         Directory.CreateDirectory(modDataRoot);
         File.WriteAllText(Path.Combine(modDir, "defaults", "config.json"), """{"a":1,"b":2}""", new UTF8Encoding(false));
 
+        Assert(ModStateService.TryCanonicalizeSyncConfigJson("""{"scale":0.00001}""", null, out var normalized, out _)
+            && normalized == """{"scale":1.0000000000000001e-05}""", "native canonical exponent parity");
         var s1 = ModStateService.LoadConfigState(modDir, modDataRoot, "state-mod", "defaults/config.json");
         var s2 = ModStateService.LoadConfigState(modDir, modDataRoot, "state-mod", "defaults/config.json");
         Assert(s1.Ok && s2.Ok && s1.Revision == 0 && s2.Revision == 0, "initial load");
@@ -1065,6 +1076,15 @@ await RunTestAsync("ExternalAssetService_StreamingTamperRecoveryAndGc", () =>
         Assert(vrTamper.Status == ExternalAssetVerifyStatus.IntegrityFailed && vrTamper.Tampered,
             $"same-size tamper was not detected! status={vrTamper.Status}");
 
+        var repair = ExternalAssetService.ImportArchive(arcPath, sharedRoot, abortAfterBytes: 16384);
+        Assert(!repair.Ok && File.Exists(imp.PayloadPath), "interrupted repair must preserve installed directory");
+        using (File.Open(Path.Combine(sharedRoot, ".maintenance.lock"), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Assert(!ExternalAssetService.GcUnreferencedAssets(sharedRoot, new HashSet<(string, string)>()).Ok,
+                "GC must refuse active store");
+            Assert(!ExternalAssetService.ImportArchive(arcPath, sharedRoot).Ok, "maintenance must refuse active store");
+        }
+        Assert(ExternalAssetService.ImportArchive(arcPath, sharedRoot).Ok, "repair after release");
         // GC cleans unreferenced version and stale .staging entries
         var gc = ExternalAssetService.GcUnreferencedAssets(sharedRoot, new HashSet<(string, string)>(), dryRun: false);
         Assert(gc.Ok && gc.RemovedVersions == 1 && gc.RemovedStagingDirs >= 1, "GC should reclaim unreferenced asset & staging");

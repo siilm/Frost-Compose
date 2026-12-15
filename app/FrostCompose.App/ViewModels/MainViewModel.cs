@@ -1040,6 +1040,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         var list = paths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
         if (list.Count == 0 || IsBusy || IsImportingDatapack) return;
+        if (IsGameRunning) { SetFeedback("请先退出游戏再安装或更新模组", "warning"); return; }
 
         IsBusy = true;
         IsImportingMod = true;
@@ -1088,12 +1089,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public void ToggleModEnabled(ModPackageItem mod)
+    public async Task ToggleModEnabledAsync(ModPackageItem mod)
     {
         var enabled = Mods.Where(m => m.IsEnabled).Select(m => m.Id).ToList();
         _modRegistry.SaveEnabledModIds(enabled);
         AddLog("INFO", $"{(mod.IsEnabled ? "已启用" : "已禁用")}模组：{mod.Name}");
-        RefreshModCatalogLocal();
+        await RefreshModCatalogInBackgroundAsync();
     }
 
     public async Task ImportExternalAssetFilesAsync(IEnumerable<string> paths)
@@ -1118,7 +1119,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (imported > 0)
         {
             SetFeedback($"已导入 {imported} 个独立外部资产", "success");
-            RefreshModCatalogLocal();
+            await RefreshModCatalogInBackgroundAsync();
         }
         else
         {
@@ -1129,21 +1130,24 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public async Task VerifyAndGcExternalAssetsAsync()
     {
         string sharedRoot = ExternalAssetService.DefaultSharedAssetsRoot;
-        var refs = new HashSet<(string AssetId, string Sha256)>();
-        foreach (var mod in Mods)
-        {
-            if (mod.Manifest?.ExternalAssets is null) continue;
-            foreach (var ea in mod.Manifest.ExternalAssets)
-            {
-                if (!string.IsNullOrWhiteSpace(ea.AssetId) && !string.IsNullOrWhiteSpace(ea.Sha256))
-                {
-                    refs.Add((ea.AssetId.Trim().ToLowerInvariant(), ea.Sha256.Trim().ToLowerInvariant()));
-                }
-            }
-        }
-
+        if (IsGameRunning) { SetFeedback("请先退出游戏再维护外部资产", "warning"); return; }
         var (verifiedCount, failedCount, gcResult) = await Task.Run(() =>
         {
+            var refs = new HashSet<(string AssetId, string Sha256)>();
+            try
+            {
+                foreach (var dir in Directory.EnumerateDirectories(_modRegistry.ModsDirectory))
+                {
+                    string path = Path.Combine(dir, "mod.json");
+                    if (!File.Exists(path)) continue;
+                    var manifest = System.Text.Json.JsonSerializer.Deserialize<ModManifestDto>(File.ReadAllText(path));
+                    if (manifest is null || !ModAuditService.AuditManifest(SolverModInput.FromManifest(manifest, false)).Ok)
+                        throw new InvalidDataException($"无效清单：{path}");
+                    foreach (var ea in manifest.ExternalAssets ?? [])
+                        refs.Add((ea.AssetId.Trim().ToLowerInvariant(), ea.Sha256.Trim().ToLowerInvariant()));
+                }
+            }
+            catch (Exception ex) { return (0, 0, new ExternalAssetGcResult { Error = ex.Message }); }
             var installed = ExternalAssetService.ListInstalledAssets(sharedRoot);
             int ok = 0, fail = 0;
             foreach (var item in installed)
@@ -1159,6 +1163,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return (ok, fail, gc);
         });
 
+        if (!gcResult.Ok)
+        {
+            AddLog("ERR", gcResult.Error);
+            SetFeedback("外部资产维护未完成，请查看日志", "error");
+            return;
+        }
         AddLog(failedCount == 0 ? "OK" : "WARN",
             $"外部资产重验完成：通过 {verifiedCount}，异常 {failedCount}；安全清理未引用版本 {gcResult.RemovedVersions} 个、暂存目录 {gcResult.RemovedStagingDirs} 个");
         SetFeedback(
@@ -1166,12 +1176,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 ? $"外部资产校验通过 ({verifiedCount})，已清理 {gcResult.RemovedVersions} 个未引用版本"
                 : $"发现 {failedCount} 个外部资产完整性异常，请检查日志",
             failedCount == 0 ? "success" : "warning");
-        RefreshModCatalogLocal();
+        await RefreshModCatalogInBackgroundAsync();
     }
 
-    public void UninstallMod(ModPackageItem mod)
+    public async Task UninstallModAsync(ModPackageItem mod)
     {
-        if (mod.IsLoaded)
+        if (IsGameRunning || mod.IsLoaded)
         {
             SetFeedback("模组正在运行中，请先退出游戏后再移除", "warning");
             return;
@@ -1182,7 +1192,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             AddLog("OK", $"已移除模组：{mod.Name}");
             SetFeedback($"已移除模组 {mod.Name}", "success");
-            RefreshModCatalogLocal();
+            await RefreshModCatalogInBackgroundAsync();
         }
         else
         {
@@ -1516,19 +1526,15 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public void RefreshModCatalogLocal()
-    {
-        var (allMods, resolution) = _modRegistry.DiscoverAllModsWithResolution(_runtimeLoadedMods, forceLaunch: false);
-        ApplyModCatalog(allMods, resolution);
-    }
+    private int _catalogRequest;
 
-    // Discovery hashes every installed package, which blocks for a long time on slow disks.
-    private async Task RefreshModCatalogInBackgroundAsync()
+    public async Task RefreshModCatalogInBackgroundAsync()
     {
+        int request = ++_catalogRequest;
         var runtimeMods = _runtimeLoadedMods.ToList();
         var (allMods, resolution) = await Task.Run(
             () => _modRegistry.DiscoverAllModsWithResolution(runtimeMods, forceLaunch: false));
-        ApplyModCatalog(allMods, resolution);
+        if (request == _catalogRequest) ApplyModCatalog(allMods, resolution);
     }
 
     private void ApplyModCatalog(List<ModPackageItem> allMods, ModResolutionResult resolution)
@@ -1692,7 +1698,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     _targetGamePid = 0;
                     _ipc.SetTarget(FrostIpcClient.DefaultPipeName);
                     _runtimeLoadedMods.Clear();
-                    RefreshModCatalogLocal();
+                    await RefreshModCatalogInBackgroundAsync();
                 }
 
                 return;
@@ -1717,7 +1723,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     IsRuntimeConnected = false;
                     RuntimeStatus = null;
                     _runtimeLoadedMods.Clear();
-                    RefreshModCatalogLocal();
+                    await RefreshModCatalogInBackgroundAsync();
                 }
             }
             if (SelectedPage == AppPage.Logs && LogSourceIndex == 1 && AutoScrollLogs)

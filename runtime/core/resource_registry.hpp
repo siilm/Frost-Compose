@@ -60,8 +60,8 @@ public:
 
     FcResult unhook_inline(uint64_t hook_id);
 
-    /* Atomically uninstall all inline hooks and release all runtime resource claims owned by mod_id. */
-    void rollback_mod(const std::string& mod_id);
+    /* Failed removals remain tracked and block module release. */
+    bool rollback_mod(const std::string& mod_id);
 
     bool is_resource_claimed(const std::string& resource_key, std::string& out_owner) const;
 

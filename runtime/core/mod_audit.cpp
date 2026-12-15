@@ -1,6 +1,7 @@
 #include "core/mod_audit.hpp"
 #include "core/external_asset.hpp"
 #include "core/mod_state.hpp"
+#include "core/json_mini.hpp"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -204,6 +205,15 @@ ModAuditResult audit_mod_manifest(const fc::conflict::ModManifest& mod) {
         return out;
     }
 
+    if (!fc::state::is_valid_token(mod.id) || mod.id.size() > 63 || mod.version.size() > 31 ||
+        (mod.load_stage != "early" && mod.load_stage != "runtime")) {
+        out.ok = false;
+        out.audit_violation = true;
+        out.diagnostic_kind = "manifest_audit_violation";
+        out.reason = "Invalid mod id, version length or load_stage";
+        return out;
+    }
+
     // 2. Validate host compatibility declarations (v4)
     const std::string target_build = trim_ascii(mod.target_host_build);
     if (!fc::assets::is_valid_asset_token(target_build)) {
@@ -295,7 +305,8 @@ ModAuditResult audit_mod_manifest(const fc::conflict::ModManifest& mod) {
             !fc::assets::is_valid_sha256_hex(sha) ||
             !fc::assets::is_valid_asset_token(host_b) ||
             !fc::assets::is_valid_required_scope(req_scope) ||
-            !fc::assets::is_valid_sync_policy(sync_pol)) {
+            !fc::assets::is_valid_sync_policy(sync_pol) ||
+            (sync_pol == "shared" && req_scope != "both")) {
             out.ok = false;
             out.audit_violation = true;
             out.diagnostic_kind = "manifest_audit_violation";
@@ -454,13 +465,16 @@ bool compute_mod_fingerprint(const std::wstring&              mod_dir_w,
     // Sorted map: normalized lowercase POSIX relative path -> absolute filesystem path
     std::map<std::string, fs::path> files;
 
+    bool complete = true;
     auto add_file = [&](const fs::path& candidate) {
         std::error_code lec;
         const fs::path canon = fs::weakly_canonical(candidate, lec);
-        if (lec || !fs::is_regular_file(canon, lec)) return;
-        if (!is_inside_dir(root, canon)) return;
+        if (lec || !fs::is_regular_file(canon, lec) || !is_inside_dir(root, canon)) {
+            complete = false;
+            return;
+        }
         const fs::path rel = fs::relative(canon, root, lec);
-        if (lec) return;
+        if (lec) { complete = false; return; }
         const std::string key = normalize_rel_posix_lower(rel);
         if (key.empty() || should_ignore_payload_file(key)) return;
         files[key] = canon;
@@ -472,13 +486,17 @@ bool compute_mod_fingerprint(const std::wstring&              mod_dir_w,
     // 2. Standard immutable payload subdirectories (including read-only defaults/)
     for (const wchar_t* sub : {L"defaults", L"runtime", L"rules", L"assets", L"ui"}) {
         const fs::path sub_dir = root / sub;
-        if (!fs::exists(sub_dir, ec) || !fs::is_directory(sub_dir, ec)) continue;
-        for (const auto& entry : fs::recursive_directory_iterator(sub_dir, ec)) {
-            if (ec) break;
-            if (entry.is_regular_file(ec)) {
-                add_file(entry.path());
-            }
+        if (!fs::exists(sub_dir, ec)) {
+            if (ec) return false;
+            continue;
         }
+        if (!fs::is_directory(sub_dir, ec) || (GetFileAttributesW(sub_dir.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        for (fs::recursive_directory_iterator it(sub_dir, ec), end; it != end; it.increment(ec)) {
+            if (ec || (GetFileAttributesW(it->path().c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+            if (it->is_regular_file(ec)) add_file(it->path());
+            if (ec) return false;
+        }
+        if (ec) return false;
     }
 
     // 3. Explicitly referenced immutable payload files (runtime_dll, rules, assets, read-only config_file defaults)
@@ -499,7 +517,7 @@ bool compute_mod_fingerprint(const std::wstring&              mod_dir_w,
         add_file(root / utf8_to_wide_local(trim_ascii(mod.config_file)));
     }
 
-    if (files.empty()) {
+    if (!complete || files.empty()) {
         return false;
     }
 
@@ -527,13 +545,16 @@ bool compute_mod_fingerprint(const std::wstring&              mod_dir_w,
 
         std::ifstream ifs(abs_path, std::ios::binary);
         if (!ifs.is_open()) return false;
+        uint64_t total = 0;
         while (ifs) {
             ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
             const std::streamsize n = ifs.gcount();
+            total += static_cast<uint64_t>(n);
             if (n > 0 && !hasher.update(buf.data(), static_cast<size_t>(n))) {
                 return false;
             }
         }
+        if (ifs.bad() || total != fsize) return false;
     }
 
     if (!hasher.finish(out.package_sha256)) return false;
@@ -550,7 +571,7 @@ bool compute_mod_fingerprint(const std::wstring&              mod_dir_w,
         }
     }
 
-    // 5. Verified Shared External Assets Snapshot Hash
+    // Declaration digest; the solver separately requires successful content verification.
     if (!fc::assets::compute_shared_assets_snapshot_hash(
             mod.external_assets, out.has_shared_assets, out.shared_assets_sha256, out.shared_assets_sha256_hex)) {
         return false;
@@ -569,6 +590,97 @@ bool compute_mod_fingerprint(const std::wstring&              mod_dir,
         return false;
     }
     return compute_mod_fingerprint(mod_dir, mod, root, out);
+}
+
+ModPlan resolve_installed_mods(const std::filesystem::path& mods_dir, const conflict::SolveOptions& options) {
+    namespace fs = std::filesystem;
+    ModPlan plan;
+    auto fail = [&](const std::string& id, const std::string& reason) {
+        plan.resolution.diagnostics.push_back({conflict::Severity::Fatal, "manifest_audit_violation", id,
+                                               "", "", "blocked", reason});
+    };
+    auto read = [](const fs::path& path, std::string& text) {
+        std::ifstream file(path, std::ios::binary);
+        if (!file) return false;
+        text.assign(std::istreambuf_iterator<char>(file), {});
+        if (text.starts_with("\xef\xbb\xbf")) text.erase(0, 3);
+        return !file.bad();
+    };
+    try {
+        std::string error;
+        state::default_moddata_root(plan.data_root, error);
+        std::set<std::string> enabled;
+        const auto list = mods_dir / L"enabled_mods.json";
+        const bool explicit_list = fs::exists(list);
+        if (explicit_list) {
+            std::string raw;
+            size_t i = 0;
+            if (!read(list, raw)) { fail("", "Cannot read enabled_mods.json"); return plan; }
+            json::detail::skip_ws(raw, i);
+            if (i == raw.size() || raw[i++] != '[') { fail("", "Invalid enabled_mods.json"); return plan; }
+            json::detail::skip_ws(raw, i);
+            while (i < raw.size() && raw[i] != ']') {
+                std::string id;
+                if (!json::detail::parse_string(raw, i, id)) { fail("", "Invalid enabled mod ID"); return plan; }
+                enabled.insert(conflict::to_lower_ascii(trim_ascii(id)));
+                json::detail::skip_ws(raw, i);
+                if (i == raw.size() || raw[i] != ',') break;
+                ++i;
+                json::detail::skip_ws(raw, i);
+            }
+            if (i == raw.size() || raw[i++] != ']') { fail("", "Invalid enabled_mods.json"); return plan; }
+            json::detail::skip_ws(raw, i);
+            if (i != raw.size()) { fail("", "Invalid enabled_mods.json"); return plan; }
+        }
+        if (!fs::exists(mods_dir)) {
+            plan.resolution = conflict::solve_mod_graph({}, options);
+            return plan;
+        }
+        for (const auto& entry : fs::directory_iterator(mods_dir)) {
+            const auto& dir = entry.path();
+            if (!entry.is_directory() || !fs::exists(dir / L"mod.json")) continue;
+            const auto key = conflict::to_lower_ascii(wide_to_utf8_local(dir.filename().wstring()));
+            std::string raw;
+            conflict::ModManifest m;
+            if ((GetFileAttributesW(dir.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) ||
+                !read(dir / L"mod.json", raw) || !conflict::parse_mod_manifest_json(raw, m) ||
+                !state::is_valid_token(m.id) || conflict::to_lower_ascii(m.id) != key ||
+                !plan.dirs.emplace(key, dir.wstring()).second) {
+                fail(key, "Invalid, duplicate or misplaced manifest: " + key);
+                return plan;
+            }
+            m.enabled = explicit_list ? enabled.contains(key) : m.enabled_by_default;
+            for (const auto& rel : m.rules) {
+                const auto path = dir / utf8_to_wide_local(rel);
+                if (!is_inside_dir(dir, path)) { fail(key, "Invalid rule path"); return plan; }
+                if (read(path, raw)) conflict::extract_rule_claims_from_json(raw, m.capabilities);
+            }
+            plan.manifests.push_back(std::move(m));
+        }
+        plan.resolution = conflict::solve_mod_graph(plan.manifests, options);
+        for (auto& st : plan.resolution.mods) {
+            if (st.state != conflict::LifecycleState::Active) continue;
+            const auto key = conflict::to_lower_ascii(st.id);
+            const auto it = std::find_if(plan.manifests.begin(), plan.manifests.end(), [&](const auto& m) {
+                return conflict::to_lower_ascii(m.id) == key;
+            });
+            ModFingerprintResult fp;
+            if (it == plan.manifests.end() || plan.data_root.empty() ||
+                !compute_mod_fingerprint(plan.dirs.at(key), *it, plan.data_root, fp)) {
+                st.state = conflict::LifecycleState::AuditBlocked;
+                st.reason = "Cannot fingerprint installed payload or configuration: " + st.id;
+                fail(st.id, st.reason);
+                continue;
+            }
+            st.package_sha256 = fp.package_sha256_hex;
+            st.has_gameplay_config = fp.has_gameplay_config;
+            st.gameplay_config_sha256 = fp.gameplay_config_sha256_hex;
+            plan.fingerprints.emplace(key, std::move(fp));
+        }
+    } catch (const std::exception& ex) {
+        fail("", std::string("Mod discovery failed: ") + ex.what());
+    }
+    return plan;
 }
 
 } // namespace fc::audit

@@ -1,6 +1,31 @@
 {
   "vectors": [
     {
+      "name": "v4_shared_must_be_required_on_both_sides",
+      "force_launch": true,
+      "mods": [{"schema_version":4,"id":"optional-asset","version":"1.0.0","target_host_build":"5161504","enabled":true,
+        "network":{"side":"both","scope":"gameplay_shared"},
+        "external_assets":[{"asset_id":"sample","version":"1.0.0","target_host_build":"5161504","size":10,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","required_scope":"optional","sync_policy":"shared"}]}],
+      "expect": {"has_fatal_errors":true,"has_semantic_conflicts":false,"can_launch_normally":false,"can_force_launch":false,
+        "load_order":[],"states":{"optional-asset":"audit_blocked"},"network_tiers":{},"diagnostic_kinds":["manifest_audit_violation"]}
+    },
+    {
+      "name": "v4_unknown_stage_is_fatal",
+      "force_launch": false,
+      "mods": [{"schema_version":4,"id":"unknown-stage","version":"1.0.0","target_host_build":"5161504","enabled":true,"load_stage":"later","network":{"side":"both","scope":"gameplay_shared"}}],
+      "expect": {"has_fatal_errors":true,"has_semantic_conflicts":false,"can_launch_normally":false,"can_force_launch":false,
+        "load_order":[],"states":{"unknown-stage":"audit_blocked"},"network_tiers":{},"diagnostic_kinds":["manifest_audit_violation"]}
+    },
+    {
+      "name": "v4_early_cannot_depend_on_runtime",
+      "force_launch": false,
+      "mods": [
+        {"schema_version":4,"id":"a","version":"1.0.0","target_host_build":"5161504","enabled":true,"load_stage":"early","network":{"side":"both","scope":"gameplay_shared"},"depends":[{"mod":"b"}]},
+        {"schema_version":4,"id":"b","version":"1.0.0","target_host_build":"5161504","enabled":true,"network":{"side":"both","scope":"gameplay_shared"}}],
+      "expect": {"has_fatal_errors":true,"has_semantic_conflicts":false,"can_launch_normally":false,"can_force_launch":false,
+        "load_order":["b"],"states":{"a":"conflict_blocked","b":"active"},"network_tiers":{},"diagnostic_kinds":["dependency_stage_mismatch"]}
+    },
+    {
       "name": "freecam_camrecord_observe_lease_no_false_positive",
       "force_launch": false,
       "mods": [

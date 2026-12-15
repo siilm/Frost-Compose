@@ -44,6 +44,9 @@ _Static_assert(FC_NET_TIER_OPAQUE_CODE == 3, "FC_NET_TIER_OPAQUE_CODE must be 3"
 _Static_assert(FC_MOD_DATA_ROOT == 0 && FC_MOD_DATA_WORKSPACE == 4, "FcModDataKind values");
 _Static_assert(FC_TICK_SOURCE_NONE == 0 && FC_TICK_SOURCE_SYNTHETIC == 2, "FcTickSource values");
 
+_Static_assert(_Generic(((FcHostApi*)0)->get_loaded_mods_manifest,
+    FcResult (*)(FcModAuditRecord*, size_t, size_t, size_t*): 1, default: 0), "audit stride is mandatory");
+
 int fc_c11_abi_smoke(void) {
     FcRuntimeInfo info;
     info.struct_size = (uint32_t)sizeof(info);

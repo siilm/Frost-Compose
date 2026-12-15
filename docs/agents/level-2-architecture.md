@@ -92,7 +92,7 @@ Verify target assets and skeleton compatibility in the active bundle. Use revers
 ## 4. SDK and mod lifecycle
 
 - Follow the exact public header for structure sizes, ABI markers, return types, callback signatures, buffer capacities and ownership. Do not assume every function returns a status code. Use C-compatible values, opaque handles and explicit lifetimes; never transfer compiler-specific ownership.
-- Validate manifest, dependencies and compatibility before loading code wherever possible. Load deterministically in dependency order. During `fc_mod_init`, synchronously declare logical claims even when a physical resource appears later. Probe before claiming shared resources. Report partial activation explicitly; do not execute yielded or blocked code.
+- Validate manifest, dependencies and compatibility before loading code wherever possible. Load deterministically in dependency order. During the SDK's versioned initialization entry point, synchronously declare logical claims even when a physical resource appears later. Probe before claiming shared resources. Report partial activation explicitly; do not execute yielded or blocked code.
 - Track the owner of each claim, callback and handler. Reverse initialization on failure and shut down dependents before providers. Ensure callbacks cannot re-enter unloaded code. Use the lifecycle enum and its actual mappings, not a fixed count or inferred numeric order.
 
 ## 5. Composition and conflict policy

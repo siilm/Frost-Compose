@@ -443,11 +443,15 @@ public static class ModConflictSolver
         foreach (var m in sortedInputs)
         {
             string key = m.Id.ToLowerInvariant();
-            if (byLowerId.ContainsKey(key)) continue;
+            if (byLowerId.ContainsKey(key))
+            {
+                result.Diagnostics.Add(new ConflictDiagnostic { Severity = ConflictSeverity.Fatal,
+                    Kind = "duplicate_mod_id", ModA = m.Id, ActionTaken = "blocked", Message = $"Duplicate mod ID: {m.Id}" });
+                return result;
+            }
             byLowerId[key] = m;
 
             var audit = ModAuditService.AuditManifest(m);
-            ExternalAssetService.TryComputeSharedAssetsSnapshotHash(m.ExternalAssets, out bool hasShared, out string sharedHex);
             var st = new ResolvedModState
             {
                 Id = m.Id,
@@ -456,9 +460,7 @@ public static class ModConflictSolver
                 Priority = m.Priority,
                 LoadOrder = -1,
                 State = m.Enabled ? ModLifecycleState.Active : ModLifecycleState.Disabled,
-                NetworkTier = audit.NetworkTier,
-                HasSharedAssets = hasShared,
-                SharedAssetsSha256 = sharedHex
+                NetworkTier = audit.NetworkTier
             };
 
             if (m.Enabled)
@@ -609,6 +611,21 @@ public static class ModConflictSolver
                 st.Reason = audit.Reason;
             }
 
+            if (st.State == ModLifecycleState.Active && options.CheckExternalAssets)
+            {
+                if (!ExternalAssetService.TryComputeSharedAssetsSnapshotHash(m.ExternalAssets, out bool hasShared, out string sharedHex))
+                {
+                    st.State = ModLifecycleState.AuditBlocked;
+                    st.Reason = "Shared asset fingerprint failed";
+                    result.Diagnostics.Add(new ConflictDiagnostic { Severity = ConflictSeverity.Fatal,
+                        Kind = "fingerprint_failed", ModA = m.Id, ActionTaken = "blocked", Message = st.Reason });
+                }
+                else
+                {
+                    st.HasSharedAssets = hasShared;
+                    st.SharedAssetsSha256 = sharedHex;
+                }
+            }
             stateByLowerId[key] = st;
             result.Mods.Add(st);
         }
@@ -711,6 +728,16 @@ public static class ModConflictSolver
                         break;
                     }
 
+                    if (st.LoadStage == "early" && stateByLowerId[depKey].LoadStage != "early")
+                    {
+                        st.State = ModLifecycleState.ConflictBlocked;
+                        st.Reason = $"Early mod requires runtime provider: {depId}";
+                        result.Diagnostics.Add(new ConflictDiagnostic { Severity = ConflictSeverity.Fatal,
+                            Kind = "dependency_stage_mismatch", ModA = mod.Id, ModB = depId,
+                            Resource = "dep:" + depKey, ActionTaken = "blocked", Message = st.Reason });
+                        changed = true;
+                        break;
+                    }
                     if (!MatchesVersionRange(depMod.Version, dep.Version))
                     {
                         st.State = ModLifecycleState.ConflictBlocked;

@@ -90,7 +90,19 @@ public partial class ModConfigWindow : Window
             {
                 if (_context.IsRuntimeConnected())
                 {
-                    await _context.RefreshConfigSnapshotAsync();
+                    string? warning = null;
+                    try
+                    {
+                        var refresh = await _context.RefreshConfigSnapshotAsync();
+                        if (!refresh.Ok) warning = refresh.Error;
+                    }
+                    catch (Exception ex) { warning = ex.Message; }
+                    if (warning is not null)
+                    {
+                        _context.Log("WARN", $"[{_context.ModId}] {warning}");
+                        MessageBox.Show(this, $"配置已保存，但运行时快照刷新失败：{warning}。请重启游戏后再联机。",
+                            "模组配置", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
                 }
                 DialogResult = true;
                 Close();

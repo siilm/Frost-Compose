@@ -190,8 +190,7 @@ public static class ModStateService
             return full;
         }
 
-        string explicitPath = Check(configFile);
-        if (!string.IsNullOrEmpty(explicitPath)) return explicitPath;
+        if (!string.IsNullOrWhiteSpace(configFile)) return Check(configFile);
         return Check("defaults/config.json");
     }
 
@@ -302,6 +301,9 @@ public static class ModStateService
         sb.Append('"');
     }
 
+    internal static readonly IComparer<string> Utf8Order = Comparer<string>.Create((a, b) =>
+        Encoding.UTF8.GetBytes(a).AsSpan().SequenceCompareTo(Encoding.UTF8.GetBytes(b)));
+
     private static void SerializeCanonical(JsonNode? node, StringBuilder sb)
     {
         if (node is null)
@@ -340,7 +342,7 @@ public static class ModStateService
                 }
                 else
                 {
-                    sb.Append(dv.ToString("G15", CultureInfo.InvariantCulture));
+                    sb.Append(dv.ToString("g17", CultureInfo.InvariantCulture));
                 }
                 return;
             }
@@ -367,7 +369,7 @@ public static class ModStateService
         {
             sb.Append('{');
             bool first = true;
-            foreach (var kv in obj.OrderBy(p => p.Key, StringComparer.Ordinal))
+            foreach (var kv in obj.OrderBy(p => p.Key, Utf8Order))
             {
                 if (!first) sb.Append(',');
                 first = false;
@@ -465,6 +467,14 @@ public static class ModStateService
         }
     }
 
+    private const int ConfigLimit = 4 * 1024 * 1024;
+    private static string ReadConfig(string path)
+    {
+        if (HasReparsePoint(path) || new FileInfo(path).Length > ConfigLimit)
+            throw new IOException("Invalid config or exceeds 4 MiB");
+        return new UTF8Encoding(false, true).GetString(File.ReadAllBytes(path));
+    }
+
     private static string Sha256Utf8Hex(string text)
     {
         byte[] bytes = Encoding.UTF8.GetBytes(text);
@@ -480,11 +490,16 @@ public static class ModStateService
         var state = new LoadedModConfigState();
         string defaultRaw = "";
         string defPath = ResolveReadOnlyDefaultConfigPath(modDirectory, configFile);
+        if (string.IsNullOrEmpty(defPath) && !string.IsNullOrWhiteSpace(configFile))
+        {
+            state.Error = "Declared default config unavailable";
+            return state;
+        }
         if (!string.IsNullOrEmpty(defPath))
         {
             try
             {
-                defaultRaw = File.ReadAllText(defPath, Encoding.UTF8);
+                defaultRaw = ReadConfig(defPath);
                 state.HasDefaults = true;
             }
             catch (Exception ex)
@@ -502,11 +517,11 @@ public static class ModStateService
 
         string overrideRaw = "";
         string overridePath = Path.Combine(cfgDir, "config.json");
-        if (!HasReparsePoint(overridePath) && File.Exists(overridePath))
+        if (File.Exists(overridePath) || Directory.Exists(overridePath))
         {
             try
             {
-                overrideRaw = File.ReadAllText(overridePath, Encoding.UTF8);
+                overrideRaw = ReadConfig(overridePath);
                 state.HasOverride = true;
             }
             catch (Exception ex)
@@ -658,9 +673,9 @@ public static class ModStateService
             }
 
             string cfgFile = Path.Combine(cfgDir, "config.json");
-            string existingRaw = (!HasReparsePoint(cfgFile) && File.Exists(cfgFile))
-                ? File.ReadAllText(cfgFile, Encoding.UTF8)
-                : "";
+            bool existed = File.Exists(cfgFile);
+            string existingRaw = existed ? ReadConfig(cfgFile) : "";
+            if (Encoding.UTF8.GetByteCount(canonicalOverride) > ConfigLimit) throw new IOException("配置超过 4 MiB");
             string curSha = Sha256Utf8Hex(existingRaw);
             var meta = ReadMetaOrDefault(cfgDir, curSha);
 
@@ -686,7 +701,13 @@ public static class ModStateService
             string newSha = Sha256Utf8Hex(canonicalOverride);
             ulong nextRev = meta.Revision + 1;
             string metaJson = $"{{\"revision\":{nextRev},\"content_sha256\":\"{newSha}\"}}\n";
-            WriteFileAtomic(Path.Combine(cfgDir, "config.meta.json"), metaJson);
+            try { WriteFileAtomic(Path.Combine(cfgDir, "config.meta.json"), metaJson); }
+            catch
+            {
+                if (existed) WriteFileAtomic(cfgFile, existingRaw);
+                else File.Delete(cfgFile);
+                throw;
+            }
 
             outcome.Status = ConfigSaveStatus.Ok;
             outcome.Revision = nextRev;

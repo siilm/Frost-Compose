@@ -766,7 +766,7 @@ bool is_valid_sha256_hex(std::string_view hex) {
 
 bool is_valid_semver(std::string_view ver) {
     const std::string t = trim_ascii(ver);
-    if (t.empty() || t.size() > 32) return false;
+    if (t.empty() || t.size() > 32 || t.back() == '.') return false;
     int parts = 0;
     size_t pos = 0;
     while (pos < t.size()) {
@@ -904,6 +904,13 @@ ImportAssetResult import_fcasset_archive(const fs::path&           archive_path,
     }
 
     std::error_code ec;
+    fs::create_directories(shared_assets_root, ec);
+    WinHandle maintenance(CreateFileW((shared_assets_root / L".maintenance.lock").c_str(), GENERIC_READ,
+                                      0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (ec || !maintenance.valid() || has_reparse_point(shared_assets_root / L".staging")) {
+        res.error = "External asset store busy, linked or unavailable";
+        return res;
+    }
     fs::create_directories(shared_assets_root / L".staging", ec);
     if (ec) {
         res.error = "failed to create shared_assets staging directory";
@@ -913,7 +920,11 @@ ImportAssetResult import_fcasset_archive(const fs::path&           archive_path,
     const fs::path asset_parent = shared_assets_root / utf8_to_wide(manifest.asset_id);
     const fs::path final_dir = asset_parent / utf8_to_wide(manifest.sha256);
 
-    /* Never overwrite an already-active verified version in place. */
+    if (has_reparse_point(asset_parent) || has_reparse_point(final_dir)) {
+        res.error = "Invalid linked asset destination";
+        return res;
+    }
+    bool repair = false;
     if (fs::exists(final_dir, ec)) {
         const auto existing = verify_installed_asset(shared_assets_root, manifest.asset_id,
                                                      manifest.sha256, manifest.size,
@@ -927,8 +938,8 @@ ImportAssetResult import_fcasset_archive(const fs::path&           archive_path,
             res.manifest = manifest;
             return res;
         }
-        /* Existing directory is corrupted/incomplete; remove before atomic publish */
-        fs::remove_all(final_dir, ec);
+        if (existing.status == AssetVerifyStatus::IoError) { res.error = existing.error; return res; }
+        repair = true;
     }
 
     static std::atomic<uint64_t> s_stage_seq{1};
@@ -936,8 +947,7 @@ ImportAssetResult import_fcasset_archive(const fs::path&           archive_path,
                                     std::to_wstring(GetCurrentThreadId()) + L"_" +
                                     std::to_wstring(s_stage_seq.fetch_add(1, std::memory_order_relaxed));
     const fs::path stage_dir = shared_assets_root / L".staging" / stage_name;
-    fs::create_directories(stage_dir, ec);
-    if (ec) {
+    if (!fs::create_directory(stage_dir, ec)) {
         res.error = "failed creating staging folder";
         return res;
     }
@@ -1024,29 +1034,22 @@ ImportAssetResult import_fcasset_archive(const fs::path&           archive_path,
         return res;
     }
 
-    if (!MoveFileExW(stage_dir.c_str(), final_dir.c_str(), MOVEFILE_WRITE_THROUGH)) {
-        /* Concurrent importer may have already published the exact same content-addressed directory */
-        const auto existing = verify_installed_asset(shared_assets_root, manifest.asset_id,
-                                                     manifest.sha256, manifest.size,
-                                                     manifest.target_host_build, false);
+    const auto backup = stage_dir.wstring() + L".previous";
+    if (repair && !MoveFileExW(final_dir.c_str(), backup.c_str(), MOVEFILE_WRITE_THROUGH)) {
         cleanup_stage();
-        if (existing.status == AssetVerifyStatus::Ok) {
-            res.ok = true;
-            res.already_installed = true;
-            res.installed_dir = final_dir;
-            res.payload_path = existing.payload_path;
-            res.manifest = manifest;
-            return res;
-        }
-        res.error = "failed atomic publish of external asset directory";
+        res.error = "Cannot stage previous asset version";
         return res;
     }
-
-    /* Record FileId + NTFS USN after atomic move so the record matches the final directory entry. */
-    if (!write_trust_record_for_payload(final_dir, manifest)) {
-        res.error = "asset published but failed writing trust metadata";
+    if (!MoveFileExW(stage_dir.c_str(), final_dir.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        res.error = "Failed atomic publish of external asset directory";
+        if (repair && !MoveFileExW(backup.c_str(), final_dir.c_str(), MOVEFILE_WRITE_THROUGH))
+            res.error += "; previous version retained in .staging";
+        cleanup_stage();
         return res;
     }
+    if (repair) fs::remove_all(backup, ec);
+    // The record is a cache; failure requires a full verification on next use.
+    write_trust_record_for_payload(final_dir, manifest);
 
     res.ok = true;
     res.installed_dir = final_dir;
@@ -1233,11 +1236,15 @@ GcAssetsResult gc_unreferenced_assets(const fs::path&                           
         return res;
     }
 
+    WinHandle maintenance(CreateFileW((shared_assets_root / L".maintenance.lock").c_str(), GENERIC_READ,
+                                      0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!maintenance.valid()) { res.error = "External asset store busy"; return res; }
     // 1. Clean abandoned .staging subdirectories
     const fs::path staging_root = shared_assets_root / L".staging";
     if (fs::exists(staging_root, ec) && fs::is_directory(staging_root, ec) && !has_reparse_point(staging_root)) {
         for (const auto& ent : fs::directory_iterator(staging_root, ec)) {
-            if (ec) break;
+            if (ec) { res.error = "Cannot enumerate staging"; return res; }
+            if (has_reparse_point(ent.path()) || ent.path().extension() == L".previous") continue;
             const uint64_t bytes = ent.is_directory(ec) ? compute_dir_size(ent.path())
                                                         : static_cast<uint64_t>(ent.file_size(ec));
             res.removed_staging_dirs++;
@@ -1245,6 +1252,7 @@ GcAssetsResult gc_unreferenced_assets(const fs::path&                           
             res.removed_entries.push_back(".staging/" + ent.path().filename().string());
             if (!dry_run) {
                 fs::remove_all(ent.path(), ec);
+                if (ec) { res.error = ec.message(); return res; }
             }
         }
     }
@@ -1259,7 +1267,7 @@ GcAssetsResult gc_unreferenced_assets(const fs::path&                           
         for (const auto& ver_ent : fs::directory_iterator(id_ent.path(), ec)) {
             if (ec || !ver_ent.is_directory(ec) || has_reparse_point(ver_ent.path())) continue;
             const std::string sha_str = to_lower_ascii(ver_ent.path().filename().string());
-            if (referenced_pairs.count({id_str, sha_str}) > 0) {
+            if (!is_valid_asset_token(id_str) || !is_valid_sha256_hex(sha_str) || referenced_pairs.count({id_str, sha_str}) > 0) {
                 ++kept;
                 continue;
             }
@@ -1269,6 +1277,7 @@ GcAssetsResult gc_unreferenced_assets(const fs::path&                           
             res.removed_entries.push_back(id_str + "/" + sha_str);
             if (!dry_run) {
                 fs::remove_all(ver_ent.path(), ec);
+                if (ec) { res.error = ec.message(); return res; }
             }
         }
         if (kept == 0 && !dry_run) {

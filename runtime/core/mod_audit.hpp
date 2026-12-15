@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace fc::audit {
 
@@ -30,6 +31,16 @@ struct ModFingerprintResult {
     std::string shared_assets_sha256_hex;
     size_t      hashed_file_count = 0;
 };
+
+struct ModPlan {
+    conflict::ResolutionResult resolution;
+    std::vector<conflict::ModManifest> manifests;
+    std::unordered_map<std::string, ModFingerprintResult> fingerprints;
+    std::unordered_map<std::string, std::wstring> dirs;
+    std::filesystem::path data_root;
+};
+
+ModPlan resolve_installed_mods(const std::filesystem::path& mods_dir, const conflict::SolveOptions& options);
 
 /* Pure, deterministic helpers (mirrored verbatim in C# ModAuditService.cs). */
 bool is_valid_network_side(std::string_view side);
