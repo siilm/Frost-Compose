@@ -256,64 +256,45 @@ DecodedInsn decode_x64_insn(const uint8_t* p, size_t max_len) {
     return res;
 }
 
-bool write_code_bytes_wx(uint8_t* code_page_base, size_t offset, const void* src, size_t len) {
-    DWORD old_prot = 0;
-    if (!VirtualProtect(code_page_base, kPageBytes, PAGE_READWRITE, &old_prot)) {
-        return false;
-    }
-    std::memcpy(code_page_base + offset, src, len);
-    DWORD dummy = 0;
-    VirtualProtect(code_page_base, kPageBytes, PAGE_EXECUTE_READ, &dummy);
-    FlushInstructionCache(GetCurrentProcess(), code_page_base + offset, len);
-    return true;
-}
-
-} // namespace
-
-InlineHookManager::~InlineHookManager() {
-    shutdown();
-}
-
-InlineHookManager::Slab* InlineHookManager::acquire_slab_near(uintptr_t target_va, size_t need_code, size_t need_slots) {
-    const size_t max_slots = kPageBytes / sizeof(void*);
-    for (auto& slab : slabs_) {
-        if (!slab.base) continue;
-        const uintptr_t code_va = reinterpret_cast<uintptr_t>(slab.base) + slab.code_used;
-        if (slab.code_used + need_code <= kPageBytes &&
-            slab.slot_count + need_slots <= max_slots &&
-            within_rel32(target_va + 5u, code_va) &&
-            within_rel32(code_va + need_code, target_va + 32u)) {
-            return &slab;
-        }
+// The install mutex does not stop threads executing previously published stubs.
+// Build privately, seal once, then transfer ownership before exposing any pointer.
+struct PendingSlab {
+    explicit PendingSlab(uintptr_t target_va) : base(static_cast<uint8_t*>(alloc_near_slab(target_va))) {}
+    PendingSlab(const PendingSlab&) = delete;
+    PendingSlab& operator=(const PendingSlab&) = delete;
+    ~PendingSlab() {
+        if (base) VirtualFree(base, 0, MEM_RELEASE);
     }
 
-    void* mem = alloc_near_slab(target_va);
-    if (!mem) return nullptr;
+    bool add_stub(void* initial_target, void*& out_stub, void**& out_slot);
 
-    // Make Page 0 RX (W^X), keep Page 1 RW for atomic pointer slots
-    DWORD old_prot = 0;
-    if (!VirtualProtect(mem, kPageBytes, PAGE_EXECUTE_READ, &old_prot)) {
-        VirtualFree(mem, 0, MEM_RELEASE);
-        return nullptr;
+    bool seal(std::vector<uint8_t*>& slabs) {
+        DWORD old_prot = 0;
+        if (!base || !code_used || !VirtualProtect(base, kPageBytes, PAGE_EXECUTE_READ, &old_prot) ||
+            !FlushInstructionCache(GetCurrentProcess(), base, code_used)) return false;
+        slabs.push_back(base);
+        base = nullptr;
+        return true;
     }
 
-    slabs_.push_back(Slab{static_cast<uint8_t*>(mem), 0, 0});
-    return &slabs_.back();
-}
+    uint8_t* base;
+    size_t code_used = 0;
+    size_t slot_count = 0;
+};
 
-bool InlineHookManager::alloc_stub_and_slot(Slab* slab, void* initial_target, void*& out_stub, void**& out_slot) {
-    if (!slab || !slab->base) return false;
+bool PendingSlab::add_stub(void* initial_target, void*& out_stub, void**& out_slot) {
+    if (!base) return false;
     const size_t max_slots = kPageBytes / sizeof(void*);
     // Align stub to 8 bytes
-    const size_t aligned_code = (slab->code_used + 7u) & ~size_t(7u);
-    if (aligned_code + 8u > kPageBytes || slab->slot_count + 1u > max_slots) {
+    const size_t aligned_code = (code_used + 7u) & ~size_t(7u);
+    if (aligned_code + 8u > kPageBytes || slot_count >= max_slots) {
         return false;
     }
 
-    auto** slot_ptr = reinterpret_cast<void**>(slab->base + kPageBytes) + slab->slot_count;
+    auto** slot_ptr = reinterpret_cast<void**>(base + kPageBytes) + slot_count;
     *slot_ptr = initial_target;
 
-    const uintptr_t stub_va = reinterpret_cast<uintptr_t>(slab->base + aligned_code);
+    const uintptr_t stub_va = reinterpret_cast<uintptr_t>(base + aligned_code);
     const uintptr_t slot_va = reinterpret_cast<uintptr_t>(slot_ptr);
     const intptr_t disp = static_cast<intptr_t>(slot_va) - static_cast<intptr_t>(stub_va + 6u);
     if (disp < INT32_MIN || disp > INT32_MAX) return false;
@@ -326,15 +307,18 @@ bool InlineHookManager::alloc_stub_and_slot(Slab* slab, void* initial_target, vo
     stub_bytes[6] = 0xCCu;
     stub_bytes[7] = 0xCCu;
 
-    if (!write_code_bytes_wx(slab->base, aligned_code, stub_bytes, sizeof(stub_bytes))) {
-        return false;
-    }
-
-    slab->code_used = aligned_code + sizeof(stub_bytes);
-    slab->slot_count += 1u;
+    std::memcpy(base + aligned_code, stub_bytes, sizeof(stub_bytes));
+    code_used = aligned_code + sizeof(stub_bytes);
+    ++slot_count;
     out_stub = reinterpret_cast<void*>(stub_va);
     out_slot = slot_ptr;
     return true;
+}
+
+} // namespace
+
+InlineHookManager::~InlineHookManager() {
+    shutdown();
 }
 
 void InlineHookManager::relink_target_locked(ManagedTarget& t) {
@@ -403,22 +387,24 @@ bool InlineHookManager::install(
             }
         }
 
-        Slab* slab = acquire_slab_near(target_va, 16u, 1u);
-        if (!slab) {
-            out_err = "failed to allocate near W^X slab for chained next-hop stub";
-            return false;
-        }
+        PendingSlab slab(target_va);
         void* next_stub = nullptr;
         void** next_slot = nullptr;
-        if (!alloc_stub_and_slot(slab, target.orig_trampoline, next_stub, next_slot)) {
+        if (!slab.add_stub(target.orig_trampoline, next_stub, next_slot)) {
             out_err = "failed to allocate next-hop stub";
             return false;
         }
 
         const uint64_t hid = next_hook_id_++;
+        ChainEntry entry{hid, owner_mod_id, priority, detour_fn, next_stub, next_slot};
+        target.chain.reserve(target.chain.size() + 1);
+        if (!slab.seal(slabs_)) {
+            out_err = "failed to seal or flush next-hop code page";
+            return false;
+        }
         std::atomic_ref<void*>(*out_trampoline).store(next_stub, std::memory_order_release);
         MemoryBarrier();
-        target.chain.push_back(ChainEntry{hid, owner_mod_id, priority, detour_fn, next_stub, next_slot});
+        target.chain.push_back(std::move(entry));
         relink_target_locked(target);
 
         hook_to_target_[hid] = target_va;
@@ -453,22 +439,15 @@ bool InlineHookManager::install(
         stolen += d.len;
     }
 
-    // Allocate near W^X slab: trampoline (~48B) + entry stub (8B) + next stub (8B), and 2 pointer slots
-    Slab* slab = acquire_slab_near(target_va, 64u, 2u);
-    if (!slab) {
+    PendingSlab slab(target_va);
+    if (!slab.base) {
         out_err = "failed to allocate +-2GB W^X trampoline slab";
         return false;
     }
 
-    const size_t tramp_off = (slab->code_used + 15u) & ~size_t(15u);
     const size_t tramp_size = stolen + 14u; // stolen + FF 25 00 00 00 00 <abs64>
-    if (tramp_off + tramp_size + 24u > kPageBytes) {
-        out_err = "slab code space exhausted";
-        return false;
-    }
-
-    uint8_t tramp_buf[48]{};
-    const uintptr_t tramp_va = reinterpret_cast<uintptr_t>(slab->base + tramp_off);
+    auto* tramp_buf = slab.base;
+    const uintptr_t tramp_va = reinterpret_cast<uintptr_t>(tramp_buf);
     size_t cur_off = 0;
     for (const auto& ins : insns) {
         std::memcpy(tramp_buf + cur_off, code + cur_off, ins.len);
@@ -495,19 +474,15 @@ bool InlineHookManager::install(
     const uint64_t resume_va = static_cast<uint64_t>(target_va + stolen);
     std::memcpy(tramp_buf + stolen + 6, &resume_va, sizeof(resume_va));
 
-    if (!write_code_bytes_wx(slab->base, tramp_off, tramp_buf, tramp_size)) {
-        out_err = "failed writing trampoline page";
-        return false;
-    }
-    slab->code_used = tramp_off + tramp_size;
+    slab.code_used = tramp_size;
 
-    void* orig_tramp_ptr = reinterpret_cast<void*>(tramp_va);
+    void* orig_tramp_ptr = tramp_buf;
     void* entry_stub = nullptr;
     void** head_slot = nullptr;
     void* next_stub = nullptr;
     void** next_slot = nullptr;
-    if (!alloc_stub_and_slot(slab, detour_fn, entry_stub, head_slot) ||
-        !alloc_stub_and_slot(slab, orig_tramp_ptr, next_stub, next_slot)) {
+    if (!slab.add_stub(detour_fn, entry_stub, head_slot) ||
+        !slab.add_stub(orig_tramp_ptr, next_stub, next_slot)) {
         out_err = "failed allocating entry/next-hop stubs";
         return false;
     }
@@ -535,17 +510,21 @@ bool InlineHookManager::install(
     mt.chain.push_back(ChainEntry{hid, owner_mod_id, priority, detour_fn, next_stub, next_slot});
     relink_target_locked(mt);
 
-    // Publish trampoline pointer BEFORE patching target_va so concurrent callers entering detour_fn
-    // immediately observe a valid next-hop pointer.
-    std::atomic_ref<void*>(*out_trampoline).store(next_stub, std::memory_order_release);
-    MemoryBarrier();
-
+    if (!slab.seal(slabs_)) {
+        out_err = "failed to seal or flush trampoline code page";
+        return false;
+    }
     DWORD old_prot = 0;
     if (!VirtualProtect(reinterpret_cast<LPVOID>(target_va), stolen, PAGE_EXECUTE_READWRITE, &old_prot)) {
-        std::atomic_ref<void*>(*out_trampoline).store(nullptr, std::memory_order_release);
+        VirtualFree(slabs_.back(), 0, MEM_RELEASE);
+        slabs_.pop_back();
         out_err = "VirtualProtect failed on target_va";
         return false;
     }
+
+    // Publish the callable next hop before the detour becomes reachable.
+    std::atomic_ref<void*>(*out_trampoline).store(next_stub, std::memory_order_release);
+    MemoryBarrier();
     std::memcpy(reinterpret_cast<void*>(target_va), mt.patch_bytes, stolen);
     FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(target_va), stolen);
     DWORD dummy = 0;
@@ -612,12 +591,7 @@ bool InlineHookManager::shutdown() {
     }
     targets_.clear();
     hook_to_target_.clear();
-    for (auto& slab : slabs_) {
-        if (slab.base) {
-            VirtualFree(slab.base, 0, MEM_RELEASE);
-            slab.base = nullptr;
-        }
-    }
+    for (auto* base : slabs_) VirtualFree(base, 0, MEM_RELEASE);
     slabs_.clear();
     return true;
 }

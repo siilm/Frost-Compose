@@ -115,3 +115,9 @@ Add only confirmed, non-obvious lessons in `Symptom → Root cause → Fix / Rul
 - **Symptom:** A presentation change appears successful, but a later lifecycle event crashes.
 - **Root cause:** A global startup setting also controlled allocation of state subsequently assumed to exist.
 - **Fix / Rule:** Check initialization dependencies before changing global state. Scope reversible changes to the owner and verify the next lifecycle event, reset and shutdown, not just the immediate UI result.
+
+## 19. General — Installing another hook can fault an existing trampoline
+
+- **Symptom:** Intermittent execute access violation at an intact jump stub while hooks are being installed.
+- **Root cause:** Reopening a shared RX page as RW to append code removes execute permission for every stub on it. The installer lock does not serialize callers.
+- **Fix / Rule:** Build on private RW pages, seal code RX and flush the instruction cache before publication. Never reopen published code pages; relink through separate RW slots. Exercise live calls during both new-target and chained installs.

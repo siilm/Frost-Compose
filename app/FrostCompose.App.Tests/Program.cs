@@ -1210,6 +1210,27 @@ await RunTestAsync("DatapackV3_SourcesIsolationAndRollback", async () =>
     finally { Directory.Delete(root, true); }
 });
 
+await RunTestAsync("HomePage_LoadsWithApplicationResources", () =>
+{
+    Exception? failure = null;
+    var sta = new Thread(() =>
+    {
+        var app = new FrostCompose.App.App();
+        try
+        {
+            app.InitializeComponent();
+            _ = new FrostCompose.App.Views.Pages.HomePage();
+        }
+        catch (Exception ex) { failure = ex; }
+        finally { app.Shutdown(); }
+    });
+    sta.SetApartmentState(ApartmentState.STA);
+    sta.Start();
+    sta.Join();
+    if (failure != null) throw new InvalidOperationException(failure.ToString(), failure);
+    return Task.CompletedTask;
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
 

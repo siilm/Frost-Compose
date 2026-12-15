@@ -745,6 +745,65 @@ void test_inline_hook_chaining_and_audit() {
     EXPECT_TRUE(call_a(10, 5) == 35);
 }
 
+void test_inline_hook_live_slab_isolation() {
+    fc::core::InlineHookManager mgr;
+    auto sealed_base = [](void* stub) -> void* {
+        MEMORY_BASIC_INFORMATION code{}, slots{};
+        if (!VirtualQuery(stub, &code, sizeof(code)) || code.Protect != PAGE_EXECUTE_READ ||
+            code.BaseAddress != code.AllocationBase) return nullptr;
+        auto* data = static_cast<uint8_t*>(code.BaseAddress) + code.RegionSize;
+        if (!VirtualQuery(data, &slots, sizeof(slots)) || slots.Protect != PAGE_READWRITE ||
+            slots.AllocationBase != code.AllocationBase) return nullptr;
+        return code.AllocationBase;
+    };
+
+    std::string err;
+    uint64_t a = 0;
+    void* first = nullptr;
+    EXPECT_TRUE(mgr.install("a", reinterpret_cast<uintptr_t>(&sample_hook_target_a),
+                            reinterpret_cast<void*>(&detour_plus100), &first, nullptr, 0, 0, a, err));
+    g_orig_plus100 = reinterpret_cast<SampleMathFn>(first);
+    void* live_page = sealed_base(first);
+    EXPECT_TRUE(live_page != nullptr);
+
+    // Only the caller executes A; only the installer patches B. Do not race a prologue rewrite.
+    std::atomic<unsigned> calls{0};
+    bool correct = true;
+    std::jthread caller([&](std::stop_token stop) {
+        SampleMathFn volatile call_a = &sample_hook_target_a;
+        while (!stop.stop_requested()) {
+            if (call_a(10, 5) != 135) correct = false;
+            ++calls;
+        }
+    });
+    for (int i = 0; !calls.load() && i < 1000; ++i) Sleep(1);
+    EXPECT_TRUE(calls.load() != 0);
+    const auto target_b = reinterpret_cast<uintptr_t>(&sample_hook_target_b);
+    for (int i = 0; i < 64; ++i) {
+        uint64_t b = 0, layer = 0;
+        void* next = nullptr;
+        void* chained = nullptr;
+        EXPECT_TRUE(mgr.install("b", target_b, reinterpret_cast<void*>(&detour_b_add7),
+                                &next, nullptr, 0, 10, b, err));
+        void* new_page = sealed_base(next);
+        EXPECT_TRUE(new_page && new_page != live_page);
+        EXPECT_TRUE(mgr.install("layer", target_b, reinterpret_cast<void*>(&detour_double_x),
+                                &chained, nullptr, 0, 0, layer, err));
+        void* layer_page = sealed_base(chained);
+        EXPECT_TRUE(layer_page && layer_page != live_page && layer_page != new_page);
+        EXPECT_TRUE(sealed_base(first) == live_page && sealed_base(next) == new_page);
+        EXPECT_TRUE(mgr.uninstall(layer) && mgr.uninstall(b));
+    }
+    caller.request_stop();
+    caller.join();
+    EXPECT_TRUE(correct && mgr.verify_integrity().empty());
+    EXPECT_TRUE(mgr.uninstall(a));
+    EXPECT_TRUE(sealed_base(first) == live_page);
+    EXPECT_TRUE(mgr.shutdown());
+    MEMORY_BASIC_INFORMATION released{};
+    EXPECT_TRUE(VirtualQuery(first, &released, sizeof(released)) && released.State == MEM_FREE);
+}
+
 void test_resource_registry_arbitration_and_rollback() {
     using namespace fc::core;
     InlineHookManager hooks;
@@ -1757,6 +1816,7 @@ int main() {
         {"conflict_solver_shared_vectors", test_conflict_solver_shared_vectors},
         {"startup_headroom", test_startup_headroom},
         {"inline_hook_chaining_and_audit", test_inline_hook_chaining_and_audit},
+        {"inline_hook_live_slab_isolation", test_inline_hook_live_slab_isolation},
         {"resource_registry_arbitration_and_rollback", test_resource_registry_arbitration_and_rollback},
         {"declarative_rules_extraction_and_conflict", test_declarative_rules_extraction_and_conflict},
         {"mod_audit_and_fingerprint", test_mod_audit_and_fingerprint},

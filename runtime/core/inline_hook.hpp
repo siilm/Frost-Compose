@@ -17,7 +17,7 @@ struct InlineHookAuditFailure {
 
 /*
  * Engine-agnostic W^X centralized x64 inline hook engine (runtime/core/).
- * - Near-address (+-2 GiB) 2-page slab: Page 0 = RX code stubs/trampolines, Page 1 = RW atomic pointer slots.
+ * - Private near-address (+-2 GiB) slab per install: immutable RX code and separate RW atomic pointer slots.
  * - Supports priority-ordered multi-mod chaining (lower priority runs earlier) via indirect FF 25 [rip+disp32]
  *   next-hop stubs (zero register/stack clobber, works for any Win64 calling convention & signature).
  * - Supports arbitrary-order uninstall; restores original stolen bytes when the last hook on a target is removed.
@@ -65,12 +65,6 @@ public:
     size_t active_target_count() const;
 
 private:
-    struct Slab {
-        uint8_t* base = nullptr;      // 8192-byte VirtualAlloc: [0..4095]=RX code, [4096..8191]=RW pointer slots
-        size_t   code_used = 0;
-        size_t   slot_count = 0;      // Each slot is 8 bytes (void*)
-    };
-
     struct ChainEntry {
         uint64_t    hook_id = 0;
         std::string owner_mod_id;
@@ -91,13 +85,11 @@ private:
         std::vector<ChainEntry> chain;
     };
 
-    Slab*  acquire_slab_near(uintptr_t target_va, size_t need_code, size_t need_slots);
-    bool   alloc_stub_and_slot(Slab* slab, void* initial_target, void*& out_stub, void**& out_slot);
     static void relink_target_locked(ManagedTarget& t);
     static bool restore_target_bytes(const ManagedTarget& t);
 
     mutable std::mutex                             mu_;
-    std::vector<Slab>                              slabs_;
+    std::vector<uint8_t*>                          slabs_;  // Sealed pages stay live until successful shutdown.
     std::unordered_map<uintptr_t, ManagedTarget>   targets_;
     std::unordered_map<uint64_t, uintptr_t>        hook_to_target_;
     uint64_t                                       next_hook_id_ = 1;

@@ -132,7 +132,7 @@ FC_MOD_EXPORT FcResult fc_mod_init_v4(const FcHostApi* host) {
        FcConflictInfo* out_conflict
    );
    ```
-   - 宿主统一维护 2 页 RX/RW 近址跳板池与外部字节完整性审计，无需各模组自建内存分配器或 Detours/MinHook 副本。
+   - 宿主为每次安装（含链式追加）分配独立的近址双页跳板。代码页在发布前一次性从 RW 切换为 RX 并刷新指令缓存，后续仅更新独立 RW 页中的指针槽。宿主负责外部字节完整性审计。
    - 使用 `FC_ACCESS_LAYER` 在同一函数地址安装多层 Hook 时，允许非 LIFO 移除入口，但不保证在途调用已返回。
 
 3. **启动探测与状态报告**

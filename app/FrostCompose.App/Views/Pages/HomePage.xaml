@@ -188,7 +188,7 @@
             </Border>
 
             <!-- Offline Player Identity Card -->
-            <Border Style="{StaticResource SurfaceCard}" Margin="0,14,0,0">
+            <Border Style="{StaticResource FluentCard}" Margin="0,14,0,0">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="96"/>

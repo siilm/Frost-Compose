@@ -165,7 +165,7 @@ if (host->struct_size < sizeof(FcHostApi)) {
   在 `fc_mod_init_v4()` 安装 Hook 或加载负载前同步占位（例如 `"cap:bf1.offline_host"`、`"hook:0x..."`）。发生未豁免冲突时返回 `FC_ERR_CONFLICT`，并在 `FcConflictInfo` 中填充 `existing_owner`、`resource_key`、`existing_mode` 与 `detail`。
 - `release_resource(mod_id, resource_key)`：释放已占位资源（建议在 `fc_mod_shutdown()` 与错误回滚路径中成对调用）。
 - `hook_inline(mod_id, target_va, detour_fn, out_trampoline, expect_bytes, expect_len, access_mode, priority, out_hook_id, out_conflict)`
-  由宿主统一分配 2 页 RX/RW 近址跳板池管理的 W^X Inline Hook：
+  由宿主为每次安装分配独立的近址双页跳板，发布后代码页保持 RX，链式调整只修改 RW 页中的指针槽：
   - 支持 `EXPECT` 前导字节校验；
   - `FC_ACCESS_LAYER` 模式下同地址按 `priority` 自动链式调度多个模组，允许非 LIFO 移除入口，模组仍须等待在途调用退出；
   - `FC_ACCESS_REPLACE` 为独占 Hook，冲突时返回 `FC_ERR_CONFLICT`。

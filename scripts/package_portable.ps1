@@ -158,7 +158,7 @@ foreach ($pkg in $BundleMods) {
     }
 }
 
-$enabledJson = ([ordered]@{ enabled = $enabledIds }) | ConvertTo-Json -Depth 3
+$enabledJson = ConvertTo-Json -InputObject $enabledIds -Compress
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText((Join-Path $ModsDir "enabled_mods.json"), $enabledJson, $utf8NoBom)
 
