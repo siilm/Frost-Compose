@@ -1,0 +1,362 @@
+<UserControl x:Class="FrostCompose.App.Views.Pages.DedicatedPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto"
+                  HorizontalScrollBarVisibility="Disabled"
+                  Background="Transparent">
+        <StackPanel MaxWidth="860" HorizontalAlignment="Stretch" Margin="36,30,36,36">
+
+            <!-- Alert / Unexpected Exit Banner -->
+            <Border Visibility="{Binding Dedicated.AlertMessage, Converter={StaticResource StrToVis}}"
+                    Background="{Binding Dedicated.AlertTone, Converter={StaticResource ToneBgBrush}}"
+                    CornerRadius="8"
+                    Padding="16,10"
+                    Margin="0,0,0,16">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="{Binding Dedicated.AlertMessage}"
+                               Foreground="{Binding Dedicated.AlertTone, Converter={StaticResource ToneFgBrush}}"
+                               FontFamily="{StaticResource FontUi}"
+                               FontSize="13"
+                               TextWrapping="Wrap"
+                               VerticalAlignment="Center"/>
+                    <Button Grid.Column="1"
+                            Content="&#xE711;"
+                            FontFamily="{StaticResource FontIcon}"
+                            FontSize="11"
+                            Style="{StaticResource SubtleButton}"
+                            MinHeight="26"
+                            Padding="8,4"
+                            Margin="12,0,0,0"
+                            Command="{Binding Dedicated.DismissAlertCommand}"/>
+                </Grid>
+            </Border>
+
+            <!-- Hero Control Card -->
+            <Border Style="{StaticResource FluentHeroCard}">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,24,0">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="BF1 Dedicated" Style="{StaticResource HeroTitleText}"/>
+                            <Border Background="{DynamicResource AccentSubtleBrush}"
+                                    BorderBrush="{DynamicResource AccentBorderBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="4"
+                                    Padding="8,2"
+                                    Margin="12,0,0,0"
+                                    VerticalAlignment="Center">
+                                <TextBlock Text="server / 原生专用服"
+                                           FontFamily="{StaticResource FontUi}"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource AccentBrush}"/>
+                            </Border>
+                            <Border Background="{Binding Dedicated.StatusTone, Converter={StaticResource ToneBgBrush}}"
+                                    CornerRadius="4"
+                                    Padding="8,2"
+                                    Margin="8,0,0,0"
+                                    VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Ellipse Width="6" Height="6"
+                                             Fill="{Binding Dedicated.StatusTone, Converter={StaticResource ToneFgBrush}}"
+                                             Margin="0,0,6,0"
+                                             VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding Dedicated.StatusBadgeText}"
+                                               FontFamily="{StaticResource FontUi}"
+                                               FontSize="11.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="{Binding Dedicated.StatusTone, Converter={StaticResource ToneFgBrush}}"/>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                        <TextBlock Text="激活 Frostbite 原生 Dedicated Server 模式（跳过 Client / 渲染 / 音频 / UI，无窗口）并实时监看资源与引擎 Tick；不自动守护重启，进程意外退出时立即回报。"
+                                   Style="{StaticResource SecondaryText}"
+                                   Margin="0,8,0,0"
+                                   TextWrapping="Wrap"/>
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <!-- When Stopped -->
+                        <StackPanel Orientation="Horizontal"
+                                    Visibility="{Binding Dedicated.IsRunning, Converter={StaticResource InvBoolToVis}}">
+                            <Button Content="强制启动"
+                                    Style="{StaticResource WarningButton}"
+                                    Height="38"
+                                    MinWidth="112"
+                                    Visibility="{Binding Dedicated.ShowForceStartAction, Converter={StaticResource BoolToVis}}"
+                                    Command="{Binding Dedicated.ForceStartDedicatedCommand}"/>
+                            <Button Content="启动专用服实例"
+                                    Style="{StaticResource PrimaryButton}"
+                                    Height="38"
+                                    MinWidth="136"
+                                    Visibility="{Binding Dedicated.ShowForceStartAction, Converter={StaticResource InvBoolToVis}}"
+                                    Command="{Binding Dedicated.StartDedicatedCommand}"/>
+                        </StackPanel>
+
+                        <!-- When Running -->
+                        <StackPanel Orientation="Horizontal"
+                                    Visibility="{Binding Dedicated.IsRunning, Converter={StaticResource BoolToVis}}">
+                            <Button Content="停止"
+                                    Style="{StaticResource SecondaryButton}"
+                                    Height="38"
+                                    MinWidth="96"
+                                    Margin="0,0,8,0"
+                                    Command="{Binding Dedicated.StopDedicatedCommand}"/>
+                            <Button Content="强制终止"
+                                    Style="{StaticResource DangerSubtleButton}"
+                                    Height="38"
+                                    MinWidth="86"
+                                    Command="{Binding Dedicated.ForceKillDedicatedCommand}"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- Live Status & Resource Monitor -->
+            <TextBlock Text="实例状态与资源监控" Style="{StaticResource SectionTitleText}" Margin="2,26,0,10"/>
+
+            <UniformGrid Columns="3" HorizontalAlignment="Stretch">
+                <!-- PID & Uptime -->
+                <Border Style="{StaticResource FluentCard}" Padding="18,14" Margin="0,0,10,10">
+                    <StackPanel>
+                        <TextBlock Text="进程与运行时长" Style="{StaticResource CaptionText}"/>
+                        <TextBlock Text="{Binding Dedicated.UptimeDisplay}"
+                                   FontFamily="{StaticResource FontDisplay}"
+                                   FontSize="20"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                   Margin="0,6,0,4"/>
+                        <TextBlock Text="{Binding Dedicated.PidDisplay}"
+                                   Style="{StaticResource SecondaryText}"
+                                   FontFamily="{StaticResource FontMono}"
+                                   FontSize="12"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Engine Tick Rate -->
+                <Border Style="{StaticResource FluentCard}" Padding="18,14" Margin="5,0,5,10">
+                    <StackPanel>
+                        <TextBlock Text="引擎模拟速率" Style="{StaticResource CaptionText}"/>
+                        <TextBlock Text="{Binding Dedicated.TickRateDisplay}"
+                                   FontFamily="{StaticResource FontDisplay}"
+                                   FontSize="20"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                   Margin="0,6,0,4"/>
+                        <TextBlock Text="{Binding Dedicated.TickDetailDisplay}"
+                                   Style="{StaticResource SecondaryText}"
+                                   FontSize="12"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Lifecycle Stage -->
+                <Border Style="{StaticResource FluentCard}" Padding="18,14" Margin="10,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="生命周期阶段" Style="{StaticResource CaptionText}"/>
+                        <TextBlock Text="{Binding Dedicated.StageDisplay}"
+                                   FontFamily="{StaticResource FontDisplay}"
+                                   FontSize="20"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                   Margin="0,6,0,4"
+                                   TextTrimming="CharacterEllipsis"/>
+                        <TextBlock Text="{Binding Dedicated.ProfileDisplay}"
+                                   Style="{StaticResource SecondaryText}"
+                                   FontSize="12"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Memory -->
+                <Border Style="{StaticResource FluentCard}" Padding="18,14" Margin="0,0,10,0">
+                    <StackPanel>
+                        <TextBlock Text="私有内存占用" Style="{StaticResource CaptionText}"/>
+                        <TextBlock Text="{Binding Dedicated.MemoryDisplay}"
+                                   FontFamily="{StaticResource FontDisplay}"
+                                   FontSize="20"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                   Margin="0,6,0,4"/>
+                        <TextBlock Text="{Binding Dedicated.MemoryDetailDisplay}"
+                                   Style="{StaticResource SecondaryText}"
+                                   FontSize="12"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- CPU -->
+                <Border Style="{StaticResource FluentCard}" Padding="18,14" Margin="5,0,5,0">
+                    <StackPanel>
+                        <TextBlock Text="CPU 占用" Style="{StaticResource CaptionText}"/>
+                        <TextBlock Text="{Binding Dedicated.CpuDisplay}"
+                                   FontFamily="{StaticResource FontDisplay}"
+                                   FontSize="20"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                   Margin="0,6,0,4"/>
+                        <TextBlock Text="{Binding Dedicated.CpuDetailDisplay}"
+                                   Style="{StaticResource SecondaryText}"
+                                   FontSize="12"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Runtime / Mods / Threads -->
+                <Border Style="{StaticResource FluentCard}" Padding="18,14" Margin="10,0,0,0">
+                    <StackPanel>
+                        <TextBlock Text="运行时与系统句柄" Style="{StaticResource CaptionText}"/>
+                        <TextBlock Text="{Binding Dedicated.RuntimeDetailDisplay}"
+                                   FontFamily="{StaticResource FontDisplay}"
+                                   FontSize="17"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                   Margin="0,8,0,5"
+                                   TextTrimming="CharacterEllipsis"/>
+                        <TextBlock Text="{Binding Dedicated.ThreadHandleDisplay}"
+                                   Style="{StaticResource SecondaryText}"
+                                   FontSize="12"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                </Border>
+            </UniformGrid>
+
+            <!-- Instance IPC & Launch Options -->
+            <TextBlock Text="启动配置（可选覆盖）" Style="{StaticResource SectionTitleText}" Margin="2,26,0,10"/>
+
+            <Border Style="{StaticResource FluentCard}" Padding="0">
+                <StackPanel>
+                    <!-- Environment Readiness Row -->
+                    <Grid Margin="20,14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="128"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="离线环境" Style="{StaticResource BodyText}" VerticalAlignment="Center"/>
+                        <TextBlock Grid.Column="1"
+                                   Text="{Binding Dedicated.EnvironmentReadySummary}"
+                                   ToolTip="{Binding Dedicated.EnvironmentReadySummary}"
+                                   Style="{StaticResource SecondaryText}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center"
+                                   Margin="12,0,12,0"/>
+                        <Button Grid.Column="2"
+                                Content="前往主页"
+                                Style="{StaticResource SubtleButton}"
+                                Visibility="{Binding Dedicated.IsEnvironmentReady, Converter={StaticResource InvBoolToVis}}"
+                                Click="OpenHomePage_Click"/>
+                    </Grid>
+
+                    <Border Style="{StaticResource FluentDivider}" Margin="20,0"/>
+
+                    <!-- IPC Pipe Row -->
+                    <Grid Margin="20,14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="128"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="实例 IPC 管道" Style="{StaticResource BodyText}" VerticalAlignment="Center"/>
+                        <TextBlock Grid.Column="1"
+                                   Text="{Binding Dedicated.PipeDisplay}"
+                                   FontFamily="{StaticResource FontMono}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center"
+                                   Margin="12,0,12,0"/>
+                        <Button Grid.Column="2"
+                                Content="复制"
+                                Style="{StaticResource SubtleButton}"
+                                Command="{Binding Dedicated.CopyPipeCommand}"/>
+                    </Grid>
+
+                    <Border Style="{StaticResource FluentDivider}" Margin="20,0"/>
+
+                    <!-- Target FPS / Tick Cap Row -->
+                    <Grid Margin="20,14" IsEnabled="{Binding Dedicated.CanEditLaunchOptions}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="128"/>
+                            <ColumnDefinition Width="110"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="模拟帧率上限" Style="{StaticResource BodyText}" VerticalAlignment="Center"/>
+                        <TextBox Grid.Column="1"
+                                 Style="{StaticResource FluentTextBox}"
+                                 Text="{Binding Dedicated.TargetTickFps, UpdateSourceTrigger=PropertyChanged}"
+                                 Margin="12,0,14,0"
+                                 AutomationProperties.Name="模拟帧率上限"/>
+                        <TextBlock Grid.Column="2"
+                                   Text="默认 60（同步覆盖前/后台 MaxVariableFps，允许范围 15–240）"
+                                   Style="{StaticResource CaptionText}"
+                                   VerticalAlignment="Center"
+                                   TextWrapping="Wrap"/>
+                    </Grid>
+
+                    <Border Style="{StaticResource FluentDivider}" Margin="20,0"/>
+
+                    <!-- Extra CLI Args Row -->
+                    <Grid Margin="20,14" IsEnabled="{Binding Dedicated.CanEditLaunchOptions}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="128"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="附加启动参数" Style="{StaticResource BodyText}" VerticalAlignment="Center"/>
+                        <TextBox Grid.Column="1"
+                                 Style="{StaticResource FluentTextBox}"
+                                 Text="{Binding Dedicated.ExtraArgs, UpdateSourceTrigger=PropertyChanged}"
+                                 Margin="12,0,0,0"
+                                 ToolTip="可选的 Frostbite 命令行参数，将覆盖 --profile server 同名默认项"
+                                 AutomationProperties.Name="专用服实例附加启动参数"/>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- Event Log Card -->
+            <Grid Margin="2,26,0,10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="实例事件记录" Style="{StaticResource SectionTitleText}" VerticalAlignment="Center"/>
+                <Button Grid.Column="1"
+                        Content="清空记录"
+                        Style="{StaticResource SubtleButton}"
+                        Command="{Binding Dedicated.ClearEventsCommand}"/>
+            </Grid>
+
+            <Border Style="{StaticResource FluentCard}" Padding="16,12" MinHeight="140">
+                <Grid>
+                    <TextBlock Text="暂无专用服实例事件。点击上方「启动专用服实例」开始运行并监控。"
+                               Style="{StaticResource CaptionText}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               Visibility="{Binding Dedicated.Events.Count, Converter={StaticResource ZeroToVis}}"/>
+                    <ItemsControl ItemsSource="{Binding Dedicated.Events}"
+                                  Visibility="{Binding Dedicated.Events.Count, Converter={StaticResource CountToVis}}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding Formatted}"
+                                           FontFamily="{StaticResource FontMono}"
+                                           FontSize="12"
+                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,2"/>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </Grid>
+            </Border>
+
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

@@ -1210,7 +1210,7 @@ await RunTestAsync("DatapackV3_SourcesIsolationAndRollback", async () =>
     finally { Directory.Delete(root, true); }
 });
 
-await RunTestAsync("HomePage_LoadsWithApplicationResources", () =>
+await RunTestAsync("HomePage_AndDedicatedPage_LoadWithApplicationResources", () =>
 {
     Exception? failure = null;
     var sta = new Thread(() =>
@@ -1220,6 +1220,7 @@ await RunTestAsync("HomePage_LoadsWithApplicationResources", () =>
         {
             app.InitializeComponent();
             _ = new FrostCompose.App.Views.Pages.HomePage();
+            _ = new FrostCompose.App.Views.Pages.DedicatedPage();
         }
         catch (Exception ex) { failure = ex; }
         finally { app.Shutdown(); }
@@ -1229,6 +1230,82 @@ await RunTestAsync("HomePage_LoadsWithApplicationResources", () =>
     sta.Join();
     if (failure != null) throw new InvalidOperationException(failure.ToString(), failure);
     return Task.CompletedTask;
+});
+
+await RunTestAsync("DedicatedInstance_ArgsAndJsonParsing", () =>
+{
+    var args = LauncherService.BuildLaunchArguments(
+        @"C:\dp", @"C:\bin\fc_runtime.dll", @"C:\bf1", "HostBot", "-GameTime.MaxVariableFps 30",
+        forceLaunch: false, devMode: true, profile: "SERVER", instanceId: "dedicated_1",
+        pipeName: @"\\.\pipe\FrostCompose_dedicated_1", jsonOutput: true);
+    Assert(args.Contains("--profile") && args.Contains("server"), "Normalized server profile arg");
+    Assert(args.Contains("--instance-id") && args.Contains("dedicated_1"), "Instance id arg");
+    Assert(args.Contains("--pipe") && args.Contains(@"\\.\pipe\FrostCompose_dedicated_1"), "Pipe arg");
+    Assert(args.Contains("--json"), "JSON output arg");
+    Assert(args.Contains("--dev-mode"), "Dev mode arg");
+
+    string defEff = FrostCompose.App.ViewModels.DedicatedInstanceViewModel.BuildEffectiveDedicatedArgs("60", "");
+    Assert(defEff == "", "Default 60Hz emits empty override so launcher server defaults apply");
+
+    string customEff = FrostCompose.App.ViewModels.DedicatedInstanceViewModel.BuildEffectiveDedicatedArgs("30", "-PerfOverlay.Enable 1");
+    Assert(customEff.Contains("-GameTime.MaxVariableFps 30") &&
+           customEff.Contains("-GameTime.MaxInactiveVariableFps 30") &&
+           !customEff.Contains("-Window.Hidden") &&
+           customEff.Contains("-PerfOverlay.Enable 1"), "Dedicated FPS + extra args without window overrides");
+
+    string okOut = "{\"ok\":true,\"stage\":\"Stage0\",\"pid\":4321,\"instance_id\":\"dedicated_1\",\"pipe\":\"\\\\\\\\.\\\\pipe\\\\FrostCompose_dedicated_1\",\"profile\":\"server\",\"stage0_ms\":120}";
+    Assert(FrostCompose.App.ViewModels.DedicatedInstanceViewModel.TryParseLaunchResult(
+        okOut, out int pid, out string pipe, out string id, out long s0, out string err), "Parses launch JSON");
+    Assert(pid == 4321 && pipe == @"\\.\pipe\FrostCompose_dedicated_1" && id == "dedicated_1" && s0 == 120 && err == "", "Parsed launch JSON values");
+
+    string failOut = "{\"ok\":false,\"stage\":\"PreLaunch\",\"error\":\"Inactive installation\"}";
+    Assert(!FrostCompose.App.ViewModels.DedicatedInstanceViewModel.TryParseLaunchResult(
+        failOut, out _, out _, out _, out _, out string failErr) && failErr == "Inactive installation", "Parses error JSON");
+    return Task.CompletedTask;
+});
+
+await RunTestAsync("ModIpcTargetSession_RoutesDedicatedAndStandardInstances", async () =>
+{
+    bool stdUp = false;
+    bool dedUp = false;
+    string lastRoute = "";
+    var session = new FrostCompose.App.ViewModels.ModIpcTargetSession(
+        () =>
+        {
+            var list = new List<FrostCompose.App.ViewModels.ModRuntimeTarget>();
+            if (dedUp) list.Add(new("dedicated", "BF1 Dedicated", true, 1001, @"\\.\pipe\FrostCompose_dedicated_1"));
+            if (stdUp) list.Add(new("standard", "BF1 Standard", false, 1002, "FrostCompose"));
+            return list;
+        },
+        () => stdUp,
+        () => dedUp,
+        (m, _) => { lastRoute = "std:" + m; return Task.FromResult(new IpcCallResult(true, null, """{"ok":true}""", "")); },
+        (m, _) => { lastRoute = "ded:" + m; return Task.FromResult(new IpcCallResult(true, null, """{"ok":true}""", "")); });
+
+    // Neither connected -> disconnected
+    Assert(!session.IsConnected(), "Disconnected when neither instance is active");
+    var r0 = await session.SendAsync("mod:x.status", null);
+    Assert(!r0.Ok, "SendAsync fails cleanly when neither instance is active");
+
+    // Only Dedicated active -> auto-routes to Dedicated
+    dedUp = true;
+    Assert(session.IsConnected() && session.SelectedKey == "dedicated", "Auto-selects dedicated when only dedicated runs");
+    var r1 = await session.SendAsync("mod:x.host", null);
+    Assert(r1.Ok && lastRoute == "ded:mod:x.host", $"Expected dedicated route, got {lastRoute}");
+
+    // Both active -> respects explicit switch between Dedicated and Standard
+    stdUp = true;
+    session.SelectedKey = "standard";
+    var r2 = await session.SendAsync("mod:x.join", null);
+    Assert(r2.Ok && lastRoute == "std:mod:x.join", $"Expected standard route, got {lastRoute}");
+
+    session.SelectedKey = "dedicated";
+    var r3 = await session.SendAsync("mod:x.change_level", null);
+    Assert(r3.Ok && lastRoute == "ded:mod:x.change_level", $"Expected switched dedicated route, got {lastRoute}");
+
+    // Dedicated stops -> automatically falls back to Standard
+    dedUp = false;
+    Assert(session.SelectedKey == "standard", "Falls back to standard when dedicated stops");
 });
 
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

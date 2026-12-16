@@ -66,14 +66,14 @@ public partial class ModsPage : UserControl
         if (Vm is null) return;
         if (sender is not FrameworkElement { DataContext: ModPackageItem mod }) return;
 
-        var (ok, provider, ctx, err) = Vm.PrepareModConfig(mod);
+        var (ok, provider, ctx, targetSession, err) = Vm.PrepareModConfig(mod);
         if (!ok || provider is null || ctx is null)
         {
             MessageBox.Show(Window.GetWindow(this), err, "模组配置", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
-        var win = new ModConfigWindow(mod, provider, ctx)
+        var win = new ModConfigWindow(mod, provider, ctx, targetSession)
         {
             Owner = Window.GetWindow(this)
         };

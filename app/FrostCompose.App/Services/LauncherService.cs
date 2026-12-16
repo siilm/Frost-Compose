@@ -130,7 +130,7 @@ public sealed class LauncherService
         await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
     }
 
-    public static GameProcessInfo ProbeGameProcess(string processName)
+    public static GameProcessInfo ProbeGameProcess(string processName, int excludePid = 0)
     {
         string bare = processName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
             ? processName[..^4]
@@ -148,6 +148,7 @@ public sealed class LauncherService
             {
                 foreach (var p in procs)
                 {
+                    if (excludePid > 0 && p.Id == excludePid) continue;
                     string path = "";
                     try
                     {
@@ -252,13 +253,23 @@ public sealed class LauncherService
 
     public static IReadOnlyList<string> BuildLaunchArguments(string datapackDir, string runtimeDllPath,
         string gameAssetsDir, string playerName, string args, bool forceLaunch, bool devMode)
+        => BuildLaunchArguments(datapackDir, runtimeDllPath, gameAssetsDir, playerName, args, forceLaunch, devMode,
+            profile: "standard", instanceId: null, pipeName: null, jsonOutput: false);
+
+    public static IReadOnlyList<string> BuildLaunchArguments(string datapackDir, string runtimeDllPath,
+        string gameAssetsDir, string playerName, string args, bool forceLaunch, bool devMode,
+        string profile, string? instanceId = null, string? pipeName = null, bool jsonOutput = false)
     {
-        List<string> result = ["launch", "--datapack-dir", datapackDir, "--profile", "standard",
+        string normalizedProfile = string.IsNullOrWhiteSpace(profile) ? "standard" : profile.Trim().ToLowerInvariant();
+        List<string> result = ["launch", "--datapack-dir", datapackDir, "--profile", normalizedProfile,
             "--game-assets-dir", gameAssetsDir, "--dll", runtimeDllPath, "--observe-ms", "2500"];
+        if (!string.IsNullOrWhiteSpace(instanceId)) result.AddRange(["--instance-id", instanceId]);
+        if (!string.IsNullOrWhiteSpace(pipeName)) result.AddRange(["--pipe", pipeName]);
         if (playerName.Length > 0) result.AddRange(["--player-name", playerName]);
         if (args.Length > 0) result.AddRange(["--args", args]);
         if (forceLaunch) result.Add("--force-launch");
         if (devMode) result.Add("--dev-mode");
+        if (jsonOutput) result.Add("--json");
         return result;
     }
 
@@ -266,6 +277,19 @@ public sealed class LauncherService
         string args, bool forceLaunch, bool devMode, CancellationToken ct = default)
         => RunLauncherAsync(BuildLaunchArguments(datapackDir, RuntimeDllPath, gameAssetsDir, playerName,
             args, forceLaunch, devMode), ct);
+
+    public Task<LauncherExecResult> LaunchDedicatedAsync(string datapackDir, string gameAssetsDir, string playerName,
+        string args, string instanceId, string pipeName, bool forceLaunch, bool devMode, CancellationToken ct = default)
+        => RunLauncherAsync(BuildLaunchArguments(datapackDir, RuntimeDllPath, gameAssetsDir, playerName,
+            args, forceLaunch, devMode, profile: "server", instanceId: instanceId, pipeName: pipeName, jsonOutput: true), ct);
+
+    public Task<LauncherExecResult> StopPipeAsync(string pipeName, CancellationToken ct = default)
+    {
+        string fullPipe = pipeName.StartsWith(@"\\.\pipe\", StringComparison.OrdinalIgnoreCase)
+            ? pipeName
+            : @"\\.\pipe\" + pipeName;
+        return RunLauncherAsync(["stop", "--pipe", fullPipe], ct);
+    }
 
     public string ResolveLatestRuntimeLogPath()
     {

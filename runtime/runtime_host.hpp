@@ -2,6 +2,7 @@
 
 #include "bf1/assets/asset_composer.hpp"
 #include "bf1/camera/camera_controller.hpp"
+#include "bf1/dedicated/dedicated_bootstrap.hpp"
 #include "bf1/factory/world_composer.hpp"
 #include "bf1/lsx/offline_bootstrap.hpp"
 #include "bf1/settings/settings_service.hpp"
@@ -119,7 +120,8 @@ private:
     std::atomic<int64_t>             render_ready_qpc_{0};
     std::atomic<bool>                activation_failed_{false};
 
-    fc::bf1::lsx::OfflineBootstrap   offline_bootstrap_;
+    fc::bf1::lsx::OfflineBootstrap        offline_bootstrap_;
+    fc::bf1::dedicated::DedicatedBootstrap dedicated_bootstrap_;
 
     mutable std::mutex               state_mu_;
     fc::pe::ModuleFingerprint        host_fingerprint_;

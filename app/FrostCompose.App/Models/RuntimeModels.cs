@@ -2,9 +2,30 @@ using System.Text.Json.Serialization;
 
 namespace FrostCompose.App.Models;
 
+public sealed class EngineTickStatusDto
+{
+    [JsonPropertyName("active")] public bool Active { get; set; }
+    [JsonPropertyName("hooked")] public bool Hooked { get; set; }
+    [JsonPropertyName("tick_source")] public string TickSource { get; set; } = "";
+    [JsonPropertyName("tick_count")] public long TickCount { get; set; }
+    [JsonPropertyName("thread_id")] public int ThreadId { get; set; }
+    [JsonPropertyName("last_dt_ms")] public double LastDtMs { get; set; }
+    [JsonPropertyName("level_transitions")] public long LevelTransitions { get; set; }
+    [JsonPropertyName("queue_pending")] public int QueuePending { get; set; }
+}
+
 public sealed class RuntimeStatusDto
 {
     [JsonPropertyName("version")] public string Version { get; set; } = "";
+    [JsonPropertyName("stage")] public string Stage { get; set; } = "";
+    [JsonPropertyName("render_ready")] public bool RenderReady { get; set; }
+    [JsonPropertyName("instance_id")] public string InstanceId { get; set; } = "";
+    [JsonPropertyName("host_profile")] public string HostProfile { get; set; } = "";
+    [JsonPropertyName("host_build")] public string HostBuild { get; set; } = "";
+    [JsonPropertyName("datapack_version")] public string DatapackVersion { get; set; } = "";
+    [JsonPropertyName("runtime_profile")] public string RuntimeProfile { get; set; } = "";
+    [JsonPropertyName("dedicated_mode")] public bool DedicatedMode { get; set; }
+    [JsonPropertyName("ipc_pipe")] public string IpcPipe { get; set; } = "";
     [JsonPropertyName("pid")] public int Pid { get; set; }
     [JsonPropertyName("module")] public string Module { get; set; } = "";
     [JsonPropertyName("module_path")] public string ModulePath { get; set; } = "";
@@ -17,6 +38,7 @@ public sealed class RuntimeStatusDto
     [JsonPropertyName("loaded_mods")] public int LoadedMods { get; set; }
     [JsonPropertyName("rtti_probed")] public bool RttiProbed { get; set; }
     [JsonPropertyName("rtti_type_count")] public int RttiTypeCount { get; set; }
+    [JsonPropertyName("engine_tick")] public EngineTickStatusDto? EngineTick { get; set; }
     [JsonPropertyName("log_path")] public string LogPath { get; set; } = "";
 }
 

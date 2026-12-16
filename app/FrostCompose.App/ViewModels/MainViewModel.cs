@@ -15,6 +15,7 @@ namespace FrostCompose.App.ViewModels;
 public enum AppPage
 {
     Home,
+    Dedicated,
     Mods,
     Logs,
     Tools,
@@ -27,6 +28,76 @@ public sealed record LogDisplayRow(string Timestamp, string LevelTag, string Ton
     public string FormatLine() => string.IsNullOrEmpty(Timestamp)
         ? Message
         : $"[{Timestamp}] [{LevelTag}] {Message}";
+}
+
+public sealed record ModRuntimeTarget(string Key, string Label, bool IsDedicated, int Pid, string PipeName)
+{
+    public override string ToString() => Label;
+}
+
+public sealed class ModIpcTargetSession
+{
+    private readonly Func<IReadOnlyList<ModRuntimeTarget>> _getTargets;
+    private readonly Func<bool> _isStandardConnected;
+    private readonly Func<bool> _isDedicatedActive;
+    private readonly Func<string, object?, Task<IpcCallResult>> _callStandard;
+    private readonly Func<string, object?, Task<IpcCallResult>> _callDedicated;
+
+    private string? _selectedKey;
+
+    public ModIpcTargetSession(
+        Func<IReadOnlyList<ModRuntimeTarget>> getTargets,
+        Func<bool> isStandardConnected,
+        Func<bool> isDedicatedActive,
+        Func<string, object?, Task<IpcCallResult>> callStandard,
+        Func<string, object?, Task<IpcCallResult>> callDedicated,
+        string? initialKey = null)
+    {
+        _getTargets = getTargets;
+        _isStandardConnected = isStandardConnected;
+        _isDedicatedActive = isDedicatedActive;
+        _callStandard = callStandard;
+        _callDedicated = callDedicated;
+        _selectedKey = initialKey;
+    }
+
+    public IReadOnlyList<ModRuntimeTarget> GetTargets() => _getTargets();
+
+    public string? SelectedKey
+    {
+        get => ResolveEffectiveKey();
+        set => _selectedKey = value;
+    }
+
+    public string? ResolveEffectiveKey()
+    {
+        bool std = _isStandardConnected();
+        bool ded = _isDedicatedActive();
+        if (_selectedKey == "dedicated" && ded) return "dedicated";
+        if (_selectedKey == "standard" && std) return "standard";
+        if (ded && !std) return "dedicated";
+        if (std) return "standard";
+        if (ded) return "dedicated";
+        return null;
+    }
+
+    public bool IsConnected() => ResolveEffectiveKey() is not null;
+
+    public async Task<(bool Ok, string RawJson, string Error)> SendAsync(string method, object? parameters)
+    {
+        string? key = ResolveEffectiveKey();
+        if (key == "dedicated")
+        {
+            var r = await _callDedicated(method, parameters);
+            return (r.Ok, r.RawJson, r.ErrorMessage);
+        }
+        if (key == "standard")
+        {
+            var r = await _callStandard(method, parameters);
+            return (r.Ok, r.RawJson, r.ErrorMessage);
+        }
+        return (false, "", "Runtime IPC 未连接（请先启动标准游戏实例或 BF1 Dedicated 专用服实例）");
+    }
 }
 
 public sealed class MainViewModel : ObservableObject, IDisposable
@@ -55,6 +126,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public event Action? LogsUpdated;
 
     public bool IsDevMode { get; }
+    public DedicatedInstanceViewModel Dedicated { get; }
 
     public MainViewModel() : this(App.IsDevMode)
     {
@@ -66,6 +138,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _launcher = new LauncherService();
         _modRegistry = new ModRegistryService(_launcher.RepoRoot);
         _envService = new OfflineEnvironmentService(_launcher.RepoRoot, devMode: devMode);
+        Dedicated = new DedicatedInstanceViewModel(
+            _launcher,
+            _envService,
+            _modRegistry,
+            () => GameDirectory,
+            () => EnvironmentSnapshot,
+            devMode,
+            AddLog);
 
         LoadPersistedSettings();
         ThemeService.ApplyThemeAndAccent(_themePreference, _accentColorHex);
@@ -127,7 +207,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         };
 
         _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
-        _pollTimer.Tick += async (_, _) => { if (!IsBusy) await PollRuntimeStatusAsync(); };
+        _pollTimer.Tick += async (_, _) =>
+        {
+            if (!IsBusy) await PollRuntimeStatusAsync();
+            await Dedicated.PollAsync();
+        };
     }
 
     private bool _initialized;
@@ -1181,9 +1265,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public async Task UninstallModAsync(ModPackageItem mod)
     {
-        if (IsGameRunning || mod.IsLoaded)
+        if (IsGameRunning || Dedicated.IsRunning || mod.IsLoaded)
         {
-            SetFeedback("模组正在运行中，请先退出游戏后再移除", "warning");
+            SetFeedback("模组正在运行中，请先退出游戏或停止 Dedicated 实例后再移除", "warning");
             return;
         }
 
@@ -1201,13 +1285,37 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public (bool Ok, IModConfigProvider? Provider, ModConfigContext? Context, string Error) PrepareModConfig(ModPackageItem mod)
+    public IReadOnlyList<ModRuntimeTarget> GetAvailableModRuntimeTargets()
+    {
+        var list = new List<ModRuntimeTarget>(2);
+        if (Dedicated.IsRunning && !string.IsNullOrWhiteSpace(Dedicated.TrackedPipeName))
+        {
+            list.Add(new ModRuntimeTarget(
+                "dedicated",
+                $"BF1 Dedicated (PID {Dedicated.TrackedPid})",
+                IsDedicated: true,
+                Dedicated.TrackedPid,
+                Dedicated.TrackedPipeName));
+        }
+        if (IsRuntimeConnected)
+        {
+            list.Add(new ModRuntimeTarget(
+                "standard",
+                GamePid > 0 ? $"BF1 标准实例 (PID {GamePid})" : "BF1 标准实例",
+                IsDedicated: false,
+                GamePid,
+                _ipc.PipeName));
+        }
+        return list;
+    }
+
+    public (bool Ok, IModConfigProvider? Provider, ModConfigContext? Context, ModIpcTargetSession? TargetSession, string Error) PrepareModConfig(ModPackageItem mod)
     {
         var (ok, provider, err) = _modRegistry.CreateConfigProvider(mod);
         if (!ok || provider is null)
         {
             AddLog("ERR", err);
-            return (false, null, null, err);
+            return (false, null, null, null, err);
         }
 
         string modDataRoot = ModStateService.DefaultModDataRoot;
@@ -1216,6 +1324,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         ModStateService.TryResolveModDataDir(modDataRoot, mod.Id, ModDataKind.Logs, "", out string logsDir, out _, createIfMissing: false);
         ModStateService.TryResolveModDataDir(modDataRoot, mod.Id, ModDataKind.Cache, "", out string cacheDir, out _, createIfMissing: false);
         string defaultCfgPath = ModStateService.ResolveReadOnlyDefaultConfigPath(mod.ModDirectory, mod.Manifest?.ConfigFile);
+
+        var session = new ModIpcTargetSession(
+            GetAvailableModRuntimeTargets,
+            () => IsRuntimeConnected,
+            () => Dedicated.IsRunning && !string.IsNullOrWhiteSpace(Dedicated.TrackedPipeName),
+            (method, parameters) => _ipc.CallRawAsync(method, parameters),
+            (method, parameters) => Dedicated.CallRawIpcAsync(method, parameters),
+            initialKey: (Dedicated.IsRunning && !IsRuntimeConnected) ? "dedicated" : null);
 
         var ctx = new ModConfigContext
         {
@@ -1231,16 +1347,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             LogsDirectory = logsDir,
             CacheDirectory = cacheDir,
             SharedAssetsDirectory = ExternalAssetService.DefaultSharedAssetsRoot,
-            IsRuntimeConnected = () => IsRuntimeConnected,
-            SendIpcAsync = async (method, parameters) =>
-            {
-                var r = await _ipc.CallRawAsync(method, parameters);
-                return (r.Ok, r.RawJson, r.ErrorMessage);
-            },
+            IsRuntimeConnected = () => session.IsConnected(),
+            SendIpcAsync = (method, parameters) => session.SendAsync(method, parameters),
             Log = (level, message) => Application.Current?.Dispatcher.BeginInvoke(() => AddLog(level, message))
         };
 
-        return (true, provider, ctx, "");
+        return (true, provider, ctx, session, "");
     }
 
     public void ExportLogsToFile(string filePath)
@@ -1514,6 +1626,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private void ApplyEnvironment(Bf1EnvironmentSnapshot snap, bool logErrors)
     {
         EnvironmentSnapshot = snap;
+        Dedicated.NotifyEnvironmentChanged();
 
         if (!string.IsNullOrWhiteSpace(snap.ConfiguredPlayerName))
         {
@@ -1673,15 +1786,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _polling = true;
         try
         {
+            int minimalPid = Dedicated.TrackedPid;
             var proc = await Task.Run(() =>
             {
                 var host = _envService.OfflineHostExePath;
                 if (host.Length > 0)
                 {
-                    var off = LauncherService.ProbeGameProcess(Path.GetFileName(host));
+                    var off = LauncherService.ProbeGameProcess(Path.GetFileName(host), excludePid: minimalPid);
                     if (off.IsRunning && LauncherService.IsWorkspaceHost(off.ExecutablePath, host, _envService.StateDir)) return off;
                 }
-                return LauncherService.ProbeGameProcess("bf1");
+                return LauncherService.ProbeGameProcess("bf1", excludePid: minimalPid);
             });
 
             bool wasRunning = IsGameRunning;
@@ -2228,6 +2342,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _disposed = true;
         _logSearchDebounceTimer.Stop();
         _pollTimer.Stop();
+        Dedicated.Dispose();
         _ipc.Dispose();
     }
 }

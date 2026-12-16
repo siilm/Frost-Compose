@@ -51,12 +51,19 @@ CLI 和 Runtime 共用 `resolve_installed_mods`，每个 Runtime 只发布一次
 - **根因定位**：`bf1_no_drm.exe`（`5161504`）在 `RVA 0x133A6E0` 新增发行平台父进程签名校验（通过 `CreateToolhelp32Snapshot` + `QueryFullProcessImageNameW` + `CertGetNameStringW` 验证父进程组织名哈希 `0x05DEE01F` 即 `"Electronic Arts, Inc."`，失败则弹窗并退出 `0x32`）；另在主菜单启动时通过 `LoadLibraryW` 动态加载 `Extension.Twinkle.JavaScriptCore_Win64_retail.dll` 与 `EAWebKit64.dll`（缺少时仅渲染黑屏与右上角转圈）。
 - **初版实验（零模组，使用原版目录作为 CWD 的路径已退场）**：在 Stage 0 加入唯一 AOB + 字符串 xref + 12 字节序言校验的可逆内联 Hook，并以原版游戏目录作为子进程工作目录与 `PATH` 尾部回退后，单实例与双开均稳定进入主菜单 `Levels/Frontend/Frontend`（`Extension.Twinkle.JavaScriptCore_Win64_retail.dll`、`EAWebKit64.dll` 加载正常，3D 主菜单与离线阻塞界面完整渲染，双实例 PID / IPC 管道 / LSX 端口 / PersonaId 均独立，`stop --pipe` 优雅退出）。全程记录 1 次 LSX 连接、10 次请求（`GetConfig` / `GetProfile`×2 / `GetSetting`×3 / `GetGameInfo`×2 / `GetAllGameInfo` / `IsProgressiveInstallationAvailable`），零 `RequestLicense`、零 `dbdata.dll`、零 `2042LSX.dll`。据此已在 Phase 1A 成组退场旧 Denuvo 授权与 EA 凭据路径（不删除既有用户文件）。
 
+### 专服实例与守护边界
+
+- `--profile server` 是 BF1 原生 Dedicated 实例，不创建本地玩家或窗口。`fc_launcher` 管进程和预检，`fc_runtime` 管引导、调度和模组生命周期。WPF 可直接监控专服；独立的 `fc_server` 为无 WPF 部署提供守护，两者不重复接管同一实例。房间、规则、地图与管理员权限由模组持有。
+- 进程启动、管道可达、引导已安装、原生初始化完成和 `mods_ready` 是不同状态。`fc_server` 核对进程和实例，等待 `server` + `dedicated_mode:true` + `mods_ready`，不等渲染；60 秒内未就绪或出现 `activation_failed` 则停止本次实例并等待人工处理。`on_ready_ipc` 的必需调用失败同样阻止进入 `running`，可选失败仅记录。`running` 不代表具体房间已经可加入。
+- `reload` 热更新健康检查间隔与重启策略；启动参数、强启选择、启动和停止指令成对在下次实例启动时取快照。停止经 `request_exit` 请求引擎退场，不向隐藏窗口投递消息。Dedicated 进程不能热卸载 Runtime。
+- 本地命名管道保留配置重载及 `runtime.ipc`，HTTP 默认关闭；启用时无令牌仅限回环查询状态，配置令牌后还允许停止、重启。非回环必须配置令牌，明文 HTTP 仅限可信网络或受保护代理后端。`scripts/package_server.ps1` 生成独立原生包，不捆绑游戏数据。
+
 ### 1.5 离线安装与预检（Datapack v3）
 
 - 独立归档只包含 `datapack.json` 及其声明的文件。清单必填 `schema_version: 3`、`format: fc-bf1-offline-datapack`、`target_game: bf1`、`target_game_build: "5161504"`、`id`、`version`、`min_framework_version`、`host_profile`、`host_exe`、`files`。入口为根目录下唯一 `host_executable`。文件项为 `path`、`role`、`size`、`sha256`。相对路径使用 `/`，不占用挂载目录。
 - `official_datapack_releases_v3.json` 是对象数组，每项包含 `archive_sha256` 与 `manifest_sha256`（小写十六进制）。前者固定归档原始字节，后者固定清单原始 UTF-8 字节及其声明的完整文件集合；不重新序列化后计算。GitHub 优先，超时 10 秒或失败再尝试 Gitee。旧目录不覆盖、不合并。当前信任边界包含本地状态目录；摘要不等于发布者签名。
 - 桌面端在 `datapacks-v3/<generation>` 中完成解压和逐文件校验，最后原子替换 `state/v3/installed_datapack.json`。旧代不原地覆盖。开发模式分别使用 `datapacks-v3-dev/` 和 `state/v3-dev/`，不跳过校验。安装记录与清单均不是独立的信任来源。
-- `fc_launcher preflight --datapack-dir <当前代目录> --game-assets-dir <资产根目录> --json` 只检查，不创建挂载或启动进程。将 `preflight` 换为 `launch` 启动；仅启用 `--profile standard`。Runtime 在 Stage 0 对照进程路径、资产构建、宿主身份和版本复验。启动器在互斥锁保护下将声明载荷同步到按安装代固定的 `state/v3[-dev]/runtime/<generation>/`，在其旁映射 `Core/Data/Patch` 联接点，避免每次启动更换可执行路径触发 Windows 防火墙重复放行，同时保持 `datapacks-v3[-dev]/<generation>/` 不可变。启动前与 Runtime 初始化时均复验运行工作区文件摘要与挂载目标，不遍历挂载内容。路径映射本身不能防写。
+- `fc_launcher preflight --datapack-dir <当前代目录> --game-assets-dir <资产根目录> --json` 只检查，不创建挂载或启动进程。将 `preflight` 换为 `launch` 启动；支持 `--profile standard`（默认）和 `--profile server`（原生 Dedicated，无本地 Client 或渲染窗口，不回退到隐藏客户端）。Runtime 在 Stage 0 对照进程路径、资产构建、宿主身份和版本复验。启动器在互斥锁保护下将声明载荷同步到按安装代固定的 `state/v3[-dev]/runtime/<generation>/`，在其旁映射 `Core/Data/Patch` 联接点，避免每次启动更换可执行路径触发 Windows 防火墙重复放行，同时保持 `datapacks-v3[-dev]/<generation>/` 不可变。启动前与 Runtime 初始化时均复验运行工作区文件摘要与挂载目标，不遍历挂载内容。路径映射本身不能防写。
 - 工作区校验通过可并发复用。`runs/<generation>.lease` 以文件共享模式在启动器及宿主进程生命周期内保持读租约，进程退出由系统释放，不以文件是否存在判断占用。重建前必须独占，否则在 `PreLaunch` 拒绝，不能重挂正在使用的资产或覆盖运行文件。
 - 每个实例在 `runs/cwd_<启动器 PID>_<tick>/` 下接收相对写入，子进程 `PATH` 仅含 Windows 系统目录和 Windows 目录。非系统辅助 DLL 由数据包在入口旁显式声明并校验，不依赖原版目录搜索。5161504 本地候选包需将 `Extension.Twinkle.JavaScriptCore_Win64_retail.dll` 与 `EAWebKit64.dll` 声明为 `host_library`；早期四文件候选包不足以验收菜单。该结论不授权再分发。
 - LSX 只按请求的直接操作名精确分派。未知操作返回非零错误并记录 `handler=unknown`，不记录原始请求或对端提供的标签名。

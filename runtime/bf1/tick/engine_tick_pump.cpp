@@ -93,6 +93,7 @@ bool EngineTickPump::init(const fc::pe::ModuleFingerprint& mod,
     tick_count_.store(0, std::memory_order_release);
     level_transitions_.store(0, std::memory_order_release);
     last_tick_tid_.store(0, std::memory_order_release);
+    host_exit_requested_.store(false, std::memory_order_release);
 
     EngineTickPump* expected = nullptr;
     if (!s_active_.compare_exchange_strong(expected, this, std::memory_order_acq_rel)) {
@@ -169,6 +170,7 @@ bool EngineTickPump::init_synthetic(fc::ipc::EngineCommandQueue* engine_queue,
     tick_count_.store(0, std::memory_order_release);
     level_transitions_.store(0, std::memory_order_release);
     last_tick_tid_.store(0, std::memory_order_release);
+    host_exit_requested_.store(false, std::memory_order_release);
 
     accepting_ticks_.store(true, std::memory_order_release);
     hooked_.store(false, std::memory_order_release);
@@ -374,6 +376,10 @@ uint8_t __fastcall EngineTickPump::hooked_gameloop_tick(void* game_loop_ctx) {
     using OrigFn = uint8_t(__fastcall*)(void*);
     auto orig = reinterpret_cast<OrigFn>(std::atomic_ref<void*>(self->orig_tick_fn_).load(std::memory_order_acquire));
     const uint8_t keep_running = orig ? orig(game_loop_ctx) : 0;
+
+    if (self->host_exit_requested_.load(std::memory_order_acquire)) {
+        return 0;
+    }
 
     if (keep_running != 0 && self->accepting_ticks_.load(std::memory_order_acquire)) {
         const uint64_t now_qpc = static_cast<uint64_t>(query_qpc());

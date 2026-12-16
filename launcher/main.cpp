@@ -2,6 +2,8 @@
 #include "core/datapack.hpp"
 #include "core/external_asset.hpp"
 #include "core/json_mini.hpp"
+#include "core/pipe_rpc.hpp"
+#include "core/mod_manager.hpp"
 #include "core/mod_state.hpp"
 #include "core/mod_audit.hpp"
 
@@ -26,7 +28,6 @@
 
 namespace {
 
-constexpr uint32_t kMaxIpcBytes = 4u * 1024u * 1024u;
 constexpr const wchar_t* kDefaultPipe = LR"(\\.\pipe\FrostCompose)";
 
 std::string wide_to_utf8(const std::wstring& ws) {
@@ -100,75 +101,6 @@ HMODULE find_remote_module(DWORD pid, const std::wstring& dll_filename) {
     }
     CloseHandle(snap);
     return found;
-}
-
-bool read_exact(HANDLE h, void* buf, uint32_t len) {
-    uint8_t* p = static_cast<uint8_t*>(buf);
-    uint32_t rem = len;
-    while (rem > 0) {
-        DWORD got = 0;
-        if (!ReadFile(h, p, rem, &got, nullptr) || got == 0) return false;
-        p += got;
-        rem -= got;
-    }
-    return true;
-}
-
-bool write_exact(HANDLE h, const void* buf, uint32_t len) {
-    const uint8_t* p = static_cast<const uint8_t*>(buf);
-    uint32_t rem = len;
-    while (rem > 0) {
-        DWORD sent = 0;
-        if (!WriteFile(h, p, rem, &sent, nullptr) || sent == 0) return false;
-        p += sent;
-        rem -= sent;
-    }
-    return true;
-}
-
-bool send_ipc(const std::wstring& pipe_name, const std::string& req_json, std::string& out_resp,
-              uint32_t timeout_ms = 5000, HANDLE* server = nullptr, DWORD expected_pid = 0) {
-    out_resp.clear();
-    if (req_json.empty() || req_json.size() > kMaxIpcBytes) return false;
-
-    HANDLE hPipe = INVALID_HANDLE_VALUE;
-    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-    while (true) {
-        hPipe = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (hPipe != INVALID_HANDLE_VALUE) break;
-        if (GetLastError() != ERROR_PIPE_BUSY || GetTickCount64() >= deadline) {
-            return false;
-        }
-        WaitNamedPipeW(pipe_name.c_str(), 100);
-    }
-
-    ULONG peer = 0;
-    if (expected_pid && (!GetNamedPipeServerProcessId(hPipe, &peer) || peer != expected_pid)) {
-        CloseHandle(hPipe);
-        return false;
-    }
-    const uint32_t req_len = static_cast<uint32_t>(req_json.size());
-    bool ok = write_exact(hPipe, &req_len, sizeof(req_len)) &&
-              write_exact(hPipe, req_json.data(), req_len);
-    if (ok) {
-        uint32_t resp_len = 0;
-        if (read_exact(hPipe, &resp_len, sizeof(resp_len)) && resp_len > 0 && resp_len <= kMaxIpcBytes) {
-            out_resp.resize(resp_len);
-            ok = read_exact(hPipe, out_resp.data(), resp_len);
-        } else {
-            ok = false;
-        }
-    }
-    if (ok && server) {
-        ULONG pid = 0;
-        ok = GetNamedPipeServerProcessId(hPipe, &pid) && pid != 0;
-        if (ok) {
-            *server = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            ok = *server != nullptr;
-        }
-    }
-    CloseHandle(hPipe);
-    return ok;
 }
 
 int cmd_attach(DWORD pid, const std::wstring& dll_path_in) {
@@ -261,7 +193,7 @@ int cmd_eject(DWORD pid, const std::wstring& dll_name, const std::wstring& pipe_
     }
 
     std::string resp;
-    if (send_ipc(pipe_name, R"({"jsonrpc":"2.0","id":1,"method":"unload","params":{}})", resp, 1500, nullptr, pid) &&
+    if (fc::pipe::call(pipe_name, R"({"jsonrpc":"2.0","id":1,"method":"unload","params":{}})", resp, 1500, nullptr, pid) &&
         resp.find("\"unloading\":true") != std::string::npos) {
         for (int i = 0; i < 100; ++i) {
             Sleep(50);
@@ -500,7 +432,7 @@ bool wait_for_ipc_ready(const std::wstring& pipe_name, HANDLE process, DWORD max
     const ULONGLONG deadline = GetTickCount64() + max_wait_ms;
     std::string resp;
     while (GetTickCount64() < deadline) {
-        if (send_ipc(pipe_name, R"({"jsonrpc":"2.0","id":1,"method":"ping","params":{}})", resp, 150)) {
+        if (fc::pipe::call(pipe_name, R"({"jsonrpc":"2.0","id":1,"method":"ping","params":{}})", resp, 150)) {
             return true;
         }
         if (WaitForSingleObject(process, 50) != WAIT_TIMEOUT) break;
@@ -508,7 +440,7 @@ bool wait_for_ipc_ready(const std::wstring& pipe_name, HANDLE process, DWORD max
     return false;
 }
 
-std::wstring build_offline_bf1_default_args(const std::wstring& existing_args) {
+std::wstring build_offline_bf1_default_args(const std::wstring& existing_args, const std::string& profile) {
     auto has_arg = [&](const wchar_t* flag) -> bool {
         if (existing_args.empty()) return false;
         std::wstring low_ex = existing_args;
@@ -531,6 +463,21 @@ std::wstring build_offline_bf1_default_args(const std::wstring& existing_args) {
     add_if_missing(L"-Online.ClientIsPresenceEnabled", L"-Online.ClientIsPresenceEnabled false");
     add_if_missing(L"-Online.ServerIsPresenceEnabled", L"-Online.ServerIsPresenceEnabled false");
     add_if_missing(L"-Online.Backend", L"-Online.Backend Backend_Lan");
+
+    if (profile == "server") {
+        // Native Frostbite Dedicated Server flags (paired with fc_runtime Stage 0 DedicatedBootstrap).
+        // Skips Client/Renderer/UI/Audio creation altogether (~500 MB RAM, zero GPU, zero window).
+        // NOTE: Do NOT pass "-dedicated" on the CLI! On bf1_no_drm.exe (0x1402ECD9D -> 0x1402EF06E),
+        // "-dedicated" sets fb::Main+0x21=1, which tells TerrainModule/VisualTerrainModule to expect
+        // stripped DedicatedServer-cooked terrain data instead of retail Win32 terrain bundles,
+        // causing TerrainStreamingTreeResource::create (0x141043F19) to desync and crash.
+        // DedicatedBootstrap sets MainLoop+0x00=1 and fb::Main+0x20=1 directly while keeping +0x21=0.
+        // Server.ThreadingEnable=true ensures fb::Main::init (0x1402ED191) starts the multi-threaded
+        // JobManager before fb::Server::Server mounts server superbundles.
+        add_if_missing(L"-Server.ThreadingEnable", L"-Server.ThreadingEnable true");
+        add_if_missing(L"-GameTime.MaxVariableFps", L"-GameTime.MaxVariableFps 60");
+        add_if_missing(L"-GameTime.MaxInactiveVariableFps", L"-GameTime.MaxInactiveVariableFps 60");
+    }
     return out;
 }
 
@@ -858,7 +805,7 @@ int cmd_launch(const LaunchOptions& opt) {
         cmdline += L" " + opt.extra_args;
     }
     {
-        const std::wstring offline_args = build_offline_bf1_default_args(opt.extra_args);
+        const std::wstring offline_args = build_offline_bf1_default_args(opt.extra_args, opt.profile);
         if (!offline_args.empty()) {
             cmdline += L" " + offline_args;
         }
@@ -1121,7 +1068,7 @@ int instance_command(const std::wstring& pipe, bool stop) {
     if (!pipe.starts_with(LR"(\\.\pipe\FrostCompose)")) return 1;
     std::string raw;
     HANDLE server = nullptr;
-    if (!send_ipc(pipe, R"({"jsonrpc":"2.0","id":1,"method":"status","params":{}})", raw, 5000, &server)) {
+    if (!fc::pipe::call(pipe, R"({"jsonrpc":"2.0","id":1,"method":"status","params":{}})", raw, 5000, &server)) {
         std::cout << "{\"ok\":false,\"error\":\"ipc_unavailable\"}\n";
         return 6;
     }
@@ -1135,25 +1082,40 @@ int instance_command(const std::wstring& pipe, bool stop) {
         std::cout << "{\"ok\":false,\"error\":\"wrong_instance\"}\n";
         return 6;
     }
+    std::string runtime_profile;
+    fc::json::extract_string_param(status, "runtime_profile", runtime_profile);
     if (!stop) { std::cout << status << "\n"; return 0; }
-    struct Target { DWORD pid; HWND window; } target{pid, nullptr};
-    EnumWindows([](HWND window, LPARAM param) -> BOOL {
-        auto& t = *reinterpret_cast<Target*>(param);
+    bool exit_signaled = false;
+    if (runtime_profile == "server") {
+        std::string response, result;
+        bool exiting = false;
+        exit_signaled = WaitForSingleObject(server, 0) == WAIT_TIMEOUT &&
+            fc::pipe::call(pipe, R"({"jsonrpc":"2.0","id":2,"method":"request_exit","params":{}})",
+                           response, 3000, nullptr, pid) &&
+            fc::json::extract_raw_param(response, "result", result) &&
+            fc::json::extract_bool_param(result, "exiting", exiting) && exiting;
+    } else {
+        struct Target { DWORD pid; HWND window; } target{pid, nullptr};
+        EnumWindows([](HWND window, LPARAM param) -> BOOL {
+            auto& t = *reinterpret_cast<Target*>(param);
+            DWORD owner = 0;
+            GetWindowThreadProcessId(window, &owner);
+            if (owner != t.pid || GetWindow(window, GW_OWNER)) return TRUE;
+            const auto flags = GetWindowLongPtrW(window, GWL_EXSTYLE);
+            if ((flags & WS_EX_TOOLWINDOW) || (!IsWindowVisible(window) && !(flags & WS_EX_APPWINDOW))) return TRUE;
+            t.window = window;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&target));
         DWORD owner = 0;
-        GetWindowThreadProcessId(window, &owner);
-        if (owner != t.pid || GetWindow(window, GW_OWNER)) return TRUE;
-        const auto flags = GetWindowLongPtrW(window, GWL_EXSTYLE);
-        if ((flags & WS_EX_TOOLWINDOW) || (!IsWindowVisible(window) && !(flags & WS_EX_APPWINDOW))) return TRUE;
-        t.window = window;
-        return FALSE;
-    }, reinterpret_cast<LPARAM>(&target));
-    DWORD owner = 0;
-    if (!target.window || !GetWindowThreadProcessId(target.window, &owner) || owner != pid ||
-        WaitForSingleObject(server, 0) != WAIT_TIMEOUT || !PostMessageW(target.window, WM_CLOSE, 0, 0)) {
-        std::cout << "{\"ok\":false,\"error\":\"no_close_target\"}\n";
+        exit_signaled = target.window && GetWindowThreadProcessId(target.window, &owner) && owner == pid &&
+                        WaitForSingleObject(server, 0) == WAIT_TIMEOUT && PostMessageW(target.window, WM_CLOSE, 0, 0);
+    }
+    if (!exit_signaled) {
+        std::cout << (runtime_profile == "server" ? R"({"ok":false,"error":"request_exit_failed"})"
+                                                  : R"({"ok":false,"error":"no_close_target"})") << "\n";
         return 7;
     }
-    if (WaitForSingleObject(server, 5000) != WAIT_OBJECT_0) {
+    if (WaitForSingleObject(server, 8000) != WAIT_OBJECT_0) {
         std::cout << "{\"ok\":false,\"error\":\"stop_timeout\"}\n";
         return 7;
     }
@@ -1372,17 +1334,263 @@ int cmd_asset(const std::vector<std::string>& args) {
     return 1;
 }
 
+std::filesystem::path resolve_default_mods_dir(const std::wstring& mods_dir_override) {
+    if (!mods_dir_override.empty()) {
+        return std::filesystem::path(mods_dir_override);
+    }
+    std::error_code ec;
+    const auto rt_dir = std::filesystem::path(default_runtime_dll_path()).parent_path();
+    auto p = rt_dir / L"mods";
+    if (!std::filesystem::exists(p, ec)) {
+        auto parent_mods = rt_dir / L".." / L"mods";
+        if (std::filesystem::exists(parent_mods, ec)) {
+            p = parent_mods;
+        }
+    }
+    return p;
+}
+
+int cmd_mod(const std::vector<std::string>& args) {
+    if (args.size() < 2) {
+        std::cerr << "[ERROR] Specify mod subcommand: list | verify | enable | disable | install | remove\n";
+        return 1;
+    }
+    const std::string sub = args[1];
+    bool json_out = false;
+    bool force_launch = false;
+    int enable_override = -1; // -1=auto, 0=disable, 1=enable
+    std::wstring mods_dir_override;
+    std::wstring shared_assets_override;
+    std::wstring file_path;
+    std::string target_id;
+    std::string profile = fc::conflict::kDefaultRuntimeProfile;
+    std::string host_build = fc::conflict::kDefaultHostBuild;
+    std::string host_profile = fc::conflict::kDefaultHostProfile;
+
+    for (size_t i = 2; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--json") json_out = true;
+        else if (a == "--force-launch") force_launch = true;
+        else if (a == "--enable") enable_override = 1;
+        else if (a == "--no-enable" || a == "--disable") enable_override = 0;
+        else if (a == "--mods-dir" && i + 1 < args.size()) mods_dir_override = utf8_to_wide(args[++i]);
+        else if (a == "--shared-assets-dir" && i + 1 < args.size()) shared_assets_override = utf8_to_wide(args[++i]);
+        else if (a == "--file" && i + 1 < args.size()) file_path = utf8_to_wide(args[++i]);
+        else if (a == "--id" && i + 1 < args.size()) target_id = args[++i];
+        else if (a == "--profile" && i + 1 < args.size()) profile = args[++i];
+        else if (a == "--host-build" && i + 1 < args.size()) host_build = args[++i];
+        else if (a == "--host-profile" && i + 1 < args.size()) host_profile = args[++i];
+        else if (!a.empty() && a[0] != '-' && target_id.empty() &&
+                 (sub == "enable" || sub == "disable" || sub == "remove")) {
+            target_id = a;
+        } else if (!a.empty() && a[0] != '-' && file_path.empty() && sub == "install") {
+            file_path = utf8_to_wide(a);
+        } else {
+            std::cerr << "[ERROR] Unsupported mod argument: " << a << "\n";
+            return 1;
+        }
+    }
+
+    for (auto& c : profile) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (!fc::conflict::is_valid_runtime_profile(profile)) {
+        if (json_out) {
+            std::cout << "{\"ok\":false,\"error\":\"unsupported_runtime_profile\"}\n";
+        } else {
+            std::cerr << "[ERROR] Unsupported runtime profile: " << profile << " (allowed: standard, server)\n";
+        }
+        return 1;
+    }
+
+    const std::filesystem::path mods_dir = resolve_default_mods_dir(mods_dir_override);
+    std::filesystem::path shared_root;
+    if (!shared_assets_override.empty()) {
+        shared_root = std::filesystem::path(shared_assets_override);
+    } else {
+        std::string err;
+        fc::assets::default_shared_assets_root(shared_root, err);
+    }
+
+    if (sub == "list" || sub == "verify") {
+        fc::conflict::SolveOptions opts{};
+        opts.force_launch = force_launch;
+        opts.host_build = host_build;
+        opts.host_profile = host_profile;
+        opts.runtime_profile = profile;
+        opts.check_external_assets = true;
+        opts.shared_assets_root = shared_root;
+
+        const auto plan = fc::audit::resolve_installed_mods(mods_dir, opts);
+        const auto& res = plan.resolution;
+
+        if (sub == "verify") {
+            const bool ok = force_launch ? res.can_force_launch() : res.can_launch_normally();
+            size_t fatal_cnt = 0;
+            size_t warn_cnt = 0;
+            for (const auto& d : res.diagnostics) {
+                if (d.severity == fc::conflict::Severity::Fatal) ++fatal_cnt;
+                else if (d.severity == fc::conflict::Severity::Warning) ++warn_cnt;
+            }
+            if (json_out) {
+                std::cout << "{\"ok\":" << (ok ? "true" : "false")
+                          << ",\"mods_dir\":" << fc::json::quote(wide_to_utf8(mods_dir.wstring()))
+                          << ",\"resolution\":" << fc::conflict::format_diagnostics_json(res, "cli_verify")
+                          << "}\n";
+            } else {
+                std::cout << (ok ? "[OK]" : "[BLOCKED]")
+                          << " profile=" << res.runtime_profile
+                          << " mods=" << res.mods.size()
+                          << " active=" << res.load_order.size()
+                          << " fatals=" << fatal_cnt
+                          << " warnings=" << warn_cnt << "\n";
+                for (const auto& d : res.diagnostics) {
+                    std::cout << "  [" << fc::conflict::severity_to_string(d.severity) << "] "
+                              << d.kind << " (" << d.mod_a << "): " << d.message << "\n";
+                }
+            }
+            return ok ? 0 : 2;
+        }
+
+        // sub == "list"
+        std::unordered_map<std::string, const fc::conflict::ModManifest*> manifest_by_key;
+        for (const auto& m : plan.manifests) {
+            manifest_by_key[fc::conflict::to_lower_ascii(m.id)] = &m;
+        }
+        if (json_out) {
+            std::cout << "{\"ok\":true"
+                      << ",\"mods_dir\":" << fc::json::quote(wide_to_utf8(mods_dir.wstring()))
+                      << ",\"runtime_profile\":" << fc::json::quote(res.runtime_profile)
+                      << ",\"mods\":[";
+            for (size_t i = 0; i < res.mods.size(); ++i) {
+                const auto& st = res.mods[i];
+                const auto it = manifest_by_key.find(fc::conflict::to_lower_ascii(st.id));
+                const auto* m = (it != manifest_by_key.end()) ? it->second : nullptr;
+                std::cout << (i == 0 ? "" : ",")
+                          << "{\"id\":" << fc::json::quote(st.id)
+                          << ",\"version\":" << fc::json::quote(m ? m->version : "")
+                          << ",\"enabled\":" << (m && m->enabled ? "true" : "false")
+                          << ",\"state\":" << fc::json::quote(fc::conflict::lifecycle_state_to_string(st.state))
+                          << ",\"network_side\":" << fc::json::quote(m ? m->network.side : "")
+                          << ",\"network_scope\":" << fc::json::quote(m ? m->network.scope : "")
+                          << ",\"network_tier\":" << fc::json::quote(fc::conflict::network_tier_to_string(st.network_tier))
+                          << ",\"runtime_profiles\":[";
+                if (m) {
+                    for (size_t r = 0; r < m->runtime_profiles.size(); ++r) {
+                        std::cout << (r == 0 ? "" : ",") << fc::json::quote(m->runtime_profiles[r]);
+                    }
+                }
+                std::cout << "]"
+                          << ",\"package_sha256\":" << fc::json::quote(st.package_sha256)
+                          << ",\"reason\":" << fc::json::quote(st.reason)
+                          << "}";
+            }
+            std::cout << "]}\n";
+        } else {
+            if (res.mods.empty()) {
+                std::cout << "(no mods installed in " << wide_to_utf8(mods_dir.wstring()) << ")\n";
+            } else {
+                for (const auto& st : res.mods) {
+                    const auto it = manifest_by_key.find(fc::conflict::to_lower_ascii(st.id));
+                    const auto* m = (it != manifest_by_key.end()) ? it->second : nullptr;
+                    std::cout << st.id
+                              << " v" << (m ? m->version : "?")
+                              << " enabled=" << (m && m->enabled ? "true" : "false")
+                              << " state=" << fc::conflict::lifecycle_state_to_string(st.state)
+                              << " side=" << (m ? m->network.side : "?")
+                              << " tier=" << fc::conflict::network_tier_to_string(st.network_tier);
+                    if (!st.reason.empty()) std::cout << " (" << st.reason << ")";
+                    std::cout << "\n";
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (sub == "enable" || sub == "disable") {
+        if (target_id.empty()) {
+            std::cerr << "[ERROR] mod " << sub << " requires <mod_id>\n";
+            return 1;
+        }
+        const bool enable = (sub == "enable");
+        bool changed = false;
+        std::string err;
+        const bool ok = fc::modmgr::set_mod_enabled(mods_dir, target_id, enable, changed, err);
+        if (json_out) {
+            std::cout << "{\"ok\":" << (ok ? "true" : "false")
+                      << ",\"id\":" << fc::json::quote(target_id)
+                      << ",\"enabled\":" << (enable ? "true" : "false")
+                      << ",\"changed\":" << (changed ? "true" : "false")
+                      << ",\"error\":" << fc::json::quote(err) << "}\n";
+        } else if (ok) {
+            std::cout << "[OK] Mod " << target_id << (enable ? " enabled" : " disabled") << "\n";
+        } else {
+            std::cerr << "[ERROR] " << err << "\n";
+        }
+        return ok ? 0 : 1;
+    }
+
+    if (sub == "install") {
+        if (file_path.empty()) {
+            std::cerr << "[ERROR] mod install requires --file <path.fcmod|dir>\n";
+            return 1;
+        }
+        const auto r = fc::modmgr::install_mod_from_archive(file_path, mods_dir, enable_override);
+        if (json_out) {
+            std::cout << "{\"ok\":" << (r.ok ? "true" : "false")
+                      << ",\"updated_existing\":" << (r.updated_existing ? "true" : "false")
+                      << ",\"enabled\":" << (r.enabled ? "true" : "false")
+                      << ",\"id\":" << fc::json::quote(r.mod_id)
+                      << ",\"version\":" << fc::json::quote(r.version)
+                      << ",\"package_sha256\":" << fc::json::quote(r.package_sha256)
+                      << ",\"installed_dir\":" << fc::json::quote(wide_to_utf8(r.installed_dir.wstring()))
+                      << ",\"error\":" << fc::json::quote(r.error) << "}\n";
+        } else if (r.ok) {
+            std::cout << "[OK] " << (r.updated_existing ? "Updated " : "Installed ")
+                      << r.mod_id << " v" << r.version
+                      << " enabled=" << (r.enabled ? "true" : "false")
+                      << " sha256=" << r.package_sha256 << "\n";
+        } else {
+            std::cerr << "[ERROR] Mod install failed: " << r.error << "\n";
+        }
+        return r.ok ? 0 : 1;
+    }
+
+    if (sub == "remove") {
+        if (target_id.empty()) {
+            std::cerr << "[ERROR] mod remove requires <mod_id>\n";
+            return 1;
+        }
+        std::string err;
+        const bool ok = fc::modmgr::remove_installed_mod(mods_dir, target_id, err);
+        if (json_out) {
+            std::cout << "{\"ok\":" << (ok ? "true" : "false")
+                      << ",\"id\":" << fc::json::quote(target_id)
+                      << ",\"error\":" << fc::json::quote(err) << "}\n";
+        } else if (ok) {
+            std::cout << "[OK] Removed mod " << target_id << " (moddata preserved)\n";
+        } else {
+            std::cerr << "[ERROR] Mod remove failed: " << err << "\n";
+        }
+        return ok ? 0 : 1;
+    }
+
+    std::cerr << "[ERROR] Unknown mod subcommand: " << sub << "\n";
+    return 1;
+}
+
 void print_usage() {
     std::cout << "Frost Compose Launcher\n"
               << "Usage:\n"
               << "  fc_launcher attach (--pid <pid> | --process <name.exe>) [--dll <path>]\n"
-              << "  fc_launcher launch --datapack-dir <dir> --game-assets-dir <path> [--profile standard] [--args <args>] [--dll <path>]\n"
+              << "  fc_launcher launch --datapack-dir <dir> --game-assets-dir <path> [--profile standard|server] [--args <args>] [--dll <path>]\n"
               << "                     [--instance-id <id>] [--pipe <name>] [--stage0-timeout-ms <ms>] [--observe-ms <0..60000>] [--json]\n"
               << "                     [--player-name <name>] [--persona-id <u64>] [--user-id <u64>]\n"
               << "                     [--language <locale>] [--mods-dir <path>] [--shared-assets-dir <path>]\n"
               << "                     [--force-launch] [--dev-mode]\n"
               << "  fc_launcher preflight --datapack-dir <dir> --game-assets-dir <path> [--profile standard|server]\n"
               << "                        [--mods-dir <path>] [--shared-assets-dir <path>] [--force-launch] [--json] [--dev-mode]\n"
+              << "  fc_launcher mod list|verify [--mods-dir <path>] [--shared-assets-dir <path>] [--profile standard|server] [--force-launch] [--json]\n"
+              << "  fc_launcher mod enable|disable|remove <mod_id> [--mods-dir <path>] [--json]\n"
+              << "  fc_launcher mod install --file <path.fcmod|dir> [--mods-dir <path>] [--enable|--no-enable] [--json]\n"
               << "  fc_launcher asset import --file <path.fcasset> [--shared-assets-dir <path>] [--expected-id <id>] [--expected-sha256 <hex>] [--json]\n"
               << "  fc_launcher asset verify (--asset-id <id> --sha256 <hex> | --all) [--shared-assets-dir <path>] [--force-rehash] [--json]\n"
               << "  fc_launcher asset list [--shared-assets-dir <path>] [--json]\n"
@@ -1516,9 +1724,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        const bool profile_ok = opt.check_only
-            ? fc::conflict::is_valid_runtime_profile(opt.profile)
-            : (opt.profile == "standard");
+        for (auto& c : opt.profile) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const bool profile_ok = fc::conflict::is_valid_runtime_profile(opt.profile);
         if (opt.datapack_dir.empty() || opt.game_assets_dir.empty() || !profile_ok) {
             std::cerr << "[ERROR] Require --datapack-dir and --game-assets-dir; invalid or unsupported runtime profile\n";
             return 1;
@@ -1528,6 +1735,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "asset") {
         return cmd_asset(args_vec);
+    }
+
+    if (cmd == "mod") {
+        return cmd_mod(args_vec);
     }
 
     if (cmd == "eject") {
@@ -1584,7 +1795,7 @@ int main(int argc, char** argv) {
         const std::string req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method +
                                 "\",\"params\":" + params + "}";
         std::string resp;
-        if (!send_ipc(pipe_name, req, resp, 5000)) {
+        if (!fc::pipe::call(pipe_name, req, resp, 5000)) {
             std::cerr << "[ERROR] IPC call failed (is fc_runtime.dll attached?)\n";
             return 1;
         }

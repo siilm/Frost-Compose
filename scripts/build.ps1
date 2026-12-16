@@ -38,7 +38,7 @@ if ($Clean) {
     if (Test-Path $ObjDir) {
         Remove-Item -Recurse -Force $ObjDir
     }
-    foreach ($art in @("fc_runtime.dll", "fc_launcher.exe", "fc_core_tests.exe", "fc_dummy_host.exe")) {
+    foreach ($art in @("fc_runtime.dll", "fc_launcher.exe", "fc_server.exe", "fc_core_tests.exe", "fc_dummy_host.exe")) {
         $p = Join-Path $BuildDir $art
         if (Test-Path $p) {
             Remove-Item -Force $p
@@ -80,12 +80,12 @@ function Invoke-Tool {
     }
 }
 
-Write-Host "[1/6] Compiling C11 ABI verification for runtime/sdk/fc_sdk.h..."
+Write-Host "[1/7] Compiling C11 ABI verification for runtime/sdk/fc_sdk.h..."
 $SdkCheckSrc = Join-Path $RepoRoot "tests\sdk_c11_check.c"
 $SdkCheckObj = Join-Path $ObjDir "sdk_c11_check.o"
 Invoke-Tool $Gcc @("-std=c11", "-m64", "-Wall", "-Wextra", "-Werror", "-I$RepoRoot\runtime", "-c", $SdkCheckSrc, "-o", $SdkCheckObj)
 
-Write-Host "[2/6] Compiling runtime/core (engine-agnostic)..."
+Write-Host "[2/7] Compiling runtime/core (engine-agnostic)..."
 $CoreSources = @(
     "runtime\core\log.cpp",
     "runtime\core\datapack.cpp",
@@ -96,6 +96,7 @@ $CoreSources = @(
     "runtime\core\vtable_hook.cpp",
     "runtime\core\ipc_server.cpp",
     "runtime\core\mod_audit.cpp",
+    "runtime\core\mod_manager.cpp",
     "runtime\core\mod_state.cpp",
     "runtime\core\external_asset.cpp",
     "runtime\core\conflict_solver.cpp",
@@ -111,7 +112,7 @@ foreach ($src in $CoreSources) {
     $CoreObjs += $fullObj
 }
 
-Write-Host "[3/6] Compiling runtime/bf1 (BF1 RTTI, Settings, World, Factory, Assets, Tick & Camera layers)..."
+Write-Host "[3/7] Compiling runtime/bf1 (BF1 RTTI, Settings, World, Factory, Assets, Tick & Camera layers)..."
 $Bf1Sources = @(
     "runtime\bf1\typeinfo\typeinfo_scanner.cpp",
     "runtime\bf1\settings\settings_service.cpp",
@@ -122,7 +123,8 @@ $Bf1Sources = @(
     "runtime\bf1\camera\camera_controller.cpp",
     "runtime\bf1\lsx\lsx_crypto.cpp",
     "runtime\bf1\lsx\native_lsx_server.cpp",
-    "runtime\bf1\lsx\offline_bootstrap.cpp"
+    "runtime\bf1\lsx\offline_bootstrap.cpp",
+    "runtime\bf1\dedicated\dedicated_bootstrap.cpp"
 )
 $Bf1Objs = @()
 foreach ($src in $Bf1Sources) {
@@ -133,7 +135,7 @@ foreach ($src in $Bf1Sources) {
     $Bf1Objs += $fullObj
 }
 
-Write-Host "[4/6] Building build\fc_runtime.dll..."
+Write-Host "[4/7] Building build\fc_runtime.dll..."
 $RuntimeSources = @(
     "runtime\runtime_host.cpp",
     "runtime\dllmain.cpp"
@@ -153,30 +155,43 @@ foreach ($src in $RuntimeSources) {
 $RuntimeDll = Join-Path $BuildDir "fc_runtime.dll"
 Invoke-Tool $Gxx (@("-shared", "-m64") + $CoreObjs + $Bf1Objs + $RuntimeObjs + $StaticLinkFlags + @("-lbcrypt", "-lpsapi", "-luser32", "-lws2_32", "-ladvapi32", "-lshell32", "-lole32", "-luuid", "-o", $RuntimeDll))
 
-Write-Host "[5/6] Building build\fc_launcher.exe..."
+Write-Host "[5/7] Building build\fc_launcher.exe..."
 $LauncherSrc = Join-Path $RepoRoot "launcher\main.cpp"
 $LauncherExe = Join-Path $BuildDir "fc_launcher.exe"
 $ConflictSolverObj = Join-Path $ObjDir "runtime_core_conflict_solver.cpp.o"
 $ModAuditObj = Join-Path $ObjDir "runtime_core_mod_audit.cpp.o"
+$ModManagerObj = Join-Path $ObjDir "runtime_core_mod_manager.cpp.o"
 $ModStateObj = Join-Path $ObjDir "runtime_core_mod_state.cpp.o"
 $ExternalAssetObj = Join-Path $ObjDir "runtime_core_external_asset.cpp.o"
-Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $LauncherSrc, $ConflictSolverObj, $ModAuditObj, $ModStateObj, $ExternalAssetObj, (Join-Path $ObjDir "runtime_core_datapack.cpp.o")) + $StaticLinkFlags + @("-lbcrypt", "-lshell32", "-lole32", "-luuid", "-o", $LauncherExe))
+Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $LauncherSrc, $ConflictSolverObj, $ModAuditObj, $ModManagerObj, $ModStateObj, $ExternalAssetObj, (Join-Path $ObjDir "runtime_core_datapack.cpp.o")) + $StaticLinkFlags + @("-lbcrypt", "-lshell32", "-lole32", "-luuid", "-o", $LauncherExe))
 
-Write-Host "[6/6] Building test binaries..."
+Write-Host "[6/7] Building build\fc_server.exe (headless supervisor, zero WPF)..."
+$ServerCoreSrc = Join-Path $RepoRoot "server\server_core.cpp"
+$ServerCoreObj = Join-Path $ObjDir "server_server_core.cpp.o"
+Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", "-I$RepoRoot\server", "-c", $ServerCoreSrc, "-o", $ServerCoreObj))
+$ServerMainSrc = Join-Path $RepoRoot "server\main.cpp"
+$ServerExe = Join-Path $BuildDir "fc_server.exe"
+Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", "-I$RepoRoot\server", $ServerMainSrc, $ServerCoreObj) + $StaticLinkFlags + @("-lws2_32", "-lshell32", "-lole32", "-luuid", "-o", $ServerExe))
+
+Write-Host "[7/7] Building test binaries..."
 $TestExe = Join-Path $BuildDir "fc_core_tests.exe"
 $TestSrc = Join-Path $RepoRoot "tests\core_tests.cpp"
-Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", $TestSrc) + $CoreObjs + $Bf1Objs + $StaticLinkFlags + @("-lbcrypt", "-lpsapi", "-luser32", "-lws2_32", "-ladvapi32", "-lshell32", "-lole32", "-luuid", "-o", $TestExe))
+Invoke-Tool $Gxx ($CommonCxxFlags + @("-I$RepoRoot\runtime", "-I$RepoRoot\server", $TestSrc, $ServerCoreObj) + $CoreObjs + $Bf1Objs + $StaticLinkFlags + @("-lbcrypt", "-lpsapi", "-luser32", "-lws2_32", "-ladvapi32", "-lshell32", "-lole32", "-luuid", "-o", $TestExe))
 
 $DummyExe = Join-Path $BuildDir "fc_dummy_host.exe"
 $DummySrc = Join-Path $RepoRoot "tests\dummy_host.cpp"
 Invoke-Tool $Gxx ($CommonCxxFlags + @($DummySrc) + $StaticLinkFlags + @("-luser32", "-o", $DummyExe))
 
-Write-Host "Verifying fc_runtime.dll import table (must have zero MSYS2 DLL dependencies)..."
-$Imports = & $Objdump -p $RuntimeDll | Select-String -Pattern "DLL Name:"
-$Imports | ForEach-Object { Write-Host "  $($_.Line.Trim())" }
-$BadImports = $Imports | Where-Object { $_.Line -match "libstdc\+\+|libgcc|libwinpthread|msys-" }
-if ($BadImports) {
-    throw "fc_runtime.dll has forbidden non-system DLL dependencies: $($BadImports -join ', ')"
+Write-Host "Verifying native binaries import table (must have zero MSYS2 DLL dependencies)..."
+foreach ($bin in @($RuntimeDll, $LauncherExe, $ServerExe)) {
+    $Imports = & $Objdump -p $bin | Select-String -Pattern "DLL Name:"
+    if ($bin -eq $RuntimeDll) {
+        $Imports | ForEach-Object { Write-Host "  $($_.Line.Trim())" }
+    }
+    $BadImports = $Imports | Where-Object { $_.Line -match "libstdc\+\+|libgcc|libwinpthread|msys-" }
+    if ($BadImports) {
+        throw "$(Split-Path -Leaf $bin) has forbidden non-system DLL dependencies: $($BadImports -join ', ')"
+    }
 }
 
 if (-not $SkipTests) {

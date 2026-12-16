@@ -184,6 +184,28 @@
                 <Grid>
                     <RadioButton GroupName="MainNav"
                                  Style="{StaticResource FluentNavItem}"
+                                 Tag="&#xE756;"
+                                 Content="BF1 Dedicated"
+                                 IsChecked="{Binding SelectedPage, Converter={StaticResource EnumEquals}, ConverterParameter=Dedicated, Mode=TwoWay}"/>
+                    <StackPanel Orientation="Horizontal"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Center"
+                                Margin="0,0,12,0"
+                                IsHitTestVisible="False">
+                        <Ellipse Width="6"
+                                 Height="6"
+                                 Fill="{DynamicResource SuccessBrush}"
+                                 Visibility="{Binding Dedicated.IsRunning, Converter={StaticResource BoolToVis}}"/>
+                        <Ellipse Width="6"
+                                 Height="6"
+                                 Fill="{DynamicResource DangerBrush}"
+                                 Visibility="{Binding Dedicated.HasUnexpectedExit, Converter={StaticResource BoolToVis}}"/>
+                    </StackPanel>
+                </Grid>
+
+                <Grid>
+                    <RadioButton GroupName="MainNav"
+                                 Style="{StaticResource FluentNavItem}"
                                  Tag="&#xE74C;"
                                  Content="模组"
                                  IsChecked="{Binding SelectedPage, Converter={StaticResource EnumEquals}, ConverterParameter=Mods, Mode=TwoWay}"/>
@@ -243,6 +265,12 @@
                         <TranslateTransform/>
                     </pages:HomePage.RenderTransform>
                 </pages:HomePage>
+                <pages:DedicatedPage x:Name="DedicatedPageView"
+                                   Visibility="{Binding SelectedPage, Converter={StaticResource EnumToVis}, ConverterParameter=Dedicated}">
+                    <pages:DedicatedPage.RenderTransform>
+                        <TranslateTransform/>
+                    </pages:DedicatedPage.RenderTransform>
+                </pages:DedicatedPage>
                 <pages:ModsPage x:Name="ModsPageView"
                                 Visibility="{Binding SelectedPage, Converter={StaticResource EnumToVis}, ConverterParameter=Mods}">
                     <pages:ModsPage.RenderTransform>

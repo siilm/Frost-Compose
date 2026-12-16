@@ -51,6 +51,7 @@ public partial class MainWindow : Window
         UIElement target = page switch
         {
             AppPage.Home => HomePageView,
+            AppPage.Dedicated => DedicatedPageView,
             AppPage.Mods => ModsPageView,
             AppPage.Logs => LogsPageView,
             AppPage.Tools => ToolsPageView,

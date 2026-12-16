@@ -31,6 +31,7 @@ $ScanDirs = @(
     (Join-Path $RepoRoot "app\FrostCompose.ModUI.Contracts"),
     (Join-Path $RepoRoot "runtime"),
     (Join-Path $RepoRoot "launcher"),
+    (Join-Path $RepoRoot "server"),
     (Join-Path $RepoRoot "docs\dev")
 )
 foreach ($dir in $ScanDirs) {

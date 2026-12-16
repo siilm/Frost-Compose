@@ -73,6 +73,10 @@ public:
     // Closes pending tasks, unhooks GameLoop::tick, drains in-flight calls, and releases queue consumer.
     void shutdown();
 
+    // Requests Frostbite's GameLoop to return false on the next tick for clean headless shutdown.
+    void request_host_exit() noexcept { host_exit_requested_.store(true, std::memory_order_release); }
+    bool host_exit_requested() const noexcept { return host_exit_requested_.load(std::memory_order_acquire); }
+
     bool is_active() const noexcept { return active_.load(std::memory_order_acquire); }
     bool on_tick_thread() const noexcept {
         return last_tick_tid_.load(std::memory_order_acquire) == GetCurrentThreadId();
@@ -123,6 +127,7 @@ private:
     std::atomic<bool>                   hooked_{false};
     std::atomic<bool>                   synthetic_{false};
     std::atomic<bool>                   accepting_ticks_{false};
+    std::atomic<bool>                   host_exit_requested_{false};
     std::atomic<uint32_t>               in_flight_{0};
     std::atomic<uint32_t>               dispatch_tid_{0};
     std::atomic<uint32_t>               last_tick_tid_{0};

@@ -22,11 +22,13 @@
 #include "core/log.hpp"
 #include "core/memory.hpp"
 #include "core/mod_audit.hpp"
+#include "core/mod_manager.hpp"
 #include "core/mod_state.hpp"
 #include "core/pattern_scanner.hpp"
 #include "core/pe_info.hpp"
 #include "core/resource_registry.hpp"
 #include "core/vtable_hook.hpp"
+#include "server_core.hpp"
 
 #include <atomic>
 #include <cstring>
@@ -1798,6 +1800,301 @@ void test_engine_tick_pump_synthetic_no_camera_and_unregister() {
     EXPECT_TRUE(!q.has_consumer());
 }
 
+void test_mod_manager_cli_lifecycle_and_server_profile_filtering() {
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() /
+        ("fc_modmgr_test_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()));
+    const fs::path src_root = base / "src";
+    const fs::path mods_dir = base / "mods";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(src_root, ec);
+
+    auto write_text = [](const fs::path& p, const std::string& content) {
+        std::error_code wec;
+        fs::create_directories(p.parent_path(), wec);
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    };
+
+    // 1. Valid client-only visual mod (standard profile only)
+    write_text(src_root / "client_pkg" / "mod.json", R"({
+        "schema_version": 4,
+        "id": "test-client-ui",
+        "name": "Test Client UI",
+        "version": "1.0.0",
+        "target_host_build": "5161504",
+        "runtime_profiles": ["standard"],
+        "enabled_by_default": true,
+        "network": { "side": "client_only", "scope": "visual_only", "sync_config": false },
+        "capabilities": []
+    })");
+
+    // 2. Valid server-only logic mod (server profile only)
+    write_text(src_root / "server_pkg" / "mod.json", R"({
+        "schema_version": 4,
+        "id": "test-server-admin",
+        "name": "Test Server Admin",
+        "version": "1.0.0",
+        "target_host_build": "5161504",
+        "runtime_profiles": ["server"],
+        "enabled_by_default": true,
+        "network": { "side": "server_only", "scope": "server_logic", "sync_config": false },
+        "capabilities": []
+    })");
+
+    // 3. Valid shared gameplay mod (both standard & server profiles)
+    write_text(src_root / "shared_pkg" / "mod.json", R"({
+        "schema_version": 4,
+        "id": "test-shared-rules",
+        "name": "Test Shared Rules",
+        "version": "1.0.0",
+        "target_host_build": "5161504",
+        "runtime_profiles": ["standard", "server"],
+        "enabled_by_default": true,
+        "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
+        "capabilities": []
+    })");
+
+    // 4. Invalid legacy v3 manifest must be rejected on install
+    write_text(src_root / "bad_v3_pkg" / "mod.json", R"({
+        "schema_version": 3,
+        "id": "test-bad-v3",
+        "version": "0.1.0"
+    })");
+
+    const auto r_bad = fc::modmgr::install_mod_from_directory(src_root / "bad_v3_pkg", mods_dir);
+    EXPECT_TRUE(!r_bad.ok);
+    EXPECT_TRUE(!fs::exists(mods_dir / "test-bad-v3"));
+
+    const auto r_cli = fc::modmgr::install_mod_from_directory(src_root / "client_pkg", mods_dir);
+    const auto r_srv = fc::modmgr::install_mod_from_directory(src_root / "server_pkg", mods_dir);
+    const auto r_shr = fc::modmgr::install_mod_from_directory(src_root / "shared_pkg", mods_dir);
+    EXPECT_TRUE(r_cli.ok && r_cli.enabled && r_cli.package_sha256.size() == 64);
+    EXPECT_TRUE(r_srv.ok && r_srv.enabled && r_srv.package_sha256.size() == 64);
+    EXPECT_TRUE(r_shr.ok && r_shr.enabled && r_shr.package_sha256.size() == 64);
+
+    // Server profile resolution: client-only skipped, server-only & shared active
+    fc::conflict::SolveOptions srv_opts{};
+    srv_opts.runtime_profile = "server";
+    srv_opts.check_external_assets = false;
+    const auto srv_plan = fc::audit::resolve_installed_mods(mods_dir, srv_opts);
+    EXPECT_TRUE(!srv_plan.resolution.has_fatal_errors());
+    auto find_state = [](const fc::conflict::ResolutionResult& r, const std::string& id) {
+        for (const auto& m : r.mods) {
+            if (m.id == id) return m.state;
+        }
+        return fc::conflict::LifecycleState::Disabled;
+    };
+    auto find_tier = [](const fc::conflict::ResolutionResult& r, const std::string& id) {
+        for (const auto& m : r.mods) {
+            if (m.id == id) return m.network_tier;
+        }
+        return fc::conflict::NetworkTier::OpaqueCode;
+    };
+    EXPECT_TRUE(find_state(srv_plan.resolution, "test-client-ui") == fc::conflict::LifecycleState::ProfileSkipped);
+    EXPECT_TRUE(find_state(srv_plan.resolution, "test-server-admin") == fc::conflict::LifecycleState::Active);
+    EXPECT_TRUE(find_tier(srv_plan.resolution, "test-server-admin") == fc::conflict::NetworkTier::ServerOnly);
+    EXPECT_TRUE(find_state(srv_plan.resolution, "test-shared-rules") == fc::conflict::LifecycleState::Active);
+    EXPECT_TRUE(find_tier(srv_plan.resolution, "test-shared-rules") == fc::conflict::NetworkTier::GameplayShared);
+
+    // Standard profile resolution: server-only skipped, client-only & shared active
+    fc::conflict::SolveOptions std_opts{};
+    std_opts.runtime_profile = "standard";
+    std_opts.check_external_assets = false;
+    const auto std_plan = fc::audit::resolve_installed_mods(mods_dir, std_opts);
+    EXPECT_TRUE(!std_plan.resolution.has_fatal_errors());
+    EXPECT_TRUE(find_state(std_plan.resolution, "test-server-admin") == fc::conflict::LifecycleState::ProfileSkipped);
+    EXPECT_TRUE(find_state(std_plan.resolution, "test-client-ui") == fc::conflict::LifecycleState::Active);
+    EXPECT_TRUE(find_state(std_plan.resolution, "test-shared-rules") == fc::conflict::LifecycleState::Active);
+
+    // Disable -> verify preserved across update -> re-enable -> remove
+    bool changed = false;
+    std::string err;
+    EXPECT_TRUE(fc::modmgr::set_mod_enabled(mods_dir, "test-shared-rules", false, changed, err));
+    EXPECT_TRUE(changed);
+
+    write_text(src_root / "shared_pkg" / "mod.json", R"({
+        "schema_version": 4,
+        "id": "test-shared-rules",
+        "name": "Test Shared Rules",
+        "version": "1.1.0",
+        "target_host_build": "5161504",
+        "runtime_profiles": ["standard", "server"],
+        "enabled_by_default": true,
+        "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
+        "capabilities": []
+    })");
+    const auto list = mods_dir / "enabled_mods.json";
+    HANDLE lease = CreateFileW(list.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    EXPECT_TRUE(lease != INVALID_HANDLE_VALUE);
+    auto failed_update = fc::modmgr::install_mod_from_directory(src_root / "shared_pkg", mods_dir, 1);
+    const bool removed = fc::modmgr::remove_installed_mod(mods_dir, "test-server-admin", err);
+    CloseHandle(lease);
+    EXPECT_TRUE(!failed_update.ok && failed_update.error.find("enabled_mods.json") != std::string::npos);
+    std::ifstream original(mods_dir / "test-shared-rules" / "mod.json");
+    std::string old_manifest((std::istreambuf_iterator<char>(original)), {});
+    original.close();
+    EXPECT_TRUE(old_manifest.find("1.0.0") != std::string::npos);
+    EXPECT_TRUE(!removed && fs::is_regular_file(mods_dir / "test-server-admin" / "mod.json"));
+
+    const auto r_upd = fc::modmgr::install_mod_from_directory(src_root / "shared_pkg", mods_dir, -1);
+    EXPECT_TRUE(r_upd.ok && r_upd.updated_existing && r_upd.version == "1.1.0" && !r_upd.enabled);
+
+    EXPECT_TRUE(fc::modmgr::set_mod_enabled(mods_dir, "test-shared-rules", true, changed, err));
+    EXPECT_TRUE(changed);
+    EXPECT_TRUE(fc::modmgr::remove_installed_mod(mods_dir, "test-shared-rules", err));
+    EXPECT_TRUE(!fs::exists(mods_dir / "test-shared-rules"));
+
+    std::vector<std::string> enabled_after;
+    bool explicit_flag = false;
+    EXPECT_TRUE(fc::modmgr::read_enabled_mods(mods_dir, enabled_after, explicit_flag, err));
+    EXPECT_TRUE(explicit_flag && enabled_after.size() == 2);
+
+    fs::remove_all(base, ec);
+}
+
+void test_server_readiness_and_hook_results() {
+    using namespace fc::server;
+    auto status = [](const char* stage, bool dedicated = true) {
+        return fc::json::make_rpc_ok("1", std::string(R"({"instance_id":"ds","runtime_profile":"server","pid":7,"stage":)") +
+            fc::json::quote(stage) + ",\"dedicated_mode\":" + (dedicated ? "true" : "false") + "}");
+    };
+    EXPECT_TRUE(check_status(status("platform_ready"), "ds", 7) == Readiness::Waiting);
+    EXPECT_TRUE(check_status(status("engine_ready"), "ds", 7) == Readiness::Waiting);
+    EXPECT_TRUE(check_status(status("activation_failed"), "ds", 7) == Readiness::Failed);
+    EXPECT_TRUE(check_status(status("mods_ready"), "ds", 8) == Readiness::Failed);
+    EXPECT_TRUE(check_status(status("mods_ready"), "other", 7) == Readiness::Failed);
+    EXPECT_TRUE(check_status(status("mods_ready", false), "ds", 7) == Readiness::Failed);
+    EXPECT_TRUE(check_status(status("mods_ready"), "ds", 7) == Readiness::Ready);
+    std::string result;
+    EXPECT_TRUE(!rpc_succeeded(fc::json::make_rpc_error("1", -32601, "missing"), 1, result));
+    EXPECT_TRUE(!rpc_succeeded(fc::json::make_rpc_ok("1", R"({"ok":false})"), 1, result));
+    EXPECT_TRUE(rpc_succeeded(fc::json::make_rpc_ok("1", R"({"ok":true,"error":""})"), 1, result));
+}
+
+void test_server_config_security_and_storage_boundaries() {
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() / "fc_srv_cfg_test";
+
+    // 1. Valid example config parses cleanly
+    const std::string example = fc::server::format_example_server_config_json(
+        "srv-alpha", "datapacks-v3/dp1", "D:/Games/BF1");
+    fc::server::ServerConfig cfg{};
+    std::string err;
+    EXPECT_TRUE(fc::server::parse_server_config_json(example, base, cfg, err));
+    EXPECT_TRUE(cfg.instance_id == "srv-alpha");
+    EXPECT_TRUE(cfg.control_api.pipe_name == R"(\\.\pipe\FrostCompose_server_srv-alpha)");
+    EXPECT_TRUE(!cfg.control_api.tcp_enabled);
+
+    // 2. Non-loopback TCP without >=16-char auth_token MUST be rejected
+    const std::string unsafe_tcp = R"({
+        "schema_version": 1,
+        "instance_id": "srv-net",
+        "datapack_dir": "dp",
+        "game_assets_dir": "D:/Games/BF1",
+        "control_api": { "tcp_enabled": true, "tcp_bind": "0.0.0.0", "tcp_port": 25300, "auth_token": "short" }
+    })";
+    EXPECT_TRUE(!fc::server::parse_server_config_json(unsafe_tcp, base, cfg, err));
+    EXPECT_TRUE(err.find("auth_token") != std::string::npos);
+
+    // 3. Non-loopback TCP with >=16-char auth_token succeeds + IPC hooks parse cleanly
+    const std::string safe_tcp = R"({
+        "schema_version": 1,
+        "instance_id": "srv-net",
+        "datapack_dir": "dp",
+        "game_assets_dir": "D:/Games/BF1",
+        "control_api": { "tcp_enabled": true, "tcp_bind": "0.0.0.0", "tcp_port": 25301, "auth_token": "0123456789abcdef_secret" },
+        "on_ready_ipc": [{"method": "ping", "params": {}, "delay_ms": 500, "optional": true}],
+        "on_stop_ipc": [{"method": "status", "params": {}}]
+    })";
+    EXPECT_TRUE(fc::server::parse_server_config_json(safe_tcp, base, cfg, err));
+    EXPECT_TRUE(cfg.control_api.tcp_enabled && cfg.control_api.tcp_port == 25301);
+    EXPECT_TRUE(cfg.on_ready_ipc.size() == 1 && cfg.on_ready_ipc[0].method == "ping" && cfg.on_ready_ipc[0].delay_ms == 500);
+    EXPECT_TRUE(cfg.on_stop_ipc.size() == 1 && cfg.on_stop_ipc[0].method == "status");
+
+    // 4. Storage boundary: log.dir inside game_assets_dir / datapack_dir / mods_dir MUST be rejected
+    const std::string bad_log_game = R"({
+        "schema_version": 1,
+        "instance_id": "srv-badlog",
+        "datapack_dir": "dp",
+        "game_assets_dir": "D:/Games/BF1",
+        "log": { "dir": "D:/Games/BF1/fc_logs" }
+    })";
+    EXPECT_TRUE(!fc::server::parse_server_config_json(bad_log_game, base, cfg, err));
+    EXPECT_TRUE(err.find("log.dir") != std::string::npos);
+
+    const std::string bad_log_mods = R"({
+        "schema_version": 1,
+        "instance_id": "srv-badlog2",
+        "datapack_dir": "dp",
+        "game_assets_dir": "D:/Games/BF1",
+        "mods_dir": "mods",
+        "log": { "dir": "mods/logs" }
+    })";
+    EXPECT_TRUE(!fc::server::parse_server_config_json(bad_log_mods, base, cfg, err));
+
+    // 5. Bearer token extraction and constant-time equality
+    std::string tok;
+    EXPECT_TRUE(fc::server::extract_bearer_token("Bearer my-token-12345678", tok) && tok == "my-token-12345678");
+    EXPECT_TRUE(fc::server::extract_bearer_token("  bearer   another-tok  ", tok) && tok == "another-tok");
+    EXPECT_TRUE(!fc::server::extract_bearer_token("Basic dXNlcjpwYXNz", tok));
+    EXPECT_TRUE(fc::server::constant_time_equals("abc123", "abc123"));
+    EXPECT_TRUE(!fc::server::constant_time_equals("abc123", "abc124"));
+    EXPECT_TRUE(!fc::server::constant_time_equals("abc123", "abc12"));
+    EXPECT_TRUE(fc::server::is_loopback_bind("127.0.0.1") && fc::server::is_loopback_bind("::1") &&
+                fc::server::is_loopback_bind("localhost") && !fc::server::is_loopback_bind("0.0.0.0"));
+}
+
+void test_server_restart_tracker_and_rotating_logger() {
+    namespace fs = std::filesystem;
+    fc::server::RestartPolicy pol{};
+    pol.enabled = true;
+    pol.max_restarts = 3;
+    pol.window_seconds = 60;
+    pol.initial_backoff_ms = 1000;
+    pol.max_backoff_ms = 3500;
+    pol.stable_reset_seconds = 30;
+
+    fc::server::RestartTracker tracker(pol);
+    auto d1 = tracker.record_unexpected_exit(10000, 5000);
+    EXPECT_TRUE(d1.should_restart && d1.backoff_ms == 1000 && d1.restarts_in_window == 1);
+    auto d2 = tracker.record_unexpected_exit(20000, 5000);
+    EXPECT_TRUE(d2.should_restart && d2.backoff_ms == 2000 && d2.restarts_in_window == 2);
+    auto d3 = tracker.record_unexpected_exit(30000, 5000);
+    EXPECT_TRUE(d3.should_restart && d3.backoff_ms == 3500 && d3.restarts_in_window == 3);
+    // 4th exit within 60s window triggers crash loop stop
+    auto d4 = tracker.record_unexpected_exit(40000, 5000);
+    EXPECT_TRUE(!d4.should_restart && d4.restarts_in_window == 4);
+
+    // After window elapses & stable uptime >= 30s, backoff resets to initial_backoff_ms
+    auto d5 = tracker.record_unexpected_exit(200000, 60000);
+    EXPECT_TRUE(d5.should_restart && d5.backoff_ms == 1000 && d5.restarts_in_window == 1);
+
+    pol.enabled = false;
+    tracker.update_policy(pol);
+    auto d6 = tracker.record_unexpected_exit(210000, 1000);
+    EXPECT_TRUE(!d6.should_restart);
+
+    // RotatingFileLogger rotation & max_files cap
+    const fs::path log_dir = fs::temp_directory_path() /
+        ("fc_srv_log_test_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()));
+    std::error_code ec;
+    fs::remove_all(log_dir, ec);
+    fc::server::RotatingFileLogger logger;
+    std::string err;
+    EXPECT_TRUE(logger.configure(log_dir, "srv.log", 4096, 3, err));
+    const std::string payload(1000, 'X');
+    for (int i = 0; i < 16; ++i) {
+        logger.log("INFO", payload);
+    }
+    EXPECT_TRUE(fs::exists(log_dir / "srv.log"));
+    EXPECT_TRUE(fs::exists(log_dir / "srv.log.1"));
+    EXPECT_TRUE(fs::exists(log_dir / "srv.log.2"));
+    EXPECT_TRUE(!fs::exists(log_dir / "srv.log.3"));
+    fs::remove_all(log_dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1830,7 +2127,11 @@ int main() {
         {"engine_command_queue_budget_expiry_and_generation", test_engine_command_queue_budget_expiry_and_generation},
         {"callback_lifetime_and_deadlines", test_callback_lifetime_and_deadlines},
         {"scene_barrier_and_rule_timer", test_scene_barrier_and_rule_timer},
-        {"engine_tick_pump_synthetic_no_camera_and_unregister", test_engine_tick_pump_synthetic_no_camera_and_unregister}
+        {"engine_tick_pump_synthetic_no_camera_and_unregister", test_engine_tick_pump_synthetic_no_camera_and_unregister},
+        {"mod_manager_cli_lifecycle_and_server_profile_filtering", test_mod_manager_cli_lifecycle_and_server_profile_filtering},
+        {"server_readiness_and_hook_results", test_server_readiness_and_hook_results},
+        {"server_config_security_and_storage_boundaries", test_server_config_security_and_storage_boundaries},
+        {"server_restart_tracker_and_rotating_logger", test_server_restart_tracker_and_rotating_logger}
     };
 
     for (const auto& c : cases) {

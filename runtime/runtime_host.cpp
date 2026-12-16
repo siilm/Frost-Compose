@@ -518,10 +518,17 @@ void RuntimeHost::initialize_worker() {
         std::string error;
         wchar_t exe[32768]{};
         const DWORD length = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+        const auto requested_profile_raw = fc::pe::wide_to_utf8(get_env_wstr(L"FC_RUNTIME_PROFILE"));
+        std::string requested_profile;
+        requested_profile.reserve(requested_profile_raw.size());
+        for (char c : requested_profile_raw) {
+            requested_profile.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
         if (!is_bf1_offline || !length || length >= std::size(exe) ||
             !fc::datapack::verify(rt_path, std::filesystem::path(exe).parent_path(), get_env_wstr(L"FC_GAME_ASSETS"),
                 get_env_wstr(L"FC_DATAPACK_DEV") == L"1", pack, error, true) ||
-            _wcsicmp(exe, pack.executable.c_str()) || get_env_wstr(L"FC_RUNTIME_PROFILE") != L"standard" ||
+            _wcsicmp(exe, pack.executable.c_str()) ||
+            !fc::conflict::is_valid_runtime_profile(requested_profile) ||
             get_env_wstr(L"FC_HOST_PROFILE") != fc::pe::utf8_to_wide(pack.profile) ||
             get_env_wstr(L"FC_HOST_BUILD") != fc::pe::utf8_to_wide(pack.build) ||
             get_env_wstr(L"FC_DATAPACK_VERSION") != fc::pe::utf8_to_wide(pack.version)) {
@@ -531,7 +538,7 @@ void RuntimeHost::initialize_worker() {
         host_profile_ = pack.profile;
         host_build_ = pack.build;
         datapack_version_ = pack.version;
-        runtime_profile_ = "standard";
+        runtime_profile_ = requested_profile;
     }
 
     // Optional deterministic fault-injection delay for Stage 0 timeout/recovery tests.
@@ -569,6 +576,18 @@ void RuntimeHost::initialize_worker() {
             });
             ipc_server_.stop();
             return;
+        }
+        if (runtime_profile_ == "server") {
+            std::string ded_err;
+            if (!dedicated_bootstrap_.start_stage0(fp_copy, inline_hooks_, ded_err)) {
+                fc::log::error("runtime", "Stage 0 native dedicated bootstrap FAILED (failing closed; Stage0Ready NOT signaled)", {
+                    {"instance_id", instance_id_},
+                    {"error", ded_err}
+                });
+                offline_bootstrap_.shutdown(inline_hooks_);
+                ipc_server_.stop();
+                return;
+            }
         }
     }
 
@@ -725,6 +744,12 @@ void RuntimeHost::initialize_worker() {
         fc::log::error("runtime", "TypeInfo verification failed at first tick");
         return;
     }
+    if (runtime_profile_ == "server" && !dedicated_bootstrap_.initialized()) {
+        fc::log::error("runtime", "Dedicated init not verified at first engine tick");
+        rollback_activation();
+        engine_tick_pump_.request_host_exit();
+        return;
+    }
     engine_ready_qpc_.store(query_qpc_now(), std::memory_order_release);
     const auto tick_st = engine_tick_pump_.get_status();
     fc::log::info("runtime", "EngineReady (non-render GameLoop tick pump verified)", {
@@ -769,7 +794,16 @@ void RuntimeHost::initialize_worker() {
         });
     }
 
-    // Optional RenderReady branch: attach CameraController when GameRenderer becomes available.
+    // Optional RenderReady branch: skipped in server profile (native Dedicated instance).
+    if (runtime_profile_ == "server") {
+        fc::log::info("runtime", "RenderReady skipped in server runtime profile", {
+            {"instance_id", instance_id_},
+            {"runtime_profile", runtime_profile_}
+        });
+        return;
+    }
+
+    // Attach CameraController when GameRenderer becomes available in standard profile.
     for (int attempt = 0; attempt < 240 && !unload_requested_.load(std::memory_order_acquire); ++attempt) {
         if (world_service_.get_game_renderer() != 0 &&
             camera_controller_.init(fp_copy, &world_service_, &inline_hooks_)) {
@@ -807,7 +841,7 @@ void RuntimeHost::rollback_activation() {
 }
 
 std::string RuntimeHost::current_lifecycle_stage() const {
-    if (activation_failed_.load(std::memory_order_acquire)) return "activation_failed";
+    if (activation_failed_.load(std::memory_order_acquire) || dedicated_bootstrap_.failed()) return "activation_failed";
     if (mods_ready_qpc_.load(std::memory_order_acquire) != 0) return "mods_ready";
     if (engine_ready_qpc_.load(std::memory_order_acquire) != 0) return "engine_ready";
     if (reflection_ready_qpc_.load(std::memory_order_acquire) != 0) return "reflection_ready";
@@ -1909,6 +1943,8 @@ void RuntimeHost::register_ipc_methods() {
             "\"host_build\":" + fc::json::quote(host_build_) + ","
             "\"datapack_version\":" + fc::json::quote(datapack_version_) + ","
             "\"runtime_profile\":" + fc::json::quote(runtime_profile_) + ","
+            "\"dedicated_bootstrap_armed\":" + std::string(dedicated_bootstrap_.active() ? "true" : "false") + ","
+            "\"dedicated_mode\":" + std::string(dedicated_bootstrap_.initialized() ? "true" : "false") + ","
             "\"ipc_pipe\":" + fc::json::quote(fc::pe::wide_to_utf8(ipc_pipe_name_)) + ","
             "\"pid\":" + std::to_string(GetCurrentProcessId()) + ","
             "\"module\":" + fc::json::quote(host_fingerprint_.module_name) + ","
@@ -3126,9 +3162,24 @@ void RuntimeHost::register_ipc_methods() {
         return settings_service_.inspect_settings_json(rtti_catalog_, name, out_res, err);
     });
 
+    ipc_server_.register_method("request_exit", [this](const std::string&, std::string& out_res, std::string& err) {
+        if (runtime_profile_ != "server" || !engine_tick_pump_.is_active()) {
+            err = "Dedicated engine tick pump is not active";
+            return false;
+        }
+        fc::log::info("runtime", "Graceful host exit requested via IPC (GameLoop return false)", {
+            {"instance_id", instance_id_},
+            {"runtime_profile", runtime_profile_}
+        });
+        engine_tick_pump_.request_host_exit();
+        out_res = "{\"exiting\":true,\"method\":\"gameloop\"}";
+        return true;
+    });
+
     ipc_server_.register_method("unload", [this](const std::string&, std::string& out_res, std::string& err) {
         if (request_async_unload() != FC_OK) {
-            err = raw_mod_code_published_.load() ? "Native mod hooks require a game restart" : "Cannot start controlled unload";
+            err = dedicated_bootstrap_.active() ? "Dedicated requires process exit" :
+                  raw_mod_code_published_.load() ? "Native mod hooks require a game restart" : "Cannot start controlled unload";
             return false;
         }
         out_res = "{\"unloading\":true}";
@@ -3221,7 +3272,7 @@ bool RuntimeHost::shutdown_internal() {
 
     // 2c. Unhook Stage 0 offline bootstrap & centralized mod inline hooks before FreeLibrary.
     offline_bootstrap_.shutdown(inline_hooks_);
-    if (!inline_hooks_.shutdown()) {
+    if (!dedicated_bootstrap_.shutdown() || !inline_hooks_.shutdown()) {
         fc::log::error("runtime", "Hook restore failed; keeping runtime mapped until process exit");
         return false;
     }
@@ -3308,7 +3359,7 @@ FcResult RuntimeHost::get_runtime_info(FcRuntimeInfo* out_info) {
 
 FcResult RuntimeHost::request_async_unload() {
     std::lock_guard guard(hook_admission_mu_);
-    if (raw_mod_code_published_.load()) return FC_ERR_UNSUPPORTED;
+    if (dedicated_bootstrap_.active() || raw_mod_code_published_.load()) return FC_ERR_UNSUPPORTED;
     if (unload_requested_.exchange(true, std::memory_order_acq_rel)) {
         return FC_OK;
     }

@@ -39,7 +39,8 @@
 | `get_mod_diagnostics` | `{}` | 每个模组的五态生命期（`active`/`partial`/`yielded`/`conflict_blocked`/`failed`）、已占领资源、加载顺序与 `conflicts[]` 快照 |
 | `list_mods` | `{}` | 当前已加载原生 DLL 模组列表 `{ count, mods: [{ name, path }] }` |
 | `refresh_mod_config_snapshot` | `{ mod_id }` | 只刷新同步配置摘要，不重新加载模组或替换载荷身份 |
-| `unload` | `{}` | 调试用。当前实例曾发布模组原生 Hook 时拒绝卸载，应退出游戏 |
+| `request_exit` | `{}` | 仅 `server`，通过 GameLoop 请求退出；`exiting:true` 表示已接受，进程退出另行确认 |
+| `unload` | `{}` | 调试用。Dedicated 或曾发布模组原生 Hook 时拒绝卸载，应退出游戏 |
 
 模组集合在启动时确定。安装、更新、移除及启用状态变更在下次启动生效，不提供按路径加载或单独卸载 DLL 的 IPC。
 
