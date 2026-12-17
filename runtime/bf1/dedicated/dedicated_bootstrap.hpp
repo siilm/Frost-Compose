@@ -42,6 +42,7 @@ private:
     static uint8_t  __fastcall detour_main_loop_init(void* self, float a2, uint32_t a3, void* a4);
     static void     __fastcall detour_main_init(void* self, void* arg);
     static void*    __fastcall detour_pre_server_settings_init(void* self, void* arg);
+    static void     __fastcall detour_server_backend_init(void* self, void* spawn_info, void* out_backend_handle);
     static uint32_t __fastcall detour_server_readiness_check(void* self);
     static uint32_t __fastcall detour_crash_dialog_handler(void* exc_info);
 
@@ -58,6 +59,7 @@ private:
     void* orig_main_loop_init_ = nullptr;
     void* orig_main_init_ = nullptr;
     void* orig_pre_server_settings_init_ = nullptr;
+    void* orig_server_backend_init_ = nullptr;
     void* orig_server_readiness_check_ = nullptr;
     void* orig_crash_dialog_handler_ = nullptr;
 
@@ -68,6 +70,9 @@ private:
 
     uintptr_t settings_manager_global_va_ = 0;
     uintptr_t settings_get_by_name_va_ = 0;
+    uintptr_t online_settings_ptr_va_ = 0;
+    uintptr_t online_settings_ci_va_ = 0;
+    uintptr_t settings_get_by_type_va_ = 0;
 };
 
 } // namespace fc::bf1::dedicated

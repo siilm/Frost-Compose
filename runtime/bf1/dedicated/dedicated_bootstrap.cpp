@@ -32,7 +32,16 @@ constexpr const char* kMainInitAob =
 constexpr const char* kPreServerSettingsInitAob =
     "48 89 5C 24 10 57 48 83 EC 20 48 89 11 48 8B DA 48 89 54 24 30 48 8B F9 48 8D 54 24 30 48 83 C1 08 E8";
 
-// RVA 0x1503480: Server/online readiness check — returns 3 in dedicated mode (no Blaze/Client wait)
+// RVA 0x1501990: ServerBackendManager::init — calls resolveServerBackendType (0x141503480),
+// writes the return value into OnlineSettings.Backend (+0x20), and instantiates createServerBackend(bt).
+// We wrap it to preserve OnlineSettings.Backend (0 = Backend_Lan) across the call so BF1's native LAN
+// license-bypass checks (RestrictionsManager::hasPlayerLevelLicense at 0x14157f64f and item license check
+// at 0x1415ca0c6) behave identically to standard host instead of blocking DLC map deployment.
+constexpr const char* kServerBackendInitAob =
+    "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 0F B6 42 26 49 8B F0 48 8B FA 48 8B D9 88 41 08 84 C0 74 05";
+
+// RVA 0x1503480: resolveServerBackendType(ServerSpawnInfo*) — returns 3 (Backend_Local) in dedicated mode
+// so createServerBackend instantiates LocalServerBackend (slot 0 Backend_Lan is unregistered in retail exe).
 constexpr const char* kServerReadinessCheckAob =
     "48 89 5C 24 08 57 48 83 EC 20 48 8B 41 18 48 8B D9 33 FF 48 8B 08 E8 ? ? ? ? 48 85 C0 74 0C";
 
@@ -58,6 +67,8 @@ constexpr const char* kSettingsGetByNameAob =
 
 constexpr uintptr_t kGameSettingsPlatformOffset = 0x18;
 constexpr uint32_t  kGamePlatformWin32 = 1u;
+constexpr uintptr_t kOnlineSettingsBackendOffset = 0x20;
+constexpr uint32_t  kOnlineBackendLan = 0u;
 
 template <typename T>
 bool safe_write_data(uintptr_t addr, const T& val) noexcept {
@@ -98,6 +109,7 @@ bool DedicatedBootstrap::start_stage0(const fc::pe::ModuleFingerprint& host_fp,
     uintptr_t main_loop_va = 0;
     uintptr_t main_init_va = 0;
     uintptr_t pre_settings_va = 0;
+    uintptr_t backend_init_va = 0;
     uintptr_t readiness_va = 0;
     uintptr_t crash_dialog_va = 0;
     uintptr_t arena_ref_va = 0;
@@ -108,6 +120,7 @@ bool DedicatedBootstrap::start_stage0(const fc::pe::ModuleFingerprint& host_fp,
     if (!require_unique("Dedicated_MainLoopInit", kMainLoopInitAob, main_loop_va) ||
         !require_unique("Dedicated_MainInit", kMainInitAob, main_init_va) ||
         !require_unique("Dedicated_PreServerSettingsInit", kPreServerSettingsInitAob, pre_settings_va) ||
+        !require_unique("Dedicated_ServerBackendInit", kServerBackendInitAob, backend_init_va) ||
         !require_unique("Dedicated_ServerReadinessCheck", kServerReadinessCheckAob, readiness_va) ||
         !require_unique("Dedicated_CrashDialogHandler", kCrashDialogHandlerAob, crash_dialog_va) ||
         !require_unique("Dedicated_DefaultMemoryArenaRef", kDefaultMemoryArenaRefAob, arena_ref_va) ||
@@ -117,9 +130,27 @@ bool DedicatedBootstrap::start_stage0(const fc::pe::ModuleFingerprint& host_fp,
         return false;
     }
 
+    uint8_t op_online_ptr[3]{};
+    uint8_t op_online_ci[3]{};
+    uint8_t op_get_settings = 0;
+    uint8_t op_backend_store[3]{};
+    if (!fc::mem::safe_read_bytes(backend_init_va + 0x32, op_online_ptr, sizeof(op_online_ptr)) ||
+        op_online_ptr[0] != 0x48 || op_online_ptr[1] != 0x8B || op_online_ptr[2] != 0x05 ||
+        !fc::mem::safe_read_bytes(backend_init_va + 0x45, op_online_ci, sizeof(op_online_ci)) ||
+        op_online_ci[0] != 0x48 || op_online_ci[1] != 0x8D || op_online_ci[2] != 0x15 ||
+        !fc::mem::safe_read(backend_init_va + 0x4C, op_get_settings) || op_get_settings != 0xE8 ||
+        !fc::mem::safe_read_bytes(backend_init_va + 0x5F, op_backend_store, sizeof(op_backend_store)) ||
+        op_backend_store[0] != 0x89 || op_backend_store[1] != 0x78 || op_backend_store[2] != 0x20) {
+        out_error = "Dedicated_ServerBackendInit expected instruction layout mismatch";
+        return false;
+    }
+
     if (!fc::scan::resolve_rip_rel(arena_ref_va, 3, 7, default_memory_arena_va_) ||
         !fc::scan::resolve_rip_rel(alloc_ref_va, 3, 7, global_alloc_ptr_va_) ||
-        !fc::scan::resolve_rip_rel(sm_ref_va + 7, 3, 7, settings_manager_global_va_)) {
+        !fc::scan::resolve_rip_rel(sm_ref_va + 7, 3, 7, settings_manager_global_va_) ||
+        !fc::scan::resolve_rip_rel(backend_init_va + 0x32, 3, 7, online_settings_ptr_va_) ||
+        !fc::scan::resolve_rip_rel(backend_init_va + 0x45, 3, 7, online_settings_ci_va_) ||
+        !fc::scan::resolve_rip_rel(backend_init_va + 0x4C, 1, 5, settings_get_by_type_va_)) {
         out_error = "failed to resolve dedicated RIP-relative globals";
         return false;
     }
@@ -148,6 +179,7 @@ bool DedicatedBootstrap::start_stage0(const fc::pe::ModuleFingerprint& host_fp,
     if (!install_one("MainLoopInit", main_loop_va, reinterpret_cast<void*>(&detour_main_loop_init), &orig_main_loop_init_) ||
         !install_one("MainInit", main_init_va, reinterpret_cast<void*>(&detour_main_init), &orig_main_init_) ||
         !install_one("PreServerSettingsInit", pre_settings_va, reinterpret_cast<void*>(&detour_pre_server_settings_init), &orig_pre_server_settings_init_) ||
+        !install_one("ServerBackendInit", backend_init_va, reinterpret_cast<void*>(&detour_server_backend_init), &orig_server_backend_init_) ||
         !install_one("ServerReadinessCheck", readiness_va, reinterpret_cast<void*>(&detour_server_readiness_check), &orig_server_readiness_check_) ||
         !install_one("CrashDialogHandler", crash_dialog_va, reinterpret_cast<void*>(&detour_crash_dialog_handler), &orig_crash_dialog_handler_)) {
         shutdown();
@@ -159,10 +191,12 @@ bool DedicatedBootstrap::start_stage0(const fc::pe::ModuleFingerprint& host_fp,
         {"main_loop_rva", hex_va(main_loop_va - host_fp.image_base)},
         {"main_init_rva", hex_va(main_init_va - host_fp.image_base)},
         {"pre_settings_rva", hex_va(pre_settings_va - host_fp.image_base)},
+        {"backend_init_rva", hex_va(backend_init_va - host_fp.image_base)},
         {"readiness_rva", hex_va(readiness_va - host_fp.image_base)},
         {"crash_dialog_rva", hex_va(crash_dialog_va - host_fp.image_base)},
         {"arena_rva", hex_va(default_memory_arena_va_ - host_fp.image_base)},
-        {"alloc_ptr_rva", hex_va(global_alloc_ptr_va_ - host_fp.image_base)}
+        {"alloc_ptr_rva", hex_va(global_alloc_ptr_va_ - host_fp.image_base)},
+        {"online_settings_rva", hex_va(online_settings_ptr_va_ - host_fp.image_base)}
     });
     return true;
 }
@@ -190,8 +224,12 @@ bool DedicatedBootstrap::shutdown() {
     orig_main_loop_init_ = nullptr;
     orig_main_init_ = nullptr;
     orig_pre_server_settings_init_ = nullptr;
+    orig_server_backend_init_ = nullptr;
     orig_server_readiness_check_ = nullptr;
     orig_crash_dialog_handler_ = nullptr;
+    online_settings_ptr_va_ = 0;
+    online_settings_ci_va_ = 0;
+    settings_get_by_type_va_ = 0;
     main_initialized_.store(false, std::memory_order_release);
 
     DedicatedBootstrap* self = this;
@@ -267,6 +305,65 @@ void* __fastcall DedicatedBootstrap::detour_pre_server_settings_init(void* self,
     using OrigFn = void*(__fastcall*)(void*, void*);
     auto orig = inst ? reinterpret_cast<OrigFn>(inst->orig_pre_server_settings_init_) : nullptr;
     return orig ? orig(self, arg) : self;
+}
+
+void __fastcall DedicatedBootstrap::detour_server_backend_init(void* self, void* spawn_info, void* out_backend_handle) {
+    auto* inst = s_active_.load(std::memory_order_acquire);
+    uintptr_t online_settings = 0;
+    uint32_t prev_backend = kOnlineBackendLan;
+    bool have_prev = false;
+
+    if (inst && inst->active_.load(std::memory_order_acquire)) {
+        if (inst->online_settings_ptr_va_ != 0 &&
+            fc::mem::safe_read(inst->online_settings_ptr_va_, online_settings) &&
+            fc::mem::is_canonical_user_ptr(online_settings)) {
+            have_prev = fc::mem::safe_read(online_settings + kOnlineSettingsBackendOffset, prev_backend);
+        } else if (inst->settings_manager_global_va_ != 0 &&
+                   inst->online_settings_ci_va_ != 0 &&
+                   inst->settings_get_by_type_va_ != 0) {
+            uintptr_t sm = 0;
+            if (fc::mem::safe_read(inst->settings_manager_global_va_, sm) &&
+                fc::mem::is_canonical_user_ptr(sm)) {
+                using GetSettingsFn = void*(__fastcall*)(void*, void*);
+                auto get_settings = reinterpret_cast<GetSettingsFn>(inst->settings_get_by_type_va_);
+                void* obj = get_settings(reinterpret_cast<void*>(sm),
+                                         reinterpret_cast<void*>(inst->online_settings_ci_va_));
+                if (obj) {
+                    online_settings = reinterpret_cast<uintptr_t>(obj);
+                    have_prev = fc::mem::safe_read(online_settings + kOnlineSettingsBackendOffset, prev_backend);
+                }
+            }
+        }
+    }
+
+    using OrigFn = void(__fastcall*)(void*, void*, void*);
+    auto orig = inst ? reinterpret_cast<OrigFn>(inst->orig_server_backend_init_) : nullptr;
+    if (orig) {
+        orig(self, spawn_info, out_backend_handle);
+    }
+
+    if (inst && inst->active_.load(std::memory_order_acquire) && inst->online_settings_ptr_va_ != 0) {
+        uintptr_t post_online_settings = 0;
+        if (fc::mem::safe_read(inst->online_settings_ptr_va_, post_online_settings) &&
+            fc::mem::is_canonical_user_ptr(post_online_settings)) {
+            online_settings = post_online_settings;
+        }
+        if (fc::mem::is_canonical_user_ptr(online_settings)) {
+            const uint32_t target_backend = have_prev ? prev_backend : kOnlineBackendLan;
+            uint32_t current_backend = 0u;
+            if (fc::mem::safe_read(online_settings + kOnlineSettingsBackendOffset, current_backend) &&
+                current_backend != target_backend) {
+                if (safe_write_data(online_settings + kOnlineSettingsBackendOffset, target_backend)) {
+                    fc::log::info("dedicated", "Preserved OnlineSettings.Backend across Dedicated ServerBackendManager::init", {
+                        {"clobbered_backend", std::to_string(current_backend)},
+                        {"restored_backend", std::to_string(target_backend)}
+                    });
+                } else {
+                    fc::log::warn("dedicated", "Failed to restore OnlineSettings.Backend after ServerBackendManager::init");
+                }
+            }
+        }
+    }
 }
 
 uint32_t __fastcall DedicatedBootstrap::detour_server_readiness_check(void* self) {

@@ -66,6 +66,7 @@ private:
     std::atomic<bool> active_{false};
     std::string       instance_id_;
     uint64_t          hook_connect_   = 0;
+    uint64_t          hook_local_tcp_ = 0;
     uint64_t          hook_reg_open_  = 0;
     uint64_t          hook_reg_query_ = 0;
     uint64_t          hook_reg_close_      = 0;

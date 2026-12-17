@@ -36,6 +36,11 @@ using CreateMutexExWFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, 
 using PlatformLaunchCheckFn = void(__fastcall*)(void*);
 
 ConnectFn             g_orig_connect        = nullptr;
+ConnectFn             g_orig_bind           = nullptr;
+// Build 5161504, PE 0x6B04315C, SHA-256 9191665B7E8221E9FFD759A5474AB75F68D5E421C8AD3F7A03B574E92CEE3373.
+// Return address recorded at bind() for the front-end TCP listener, with and without mods.
+constexpr uintptr_t kFrontendBindReturnRva = 0x761D5B;
+std::atomic<uintptr_t> g_frontend_bind_caller{0};
 RegOpenKeyExWFn       g_orig_reg_open       = nullptr;
 RegQueryValueWFn      g_orig_reg_query      = nullptr;
 RegCloseKeyFn         g_orig_reg_close      = nullptr;
@@ -102,6 +107,26 @@ bool is_origin_registry_subkey(const std::wstring& lower_subkey) {
            lower_subkey == L"software\\origin" ||
            lower_subkey == L"\\software\\wow6432node\\origin" ||
            lower_subkey == L"\\software\\origin";
+}
+
+int WSAAPI bind_offline_tcp(SOCKET s, const sockaddr* name, int namelen) {
+    const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (caller && caller == g_frontend_bind_caller.load(std::memory_order_acquire) && name &&
+        namelen == static_cast<int>(sizeof(sockaddr_in)) && name->sa_family == AF_INET) {
+        auto local = *reinterpret_cast<const sockaddr_in*>(name);
+        if (!local.sin_port && (ntohl(local.sin_addr.s_addr) >> 24) != 127u) {
+            int type = 0, len = sizeof(type);
+            const auto saved_error = WSAGetLastError();
+            const bool tcp = getsockopt(s, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &len) == 0 && type == SOCK_STREAM;
+            WSASetLastError(saved_error);
+            if (tcp) {
+                local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                fc::log::info("network", "Scoped offline front-end TCP endpoint to loopback");
+                return g_orig_bind(s, reinterpret_cast<const sockaddr*>(&local), sizeof(local));
+            }
+        }
+    }
+    return g_orig_bind(s, name, namelen);
 }
 
 int WSAAPI detour_ws2_connect(SOCKET s, const sockaddr* name, int namelen) {
@@ -325,6 +350,24 @@ bool OfflineBootstrap::start_stage0(
         return false;
     }
 
+    if (host_fp && host_fp->image_base && host_fp->time_date_stamp == 0x6B04315Cu &&
+        host_fp->size_of_image > kFrontendBindReturnRva && get_env_w(L"FC_RUNTIME_PROFILE") == L"standard") {
+        std::string hash;
+        if (!fc::pe::compute_file_sha256(fc::pe::utf8_to_wide(host_fp->file_path_utf8), hash) ||
+            _stricmp(hash.c_str(), "9191665B7E8221E9FFD759A5474AB75F68D5E421C8AD3F7A03B574E92CEE3373") != 0) {
+            out_error = "Unverified offline front-end TCP binding profile";
+            shutdown(hook_mgr);
+            return false;
+        }
+        g_frontend_bind_caller.store(host_fp->image_base + kFrontendBindReturnRva, std::memory_order_release);
+        if (!install_sys_hook(L"ws2_32.dll", "bind", reinterpret_cast<void*>(&bind_offline_tcp),
+                              reinterpret_cast<void**>(&g_orig_bind), hook_local_tcp_, hook_err)) {
+            out_error = "Offline TCP isolation unavailable: " + hook_err;
+            shutdown(hook_mgr);
+            return false;
+        }
+    }
+
     // 3. Install OriginRegistryVirtualizer (in-process HKLM\SOFTWARE\Wow6432Node\Origin\ClientPath)
     // Hook kernelbase.dll directly because advapi32 stubs forward there on Windows 10/11.
     if (!install_sys_hook(L"kernelbase.dll", "RegOpenKeyExW",
@@ -425,6 +468,8 @@ void OfflineBootstrap::shutdown(fc::core::InlineHookManager& hook_mgr) {
     if (hook_reg_close_ != 0) { hook_mgr.uninstall(hook_reg_close_); hook_reg_close_ = 0; }
     if (hook_reg_query_ != 0) { hook_mgr.uninstall(hook_reg_query_); hook_reg_query_ = 0; }
     if (hook_reg_open_  != 0) { hook_mgr.uninstall(hook_reg_open_);  hook_reg_open_  = 0; }
+    g_frontend_bind_caller.store(0, std::memory_order_release);
+    if (hook_local_tcp_ != 0) { hook_mgr.uninstall(hook_local_tcp_); hook_local_tcp_ = 0; }
     if (hook_connect_   != 0) { hook_mgr.uninstall(hook_connect_);   hook_connect_   = 0; }
 
     lsx_server_.stop();

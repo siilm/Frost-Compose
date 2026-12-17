@@ -241,7 +241,7 @@ bool NativeLsxServer::start(const NativeLsxConfig& cfg, std::string& out_error) 
     ready_qpc_.store(now_qpc(), std::memory_order_release);
     running_.store(true, std::memory_order_release);
 
-    accept_thread_ = std::thread(&NativeLsxServer::accept_loop, this);
+    accept_thread_ = std::thread(&NativeLsxServer::accept_loop, this, listen_sock_);
 
     fc::log::info("lsx", "NativeLsxServer listening", {
         {"port", std::to_string(listen_port_.load())},
@@ -261,27 +261,15 @@ void NativeLsxServer::stop() {
         listen_sock_ = static_cast<uintptr_t>(~0ULL);
     }
 
+    if (accept_thread_.joinable()) accept_thread_.join();
     {
-        std::lock_guard<std::mutex> lk(clients_mtx_);
-        for (uintptr_t raw : active_client_socks_) {
-            shutdown(static_cast<SOCKET>(raw), SD_BOTH);
-            closesocket(static_cast<SOCKET>(raw));
+        std::lock_guard lock(clients_mtx_);
+        for (const auto& client : clients_) {
+            if (client.socket != INVALID_SOCKET) shutdown(client.socket, SD_BOTH);
         }
-        active_client_socks_.clear();
     }
-
-    if (accept_thread_.joinable()) {
-        accept_thread_.join();
-    }
-
-    std::vector<std::thread> to_join;
-    {
-        std::lock_guard<std::mutex> lk(clients_mtx_);
-        to_join.swap(client_threads_);
-    }
-    for (auto& t : to_join) {
-        if (t.joinable()) t.join();
-    }
+    for (auto& client : clients_) if (client.thread.joinable()) client.thread.join();
+    clients_.clear();
 
     listen_port_.store(0, std::memory_order_release);
     if (wsa_started_) {
@@ -304,20 +292,18 @@ NativeLsxStats NativeLsxServer::stats() const {
     return st;
 }
 
-void NativeLsxServer::register_client_socket(uintptr_t sock_raw) {
-    std::lock_guard<std::mutex> lk(clients_mtx_);
-    active_client_socks_.push_back(sock_raw);
+void NativeLsxServer::reap_finished_clients() {
+    std::lock_guard lock(clients_mtx_);
+    for (auto it = clients_.begin(); it != clients_.end();) {
+        if (it->socket != INVALID_SOCKET) { ++it; continue; }
+        // A worker publishes INVALID_SOCKET after its final access to the server.
+        it->thread.join();
+        it = clients_.erase(it);
+    }
 }
 
-void NativeLsxServer::unregister_client_socket(uintptr_t sock_raw) {
-    std::lock_guard<std::mutex> lk(clients_mtx_);
-    active_client_socks_.erase(
-        std::remove(active_client_socks_.begin(), active_client_socks_.end(), sock_raw),
-        active_client_socks_.end());
-}
-
-void NativeLsxServer::accept_loop() {
-    SOCKET lsock = static_cast<SOCKET>(listen_sock_);
+void NativeLsxServer::accept_loop(uintptr_t listener) {
+    const SOCKET lsock = static_cast<SOCKET>(listener);
     while (!stop_requested_.load(std::memory_order_acquire)) {
         sockaddr_in peer{};
         int peer_len = sizeof(peer);
@@ -333,9 +319,27 @@ void NativeLsxServer::accept_loop() {
 
         const uintptr_t raw = static_cast<uintptr_t>(client);
         fc::log::info("lsx", "accepted LSX client socket");
-        register_client_socket(raw);
-        std::lock_guard<std::mutex> lk(clients_mtx_);
-        client_threads_.emplace_back(&NativeLsxServer::handle_client, this, raw);
+        reap_finished_clients();
+        std::lock_guard lock(clients_mtx_);
+        if (stop_requested_.load() || clients_.size() >= 32) {
+            closesocket(client);
+            continue;
+        }
+        try {
+            clients_.push_back({raw, {}});
+            clients_.back().thread = std::thread([this, raw] {
+                try { handle_client(raw); }
+                catch (...) { fc::log::error("lsx", "LSX client handler failed"); }
+                std::lock_guard guard(clients_mtx_);
+                for (auto& entry : clients_) {
+                    if (entry.socket == raw) { entry.socket = INVALID_SOCKET; break; }
+                }
+                closesocket(raw);
+            });
+        } catch (...) {
+            if (!clients_.empty() && clients_.back().socket == raw) clients_.pop_back();
+            closesocket(raw);
+        }
     }
 }
 
@@ -350,8 +354,6 @@ void NativeLsxServer::handle_client(uintptr_t client_sock_raw) {
         "</LSX>";
 
     if (!send_nul_frame(sock, challenge_xml)) {
-        unregister_client_socket(client_sock_raw);
-        closesocket(sock);
         return;
     }
 
@@ -421,8 +423,6 @@ void NativeLsxServer::handle_client(uintptr_t client_sock_raw) {
         }
     }
 
-    unregister_client_socket(client_sock_raw);
-    closesocket(sock);
 }
 
 std::string NativeLsxServer::build_response_xml(const std::string& request_xml) {

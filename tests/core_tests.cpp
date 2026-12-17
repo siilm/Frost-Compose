@@ -1451,7 +1451,20 @@ void test_native_lsx_server_loopback_and_dual_instance() {
     EXPECT_TRUE(srv_a.stats().connections_accepted == 1 && srv_a.stats().requests_handled == 5);
     EXPECT_TRUE(srv_b.stats().connections_accepted == 1 && srv_b.stats().requests_handled == 5);
 
+    for (unsigned i = 0; i < 10; ++i) {
+        EXPECT_TRUE(run_client_handshake(srv_a.port(), "HostAlpha", 1201610001ULL));
+    }
+    EXPECT_TRUE(srv_a.stats().connections_accepted == 11);
+    SOCKET pending = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(srv_a.port());
+    EXPECT_TRUE(connect(pending, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    char challenge = 0;
+    EXPECT_TRUE(recv(pending, &challenge, 1, 0) == 1);
     srv_a.stop();
+    closesocket(pending);
     srv_b.stop();
     fc::log::Logger::instance().shutdown();
     std::ifstream log_file(log_path);

@@ -54,10 +54,9 @@ public:
     std::string build_response_xml(const std::string& request_xml);
 
 private:
-    void accept_loop();
+    void accept_loop(uintptr_t listener);
     void handle_client(uintptr_t client_sock_raw);
-    void register_client_socket(uintptr_t sock_raw);
-    void unregister_client_socket(uintptr_t sock_raw);
+    void reap_finished_clients();
 
     NativeLsxConfig        cfg_{};
     bool                   wsa_started_ = false;
@@ -73,8 +72,11 @@ private:
 
     std::thread            accept_thread_;
     mutable std::mutex     clients_mtx_;
-    std::vector<uintptr_t> active_client_socks_;
-    std::vector<std::thread> client_threads_;
+    struct Client {
+        uintptr_t socket;
+        std::thread thread;
+    };
+    std::vector<Client> clients_;
 };
 
 } // namespace fc::bf1::lsx
