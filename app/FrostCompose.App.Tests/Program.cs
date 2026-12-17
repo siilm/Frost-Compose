@@ -173,7 +173,7 @@ await RunTestAsync("Tools_RequireExactGameInstance", async () =>
 await RunTestAsync("LauncherService_DiscoverRepoRoot", () =>
 {
     string root = LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory);
-    Assert(File.Exists(Path.Combine(root, "scripts", "build.ps1")), $"Could not locate repo root from {AppContext.BaseDirectory} (got {root})");
+    Assert(File.Exists(Path.Combine(root, "scripts", "build.py")), $"Could not locate repo root from {AppContext.BaseDirectory} (got {root})");
     return Task.CompletedTask;
 });
 
@@ -1182,7 +1182,7 @@ await RunTestAsync("DatapackV3_SourcesIsolationAndRollback", async () =>
             await Preflight(true);
             Console.WriteLine("[PASS] Native and desktop Datapack v3 preflight parity");
         }
-        else Console.WriteLine("[SKIP] Native preflight: run scripts/build.ps1 first");
+        else Console.WriteLine("[SKIP] Native preflight: run scripts/build.py first");
         var args = LauncherService.BuildLaunchArguments(generation, "runtime.dll", "assets", "user", "--dev-mode", false, false);
         Assert(args[1] == "--datapack-dir" && args[2] == generation && args[^2] == "--args" && args[^1] == "--dev-mode", "argument boundaries");
         foreach (var entry in new[] { "../escape.exe", "CON.exe", "c:bad.exe", "a\\b.exe", "bad.exe.", "host.exe:ads", "core/host.exe" })
@@ -1229,6 +1229,21 @@ await RunTestAsync("HomePage_AndDedicatedPage_LoadWithApplicationResources", () 
     sta.Start();
     sta.Join();
     if (failure != null) throw new InvalidOperationException(failure.ToString(), failure);
+    return Task.CompletedTask;
+});
+
+await RunTestAsync("DedicatedInstance_ExitIntent", () =>
+{
+    using var proc = System.Diagnostics.Process.GetCurrentProcess();
+    DateTime birth = proc.StartTime.ToUniversalTime();
+    string key = FrostCompose.App.ViewModels.DedicatedInstanceViewModel.ExitEventName(proc.Id, birth);
+    using var observed = new EventWaitHandle(false, EventResetMode.ManualReset, key);
+    Assert(!observed.WaitOne(0), "New process should start without stop intent");
+    using var signal = EventWaitHandle.OpenExisting($@"Local\FrostCompose_exit_{proc.Id}_{birth.ToFileTimeUtc()}");
+    signal.Set();
+    Assert(observed.WaitOne(0), "Runtime stop intent reaches the dedicated monitor");
+    Assert(key != FrostCompose.App.ViewModels.DedicatedInstanceViewModel.ExitEventName(proc.Id, birth.AddTicks(1)),
+        "A reused PID must not inherit the signal");
     return Task.CompletedTask;
 });
 

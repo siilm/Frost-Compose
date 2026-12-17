@@ -342,6 +342,9 @@ FC_API FcResult fc_runtime_get_info(FcRuntimeInfo* out_info);
 /* Debug only. Once a raw mod detour has been published, returns FC_ERR_UNSUPPORTED; exit the game instead. */
 FC_API FcResult fc_runtime_request_unload(void);
 
+/* Optional export. Request graceful process exit on the next server tick. Standard returns FC_ERR_UNSUPPORTED. */
+FC_API FcResult fc_runtime_request_exit(void);
+
 /* Export fc_mod_init_v4 and fc_mod_shutdown with C linkage. No legacy init fallback.
  * Raw detours must stop accessing mod state before shutdown releases it; the host
  * retains published code until process exit, not the mod's private allocations. */

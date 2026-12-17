@@ -3,6 +3,7 @@
 #include <stddef.h>
 
 /* Compile-time C11 ABI v4 invariants */
+_Static_assert(_Generic(&fc_runtime_request_exit, FcResult (*)(void): 1, default: 0), "server exit ABI");
 _Static_assert(FC_SDK_ABI_VERSION == 4u, "FC_SDK_ABI_VERSION must be 4");
 _Static_assert(FC_SDK_MANIFEST_SCHEMA_VERSION == 4u, "FC_SDK_MANIFEST_SCHEMA_VERSION must be 4");
 _Static_assert(offsetof(FcRuntimeInfo, struct_size) == 0, "FcRuntimeInfo::struct_size must be first");

@@ -178,6 +178,7 @@ FC_MOD_EXPORT FcResult fc_mod_init_v4(const FcHostApi* host) {
 - Tick / Frame 回调抛出 C++ 异常时会被禁用，IPC 返回错误。原生 Hook 不具备通用返回边界；移除入口后，模组负责等待在途调用并在退出时清理私有状态。注册过原生 Hook 的实例返回 `FC_ERR_UNSUPPORTED`，请退出游戏。
 - 导出给进程内辅助查询的附加函数：
   - `fc_runtime_get_info(FcRuntimeInfo* out_info)`
+  - `fc_runtime_request_exit(void)` 是独立的可选导出。用 `GetProcAddress` 探测；只在 `server` 请求由引擎循环退出进程，`FC_OK` 表示请求已受理，`standard` 返回 `FC_ERR_UNSUPPORTED`。受管子进程退出后守护器等待手动重启。
   - `fc_runtime_request_unload(void)` 请求异步卸载整个运行时，仅供调试。离线服务也会停止，不能保证游戏继续运行。正常结束会话请退出游戏；关闭启动器不等于卸载运行时。
 
 ---

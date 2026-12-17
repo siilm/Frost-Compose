@@ -13,6 +13,7 @@
 #include "bf1/tick/engine_tick_pump.hpp"
 #include "bf1/typeinfo/typeinfo_scanner.hpp"
 #include "core/conflict_solver.hpp"
+#include "core/exit_intent.hpp"
 #include "core/external_asset.hpp"
 #include "core/hook_hub.hpp"
 #include "core/inline_hook.hpp"
@@ -1967,6 +1968,19 @@ void test_mod_manager_cli_lifecycle_and_server_profile_filtering() {
     fs::remove_all(base, ec);
 }
 
+void test_server_exit_intent() {
+    using fc::core::ExitIntent;
+    EXPECT_TRUE(ExitIntent::notify_supervisor()); // standalone
+    {
+        ExitIntent marker(GetCurrentProcess());
+        EXPECT_TRUE(marker.valid() && !marker.requested());
+        EXPECT_TRUE(ExitIntent::notify_supervisor());
+        EXPECT_TRUE(marker.requested() && marker.requested());
+    }
+    ExitIntent next(GetCurrentProcess());
+    EXPECT_TRUE(next.valid() && !next.requested());
+}
+
 void test_server_readiness_and_hook_results() {
     using namespace fc::server;
     auto status = [](const char* stage, bool dedicated = true) {
@@ -2142,6 +2156,7 @@ int main() {
         {"scene_barrier_and_rule_timer", test_scene_barrier_and_rule_timer},
         {"engine_tick_pump_synthetic_no_camera_and_unregister", test_engine_tick_pump_synthetic_no_camera_and_unregister},
         {"mod_manager_cli_lifecycle_and_server_profile_filtering", test_mod_manager_cli_lifecycle_and_server_profile_filtering},
+        {"server_exit_intent", test_server_exit_intent},
         {"server_readiness_and_hook_results", test_server_readiness_and_hook_results},
         {"server_config_security_and_storage_boundaries", test_server_config_security_and_storage_boundaries},
         {"server_restart_tracker_and_rotating_logger", test_server_restart_tracker_and_rotating_logger}

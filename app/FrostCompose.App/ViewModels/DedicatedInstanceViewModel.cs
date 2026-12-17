@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Text.Json;
 using System.Windows;
 using FrostCompose.App.Models;
@@ -25,6 +26,10 @@ public sealed class DedicatedInstanceViewModel : ObservableObject, IDisposable
     private readonly FrostIpcClient _ipc = new();
 
     private CancellationTokenSource? _exitWatchCts;
+    private EventWaitHandle? _exitIntent;
+
+    public static string ExitEventName(int pid, DateTime startUtc) =>
+        FormattableString.Invariant($@"Local\FrostCompose_exit_{pid}_{startUtc.ToFileTimeUtc()}");
     private bool _disposed;
     private bool _polling;
     private int _runGeneration;
@@ -475,6 +480,16 @@ public sealed class DedicatedInstanceViewModel : ObservableObject, IDisposable
             }
 
             int gen = ++_runGeneration;
+            _exitIntent?.Dispose();
+            _exitIntent = null;
+            try
+            {
+                _exitIntent = new EventWaitHandle(false, EventResetMode.ManualReset, ExitEventName(pid, procStartUtc));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or WaitHandleCannotBeOpenedException)
+            {
+                RecordEvent("WARN", $"无法跟踪专服主动退出信号：{ex.Message}");
+            }
             _exitReported = false;
             _stopRequested = false;
             _trackedPid = pid;
@@ -577,12 +592,19 @@ public sealed class DedicatedInstanceViewModel : ObservableObject, IDisposable
         if (_disposed || generation != _runGeneration || _exitReported) return;
         _exitReported = true;
 
-        bool planned = _stopRequested;
+        bool planned = _stopRequested || _exitIntent?.WaitOne(0) == true;
+        _exitIntent?.Dispose();
+        _exitIntent = null;
         IsRunning = false;
         IsRuntimeConnected = false;
 
         if (planned)
         {
+            if (!_stopRequested)
+            {
+                RecordEvent("OK", $"专服已请求并完成退出（PID {pid}）。");
+                SetAlert("专服已退出，再次开房请启动新实例。", "info");
+            }
             StatusBadgeText = "已停止";
             StatusTone = "info";
             StageDisplay = "已停止";
@@ -733,7 +755,7 @@ public sealed class DedicatedInstanceViewModel : ObservableObject, IDisposable
         try
         {
             var procSample = await Task.Run(() => SampleProcess(pid, startUtc));
-            if (_disposed || gen != _runGeneration) return;
+            if (_disposed || _exitReported || gen != _runGeneration) return;
 
             if (!procSample.Alive)
             {
@@ -769,7 +791,7 @@ public sealed class DedicatedInstanceViewModel : ObservableObject, IDisposable
             _prevSampleUtc = nowUtc;
 
             var statusRes = await _ipc.CallAsync<RuntimeStatusDto>("status", connectTimeoutMs: 350, ioTimeoutMs: 1200);
-            if (_disposed || gen != _runGeneration) return;
+            if (_disposed || _exitReported || gen != _runGeneration) return;
 
             if (statusRes.Ok && statusRes.Value is not null && statusRes.Value.Pid == pid)
             {
@@ -959,6 +981,7 @@ public sealed class DedicatedInstanceViewModel : ObservableObject, IDisposable
         _disposed = true;
         _exitWatchCts?.Cancel();
         _exitWatchCts?.Dispose();
+        _exitIntent?.Dispose();
         _ipc.Dispose();
     }
 }

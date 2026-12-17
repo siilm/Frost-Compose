@@ -56,7 +56,14 @@ CLI 和 Runtime 共用 `resolve_installed_mods`，每个 Runtime 只发布一次
 - `--profile server` 是 BF1 原生 Dedicated 实例，不创建本地玩家或窗口。`fc_launcher` 管进程和预检，`fc_runtime` 管引导、调度和模组生命周期。WPF 可直接监控专服；独立的 `fc_server` 为无 WPF 部署提供守护，两者不重复接管同一实例。房间、规则、地图与管理员权限由模组持有。
 - 进程启动、管道可达、引导已安装、原生初始化完成和 `mods_ready` 是不同状态。`fc_server` 核对进程和实例，等待 `server` + `dedicated_mode:true` + `mods_ready`，不等渲染；60 秒内未就绪或出现 `activation_failed` 则停止本次实例并等待人工处理。`on_ready_ipc` 的必需调用失败同样阻止进入 `running`，可选失败仅记录。`running` 不代表具体房间已经可加入。
 - `reload` 热更新健康检查间隔与重启策略；启动参数、强启选择、启动和停止指令成对在下次实例启动时取快照。停止经 `request_exit` 请求引擎退场，不向隐藏窗口投递消息。Dedicated 进程不能热卸载 Runtime。
-- 本地命名管道保留配置重载及 `runtime.ipc`，HTTP 默认关闭；启用时无令牌仅限回环查询状态，配置令牌后还允许停止、重启。非回环必须配置令牌，明文 HTTP 仅限可信网络或受保护代理后端。`scripts/package_server.ps1` 生成独立原生包，不捆绑游戏数据。
+- 本地命名管道保留配置重载及 `runtime.ipc`，HTTP 默认关闭；启用时无令牌仅限回环查询状态，配置令牌后还允许停止、重启。非回环必须配置令牌，明文 HTTP 仅限可信网络或受保护代理后端。`py -3 scripts/package.py server` 生成独立原生包，不捆绑游戏数据。
+- Dedicated 每个进程承载一个房间生命周期，进程内支持换图和重载。运行时 `request_exit` 与可选导出 `fc_runtime_request_exit` 共享退出请求，按 PID 和创建时间向当前守护器或桌面监视器标记退出意图。进程退出后守护器清空实例状态、进入 `waiting_for_restart`，通过 `ctl restart` 新建实例。未标记的退出适用有界重启策略。`ctl stop` 同时停止守护器。
+
+### 构建与发行
+
+Windows x64 使用 Python 3.11+、MSYS2 UCRT64 的 GCC 与 binutils、.NET 10 SDK。`FC_MSYS_BIN` 可指定工具目录。`py -3 scripts/build.py` 构建并测试原生和桌面组件；`py -3 scripts/build.py ci --clean` 还执行隔离与 SDK 校验、宿主检查、Datapack 冒烟和发布说明测试。宿主检查用 PowerShell 7.4+ 读取 Authenticode 及进程模块。
+
+`py -3 scripts/package.py desktop`、`full` 或 `server` 默认在 `dist` 输出 ZIP；用 `--out-dir` 额外保留全新目录，重复 `--bundle-mod <包路径>` 可制作本地组合包。正式发行先用 `scripts/build.py ci --clean --version 0.3.0` 构建同版本，再执行 `py -3 scripts/package.py release --version 0.3.0`，在空的 `dist/release` 生成三种框架包、ModSDK 和 SHA256SUMS。发布标签 `v0.3.0` 读取 [CHANGELOG.md](../CHANGELOG.md) 对应版本正文。
 
 ### 1.5 离线安装与预检（Datapack v3）
 

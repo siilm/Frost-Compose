@@ -48,6 +48,7 @@ public:
 
     FcResult get_runtime_info(FcRuntimeInfo* out_info);
     FcResult request_async_unload();
+    FcResult request_server_exit() noexcept;
 
     fc::bf1::camera::CameraController& camera_controller() noexcept { return camera_controller_; }
     fc::bf1::tick::EngineTickPump&     engine_tick_pump() noexcept { return engine_tick_pump_; }

@@ -4,6 +4,7 @@
 #include <shellapi.h>
 
 #include "server_core.hpp"
+#include "core/exit_intent.hpp"
 #include "core/json_mini.hpp"
 #include "core/pipe_rpc.hpp"
 
@@ -414,11 +415,14 @@ private:
     void stop_managed_instance(HANDLE& hProc, DWORD& pid, std::string& runtime_pipe, bool run_hooks = true) {
         if (!hProc) return;
         set_state("stopping");
-        if (run_hooks && !runtime_pipe.empty() && !stop_hooks_.empty() &&
+        // Keep the signal alive across stop hooks even when the supervisor loop has already ended.
+        const fc::core::ExitIntent exit_intent(hProc);
+        if (run_hooks && !exit_intent.requested() && !runtime_pipe.empty() && !stop_hooks_.empty() &&
             !run_ipc_hooks(pid, runtime_pipe, stop_hooks_, "on_stop_ipc")) {
             logger_.log("ERROR", "Stop hooks incomplete; proceeding with host shutdown");
         }
-        if (!runtime_pipe.empty() && fs::is_regular_file(launcher_exe_)) {
+        if (!exit_intent.requested() && !runtime_pipe.empty() && WaitForSingleObject(hProc, 0) == WAIT_TIMEOUT &&
+            fs::is_regular_file(launcher_exe_)) {
             logger_.log("INFO", "Requesting graceful stop via fc_launcher stop (pid=" + std::to_string(pid) + ")");
             const auto stop_res = run_process_capture(
                 launcher_exe_, {L"stop", L"--pipe", utf8_to_wide(runtime_pipe)}, 15000);
@@ -491,6 +495,13 @@ private:
                 continue;
             }
 
+            fc::core::ExitIntent exit_intent(hProc);
+            if (!exit_intent.valid()) {
+                stop_managed_instance(hProc, pid, runtime_pipe, false);
+                set_state("initialization_failed", "Cannot track child exit intent");
+                crash_loop_stopped_ = true;
+                continue;
+            }
             instance_start_ms = GetTickCount64();
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -540,6 +551,16 @@ private:
                         child_pid_ = 0;
                         runtime_pipe_.clear();
                         last_exit_code_ = exit_code;
+                        last_runtime_status_json_.clear();
+                        consecutive_ipc_misses_ = 0;
+                    }
+                    if (exit_intent.requested()) {
+                        logger_.log("INFO", "Child requested exit; waiting for manual restart");
+                        set_state("waiting_for_restart");
+                        while (!should_stop() && !restart_requested_.exchange(false)) Sleep(100);
+                        std::lock_guard lock(mu_);
+                        restart_tracker_.reset();
+                        break;
                     }
 
                     logger_.log("ERROR", "Managed process exited unexpectedly (exit_code=" +

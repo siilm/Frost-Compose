@@ -2,22 +2,25 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main, feat/v0.3, exp/dedicated-server]
   pull_request:
-    branches: [ main ]
+    branches: [main, feat/v0.3]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
     name: Build & Verify (Win64 / UCRT64 + .NET 10)
     runs-on: windows-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup MSYS2 UCRT64 Toolchain
-        uses: msys2/setup-msys2@v2
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: msys2/setup-msys2@v2
+        id: msys2
         with:
           msystem: UCRT64
           path-type: minimal
@@ -25,37 +28,26 @@ jobs:
           install: >-
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-binutils
-
-      - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-
-      - name: Verify Core Isolation & Mod SDK Parity
-        shell: pwsh
-        run: |
-          ./scripts/verify_ci_gates.ps1
-
-      - name: Build Native Runtime, Launcher & Run C++ Tests
-        shell: pwsh
-        run: |
-          ./scripts/build.ps1 -Config Release -Clean
-          ./tests/inspect_bf1_host.ps1
-          python ./tests/datapack_smoke.py
-
-      - name: Build WPF App & Run .NET Tests
-        shell: pwsh
-        run: |
-          ./scripts/build_app.ps1 -Configuration Release
-
-      - name: Smoke Test Portable Packaging
-        shell: pwsh
-        run: |
-          ./scripts/package_portable.ps1 -Configuration Release
-
-      - name: Upload CI Portable Artifact
-        uses: actions/upload-artifact@v4
+      - name: Check SDK, build and run native, desktop and smoke tests
+        env:
+          FC_MSYS_BIN: ${{ steps.msys2.outputs.msys2-location }}/ucrt64/bin
+        run: python -X utf8 scripts/build.py ci --clean
+      - name: Package Desktop
+        run: python -X utf8 scripts/package.py desktop
+      - name: Package Server
+        run: python -X utf8 scripts/package.py server
+      - uses: actions/upload-artifact@v4
         with:
           name: FrostCompose-Portable-CI
           path: dist/FrostCompose-Portable.zip
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FrostCompose-Server-CI
+          path: dist/FrostCompose-Server.zip
+          if-no-files-found: error
           retention-days: 7

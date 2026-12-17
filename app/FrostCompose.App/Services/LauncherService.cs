@@ -69,7 +69,7 @@ public sealed class LauncherService
         {
             if (File.Exists(Path.Combine(cur.FullName, "bin", "fc_launcher.exe")) ||
                 File.Exists(Path.Combine(cur.FullName, "build", "fc_launcher.exe")) ||
-                File.Exists(Path.Combine(cur.FullName, "scripts", "build.ps1")))
+                File.Exists(Path.Combine(cur.FullName, "scripts", "build.py")))
             {
                 return cur.FullName;
             }
@@ -423,7 +423,7 @@ public sealed class LauncherService
     {
         if (!File.Exists(LauncherExePath))
         {
-            return new LauncherExecResult(false, -1, $"未找到引导器: {LauncherExePath}（请先运行 scripts/build.ps1）");
+            return new LauncherExecResult(false, -1, $"未找到引导器: {LauncherExePath}（请先运行 scripts/build.py）");
         }
 
         var psi = new ProcessStartInfo

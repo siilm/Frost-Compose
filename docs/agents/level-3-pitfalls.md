@@ -12,7 +12,7 @@ Add only confirmed, non-obvious lessons in `Symptom → Root cause → Fix / Rul
 
 - **Symptom:** A DLL builds and loads locally but fails to load outside the toolchain environment.
 - **Root cause:** Linker mode switched back to dynamic before the compiler driver appended implicit runtime libraries. Static flags alone did not describe the final imports.
-- **Fix / Rule:** Check the delivered import table and load in a clean environment. Preserve the link-order and import checks in the [native build](../../scripts/build.ps1).
+- **Fix / Rule:** Check the delivered import table and load in a clean environment. Preserve the link-order and import checks in the [native build](../../scripts/build.py).
 
 ## 2. Host-dependent — Anonymous array descriptors can truncate reflection walks
 

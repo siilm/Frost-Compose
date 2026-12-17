@@ -1,4 +1,5 @@
 #include "runtime_host.hpp"
+#include "core/exit_intent.hpp"
 #include "core/datapack.hpp"
 
 #include "core/json_mini.hpp"
@@ -3163,15 +3164,10 @@ void RuntimeHost::register_ipc_methods() {
     });
 
     ipc_server_.register_method("request_exit", [this](const std::string&, std::string& out_res, std::string& err) {
-        if (runtime_profile_ != "server" || !engine_tick_pump_.is_active()) {
-            err = "Dedicated engine tick pump is not active";
+        if (request_server_exit() != FC_OK) {
+            err = "Dedicated exit request unavailable";
             return false;
         }
-        fc::log::info("runtime", "Graceful host exit requested via IPC (GameLoop return false)", {
-            {"instance_id", instance_id_},
-            {"runtime_profile", runtime_profile_}
-        });
-        engine_tick_pump_.request_host_exit();
         out_res = "{\"exiting\":true,\"method\":\"gameloop\"}";
         return true;
     });
@@ -3372,9 +3368,22 @@ FcResult RuntimeHost::request_async_unload() {
     return FC_OK;
 }
 
+FcResult RuntimeHost::request_server_exit() noexcept {
+    if (runtime_profile_ != "server" || !engine_tick_pump_.is_active()) return FC_ERR_UNSUPPORTED;
+    try {
+        if (!core::ExitIntent::notify_supervisor()) return FC_ERR_IO;
+        engine_tick_pump_.request_host_exit();
+        return FC_OK;
+    } catch (...) { return FC_ERR_INTERNAL; }
+}
+
 } // namespace fc
 
 extern "C" {
+
+FC_API FcResult fc_runtime_request_exit(void) {
+    return fc::RuntimeHost::instance().request_server_exit();
+}
 
 FC_API FcResult fc_runtime_get_info(FcRuntimeInfo* out_info) {
     return fc::RuntimeHost::instance().get_runtime_info(out_info);
