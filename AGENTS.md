@@ -1,6 +1,6 @@
 # Frost Compose — Level 1: engineering rules
 
-Frost Compose is a composable modding framework for **Battlefield 1 on Windows x64**. Keep the native launcher and runtime, WPF desktop app, and public mod contracts focused on that game. Do not generalize to other games or build a particular mod into the framework.
+Frost Compose is a composable modding framework for **Battlefield 1 on Windows x64**. Keep the native launcher, runtime, Dedicated supervisor, WPF desktop app and public mod contracts focused on that game. Do not generalize to other games or build a particular mod into the framework.
 
 These instructions describe engineering constraints, not a release plan. Read the checked-out implementation and tests for current behavior. A roadmap describes intent, and a troubleshooting note records an observation; neither proves support. If they disagree, report the discrepancy and change contracts deliberately, not by silently choosing the most convenient interpretation.
 
@@ -10,6 +10,7 @@ These instructions describe engineering constraints, not a release plan. Read th
 - **Protect the installation.** Never write original BF1 files or `HKLM`. Treat the game directory and mounted game assets as read-only, including through links. Keep offline launches isolated from vanilla. Do not make a proxy DLL, third-party patch, mod-driven relaunch or external bootstrap a prerequisite.
 - **Keep installed content immutable at runtime.** Only explicit installation, update and removal operations may change managed payloads. Keep user configuration, logs, caches and per-instance work outside game, Datapack and mod payload trees. Never fall back to those trees on a write error. Do not confuse a desired storage boundary with proof that every existing path implements it.
 - **Core owns launch and isolation.** Verify trusted offline content before launch, enforce the deterministic startup barrier and isolate process identity, platform services and IPC per instance. Do not infer trust from a filename, build label or environment variable. Never log secrets or put credentials in the game directory.
+- **Separate host profiles from gameplay roles.** `standard` and `server` select how BF1 runs. Keep native Dedicated startup independent of a local player, window or render callback. The desktop or the standalone supervisor manages an instance; mods own gameplay roles and rules.
 - **Fail closed without removing user choice.** Enforce the declared ABI and manifest requirements strictly. Report conflicts before launch or at the latest during startup initialization. Fatal dependency, integrity, ABI and physical conflicts block activation and require rollback. Warn prominently about unwaived semantic `replace` conflicts and always allow explicit user-initiated Force Launch for those alone.
 - **Make runtime changes reversible.** Prefer verified unique patterns over fixed addresses. Validate expected bytes before writing, protect memory access with bounds checks and SEH, track ownership, and restore original state on rollback or controlled unload. Do not disable checks to make a combination work.
 

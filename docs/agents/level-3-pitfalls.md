@@ -121,3 +121,15 @@ Add only confirmed, non-obvious lessons in `Symptom → Root cause → Fix / Rul
 - **Symptom:** Intermittent execute access violation at an intact jump stub while hooks are being installed.
 - **Root cause:** Reopening a shared RX page as RW to append code removes execute permission for every stub on it. The installer lock does not serialize callers.
 - **Fix / Rule:** Build on private RW pages, seal code RX and flush the instruction cache before publication. Never reopen published code pages; relink through separate RW slots. Exercise live calls during both new-target and chained installs.
+
+## 20. General — A stop hook can already have requested child exit
+
+- **Symptom:** A successful stop hook is followed by an `ipc_unavailable` warning from the launcher while the child exits cleanly.
+- **Root cause:** The supervisor sent a second stop request during pipe teardown. Checking that the process still exists does not establish that it accepts IPC.
+- **Fix / Rule:** Keep the [per-process exit signal](../../runtime/core/exit_intent.hpp) alive through shutdown hooks. Check it again before sending a stop request, then wait for process termination. Test both restart and shutdown with a hook that requests exit.
+
+## 21. General — Control acknowledgements and visible effects need separate checks
+
+- **Symptom:** A successful command can coincide with an empty recipient list, or a message intended for one client appears on another.
+- **Root cause:** Local queuing, broadcast attempts, receiver acknowledgements and rendering happen at different stages. A receiver can acknowledge before the display callback runs.
+- **Fix / Rule:** Verify the sender, intended recipient and a non-target client. Include empty and disconnected cases. Use process or engine observations for lifecycle changes and client-side evidence for visible effects.

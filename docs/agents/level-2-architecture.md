@@ -11,8 +11,9 @@ Read after [Level 1](../../AGENTS.md) when changing module boundaries, startup, 
 | `runtime/bf1/` | Host-specific platform and engine services. Depends on core, never the reverse. Keep raw Frostbite pointer interpretation here. |
 | `runtime/runtime_host.cpp` | Coordinates services, readiness, SDK dispatch, mod loading, diagnostics and rollback. Do not place game-specific object layouts or mod policies here. |
 | `runtime/sdk/` | Public C ABI only. No STL, compiler-specific C++ objects or private implementation headers. |
-| `app/` | WPF, public UI contracts, configuration and orchestration. No references to concrete mod projects or direct engine access. |
-| External mods | Consume the public SDK and UI contracts; declare inter-mod relationships. Never add their payloads or special cases to core. |
+| `app/` | WPF, public UI contracts, configuration and direct instance management. No references to concrete mod projects or direct engine access. |
+| `server/` | Native `fc_server` supervisor: configuration, child lifecycle, bounded restarts, logs and generic control IPC. Keep it independent of WPF and gameplay policy. |
+| External mods | Own room roles, capacity, rules, administration and gameplay readiness. Consume public contracts and declare inter-mod relationships. Keep payloads and mod-specific logic outside core. |
 
 Look up values in the checkout instead of copying them into Agent instructions:
 
@@ -26,6 +27,8 @@ Look up values in the checkout instead of copying them into Agent instructions:
 | Datapack contract and host acceptance | [Desktop import](../../app/FrostCompose.App/Services/DatapackV3.cs), [catalog sources](../../app/FrostCompose.App/Services/OfflineEnvironmentService.cs), [native verification](../../runtime/core/datapack.cpp) and [launcher](../../launcher/main.cpp) |
 | IPC framing, limits and errors | [Native server](../../runtime/core/ipc_server.hpp), [wire implementation](../../runtime/core/ipc_server.cpp) and [desktop client](../../app/FrostCompose.App/Services/FrostIpcClient.cs) |
 | Startup, readiness and cleanup | [Runtime host](../../runtime/runtime_host.cpp), [DLL entry point](../../runtime/dllmain.cpp) and [launcher](../../launcher/main.cpp) |
+| Dedicated startup and scheduling | [Dedicated bootstrap](../../runtime/bf1/dedicated/dedicated_bootstrap.cpp), [engine tick pump](../../runtime/bf1/tick/engine_tick_pump.cpp) and [readiness checks](../../server/server_core.cpp) |
+| Instance control and termination | [Supervisor](../../server/main.cpp), [pipe client](../../runtime/core/pipe_rpc.hpp), [exit intent](../../runtime/core/exit_intent.hpp), [desktop monitor](../../app/FrostCompose.App/ViewModels/DedicatedInstanceViewModel.cs), [native tests](../../tests/core_tests.cpp) and [desktop tests](../../app/FrostCompose.App.Tests/Program.cs) |
 
 If consumers disagree, reproduce the mismatch with a shared positive or negative case. Do not accept extra versions, invent a default protocol number or treat an unknown value as compatible. Framework release, package format, native ABI, asset build, host fingerprint and network protocol have different meanings.
 
@@ -37,6 +40,12 @@ If consumers disagree, reproduce the mismatch with a shared positive or negative
 - Check trusted identity, declared paths and actual content before activation. Reject path escapes and untrusted substitutions. Stage changes separately and preserve the last working installation on failure. A matching name, size, timestamp or game build alone does not establish binary equivalence or permission to redistribute.
 - Keep vanilla and offline launches separate. Core owns deterministic suspended startup and the readiness barrier, local platform services, identity, registry virtualization and instance isolation. Initialize required services before releasing the host. A process existing, a pipe responding and an engine accepting work are different observations.
 - Scope events, endpoints, logs and workspaces to the intended instance. Validate identity again before stopping a process. Release only resources the framework owns. Do not make a mod responsible for bringing up or relaunching the platform.
+
+#### Dedicated lifecycle
+
+- Use `--profile server` for native Dedicated startup. Never pass `-dedicated` to the retail host or fall back to a hidden client. Skip local render setup and keep simulation, IPC and mod activation independent of the display path.
+- Give each instance one lifecycle owner: desktop or `fc_server`. Keep supervisor and runtime pipes distinct. Verify the child PID, instance ID, `runtime_profile=server`, `dedicated_mode=true` and `mods_ready`. Required startup hooks must succeed before `running`; ask the owning mod separately about gameplay readiness.
+- `request_exit` and the optional `fc_runtime_request_exit` export request graceful exit on an engine tick. Confirm termination before relaunch. Keep PID and creation-time binding consistent across desktop and supervisor. An explicitly exiting child leaves a running supervisor in `waiting_for_restart`; unexpected exits use the bounded restart policy. Test stop hooks, manual restart and daemon shutdown separately. Dedicated requires process exit rather than runtime hot unload.
 
 ### 2.2 Memory, hooks and rollback
 
@@ -105,6 +114,7 @@ Verify target assets and skeleton compatibility in the active bundle. Use revers
 ## 6. Build and documentation checks
 
 - Target Windows x64 and the host calling convention. Use [build.py](../../scripts/build.py) (`native` and `app`), project files and CI for toolchain settings. Preserve Unicode, layout checks, public C compatibility and the WPF desktop boundary. Keep dependencies minimal and pinned; do not introduce a new UI stack or package dependency by default.
-- Build and run the affected tests without relying on installed mods. For public contract changes update native and managed consumers, tests, examples and the matching `docs/dev/api/` mirrors in the same change. Run [CI gates](../../scripts/build.py) (`verify`) for isolation, mirror parity and companion SDK checks.
+- Build and run the affected tests without relying on installed mods. For public contract changes update native and managed consumers, tests, examples and the matching `docs/dev/api/` mirrors in the same change. Run `python scripts/build.py verify` for isolation, mirror parity and companion SDK checks.
+- For build and release changes, check both workflow entry points. The full [CI workflow](../../.github/workflows/ci.yml) runs `python scripts/build.py ci --clean` and packages Desktop and Server separately. Use fresh staging paths for [packaging](../../scripts/package.py); keep official releases free of game data and bundled mods. Check the [release workflow](../../.github/workflows/release.yml) and [notes extractor](../../scripts/release_notes.py) against [CHANGELOG.md](../../CHANGELOG.md) when changing release behavior.
 - Keep [architecture](../architecture.md), [authoring guidance](../mod-authoring-guide.md) and [developer references](../dev/README.md) aligned. Record host-specific evidence in tracked tests or technical notes before adopting it. Do not require a private archive to understand or reproduce a contract.
 - Change Agent guidance when an enduring rule, verification source or ownership boundary changes, not for routine releases. Keep confirmed diagnostic lessons in [Level 3](./level-3-pitfalls.md), not a roadmap or work log.
