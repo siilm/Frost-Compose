@@ -66,13 +66,13 @@ typedef enum FcNetworkTier {
     FC_NET_TIER_OPAQUE_CODE     = 3
 } FcNetworkTier;
 
-/* Externalized writable mod state directory categories (%LOCALAPPDATA%/FrostCompose/moddata/<id>/) */
+/* Externalized writable mod state directory categories (<launcher>/config/<id>/) */
 typedef enum FcModDataKind {
-    FC_MOD_DATA_ROOT      = 0, /* .../moddata/<id> */
-    FC_MOD_DATA_CONFIG    = 1, /* .../moddata/<id>/config */
-    FC_MOD_DATA_LOGS      = 2, /* .../moddata/<id>/logs */
-    FC_MOD_DATA_CACHE     = 3, /* .../moddata/<id>/cache */
-    FC_MOD_DATA_WORKSPACE = 4  /* .../moddata/<id>/workspaces/<instance_id> */
+    FC_MOD_DATA_ROOT      = 0, /* .../config/<id> */
+    FC_MOD_DATA_CONFIG    = 1, /* .../config/<id> (same as ROOT) */
+    FC_MOD_DATA_LOGS      = 2, /* .../config/<id>/logs */
+    FC_MOD_DATA_CACHE     = 3, /* .../config/<id>/cache */
+    FC_MOD_DATA_WORKSPACE = 4  /* .../config/<id>/workspaces/<instance_id> */
 } FcModDataKind;
 
 /* Active engine logic tick pump source */
@@ -297,7 +297,7 @@ typedef struct FcHostApi {
 
     /*
      * Resolve (and create when writable) the per-mod externalized state directory
-     * under %LOCALAPPDATA%/FrostCompose/moddata/<mod_id>/.
+     * under <launcher>/config/<mod_id>/.
      * Never falls back to mods/<mod_id>/ or the game directory on failure.
      */
     FcResult (*get_mod_data_dir)(

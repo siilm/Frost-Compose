@@ -32,7 +32,7 @@
 | `compatible_with` | `CompatWaiverDto[]` | 否 | `null` | 单边兼容豁免（`cooperate` 或 `yield`）。 |
 | `load_after` | `string[]` | 否 | `null` | 软加载顺序约束（仅当目标同时活跃时生效）。 |
 | `config_file` | `string` | 否 | `""` | 仅用于定位 `mods/<id>/` 下的**只读默认配置文件**（如 `"defaults/config.json"`），**永不写入此路径**。 |
-| `config_schema` | `ConfigSchemaSectionDto[]` | 否 | `null` | Tier-1 声明式桌面配置表单（自动读写 `%LOCALAPPDATA%/FrostCompose/moddata/<id>/config/config.json`）。 |
+| `config_schema` | `ConfigSchemaSectionDto[]` | 否 | `null` | Tier-1 声明式桌面配置表单（自动读写 `<launcher>/config/<id>/config.json`）。 |
 | `ui_assembly` | `string` | 否 | `""` | Tier-2 自定义 WPF 配置界面 DLL 相对路径。 |
 | `ui_type` | `string` | 否 | `""` | Tier-2 实现 `IModConfigProvider` 的完整类名；留空则自动扫描导出类型。 |
 
@@ -41,15 +41,15 @@
 ## 2. 不可变载荷、外置状态与指纹规则
 
 - `mods/<id>/` 全树（含 `defaults/`、`mod.json`、`runtime/`、`rules/`、`assets/`、`ui/`）为不可变发行载荷，任何运行期组件与配置界面均禁止写入。
-- 用户持久覆盖配置、日志、缓存和实例隔离工作区统一位于 `%LOCALAPPDATA%/FrostCompose/moddata/<id>/`：
-  - `config/config.json` + `config/config.meta.json`（原子替换，带 `revision` 多实例并发修改冲突检测）
+- 用户持久覆盖配置、日志、缓存和实例隔离工作区统一位于 `<launcher>/config/<id>/`：
+  - `config.json` + `config.meta.json`（原子替换，带 `revision` 多实例并发修改冲突检测）
   - `logs/`
   - `cache/`
   - `workspaces/<instance_id>/`
 - **双指纹分离**：
   - `PackageHash`：仅覆盖 `mods/<id>/` 内的不可变发行载荷（含 `defaults/`、声明的 `config_file` 默认值与 `mod.json` 中的 `external_assets` 声明）。修改用户覆盖配置不会改变 `PackageHash`。
   - 默认配置与用户覆盖各限 4 MiB。对象键按 UTF-8 字节序排列，浮点数按 17 位有效数字、小写指数、非本地化格式输出。保存时比较 revision 与覆盖内容摘要；快照刷新不重算已加载载荷。
-  - `GameplayConfigHash`：仅当 `network.sync_config = true` 时，按相同规范合并只读默认值与 `moddata/<id>/config/config.json`，提取 `network.sync_fields`（未显式列出时自动剔除个人偏好、日志、路径与运行时人数等非同步字段），对确定性规范化 JSON 计算 SHA-256。
+  - `GameplayConfigHash`：仅当 `network.sync_config = true` 时，按相同规范合并只读默认值与 `config/<id>/config.json`，提取 `network.sync_fields`（未显式列出时自动剔除个人偏好、日志、路径与运行时人数等非同步字段），对确定性规范化 JSON 计算 SHA-256。
   - `SharedAssetsHash`：汇总 `external_assets[]` 中 `sync_policy = "shared"` 的已验证内容身份摘要。
 
 ---

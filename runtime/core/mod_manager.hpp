@@ -41,7 +41,7 @@ bool set_mod_enabled(const std::filesystem::path& mods_dir,
 
 // Installs or atomically updates a mod from an unpacked source directory (containing mod.json at root or one nested level).
 // enable_override: -1 = preserve existing enabled state (or enabled_by_default on fresh install), 0 = disable, 1 = enable.
-// Never touches externalized moddata/<id>/ state; rolls back to previous installation on failure.
+// Never touches externalized config/<id>/ state; rolls back to previous installation on failure.
 InstallModResult install_mod_from_directory(const std::filesystem::path& src_dir,
                                             const std::filesystem::path& mods_dir,
                                             int                          enable_override = -1);
@@ -52,7 +52,7 @@ InstallModResult install_mod_from_archive(const std::filesystem::path& archive_p
                                           int                          enable_override = -1);
 
 // Removes an installed mod directory from mods_dir (rejecting reparse points) and removes it from enabled_mods.json.
-// Preserves externalized moddata/<id>/ user state.
+// Preserves externalized config/<id>/ user state.
 bool remove_installed_mod(const std::filesystem::path& mods_dir,
                           const std::string&           mod_id,
                           std::string&                 out_error);

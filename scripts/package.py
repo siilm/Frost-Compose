@@ -37,7 +37,7 @@ def archive(source, output, *, sdk=False):
 
 def assemble(kind, folder, config, version, mods):
     folder.mkdir(parents=True, exist_ok=False)
-    for sub in ('bin', 'mods', 'logs', 'state', 'datapacks-v3'):
+    for sub in ('bin', 'mods', 'config', 'logs', 'state', 'datapacks-v3'):
         (folder / sub).mkdir()
     server = kind == 'server'
     for name in NATIVE if server else NATIVE[:2]:

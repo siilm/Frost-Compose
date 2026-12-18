@@ -608,7 +608,10 @@ ModPlan resolve_installed_mods(const std::filesystem::path& mods_dir, const conf
     };
     try {
         std::string error;
-        state::default_moddata_root(plan.data_root, error);
+        if (!state::default_moddata_root(plan.data_root, error)) {
+            fail("", error);
+            return plan;
+        }
         std::set<std::string> enabled;
         const auto list = mods_dir / L"enabled_mods.json";
         const bool explicit_list = fs::exists(list);

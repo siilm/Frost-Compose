@@ -3,7 +3,7 @@
 #include "core/mod_audit.hpp"
 
 #include <windows.h>
-#include <shlobj.h>
+#include "core/install_root.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -595,16 +595,23 @@ bool is_valid_token(std::string_view token) {
 }
 
 bool default_moddata_root(fs::path& out_root, std::string& out_error) {
-    PWSTR known = nullptr;
-    const HRESULT hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &known);
-    if (FAILED(hr) || !known || !*known) {
-        if (known) CoTaskMemFree(known);
-        out_error = "failed to resolve FOLDERID_LocalAppData";
+    // This code is linked into both the CLI and the runtime. The process EXE in the latter is the staged game.
+    static const wchar_t anchor = 0;
+    HMODULE module = nullptr;
+    out_root.clear();
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            &anchor, &module)) {
+        out_error = "cannot locate FC module for configuration";
         return false;
     }
-    fs::path base(known);
-    CoTaskMemFree(known);
-    out_root = base / L"FrostCompose" / L"moddata";
+    std::wstring path(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+    if (n == 0 || n >= path.size()) {
+        out_error = "cannot resolve FC installation directory";
+        return false;
+    }
+    path.resize(n);
+    out_root = fc::install_root(fs::path(path).parent_path()) / L"config";
     return true;
 }
 
@@ -625,9 +632,7 @@ bool resolve_mod_data_dir(const fs::path& moddata_root,
     parts.push_back(utf8_to_wide(id_norm));
     switch (kind) {
         case ModDataKind::Root:
-            break;
         case ModDataKind::Config:
-            parts.push_back(L"config");
             break;
         case ModDataKind::Logs:
             parts.push_back(L"logs");

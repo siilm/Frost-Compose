@@ -37,7 +37,7 @@ my-mod.fcmod (或只读的 mods/my-mod/)
     └── FrostCompose.Mod.MyMod.UI.deps.json
 ```
 
-> **不可变载荷与外置用户数据**：`mods/<id>/` 全树（包括 `defaults/`）在运行时不可写。用户配置覆盖、日志、缓存与实例工作区统一存储在 `%LOCALAPPDATA%/FrostCompose/moddata/<id>/` 下；升级或卸载模组默认保留用户外置数据。大体积外部资产通过 `.fcasset` 独立安装到 `%LOCALAPPDATA%/FrostCompose/shared_assets/<asset_id>/<sha256>/`。
+> **不可变载荷与外置用户数据**：`mods/<id>/` 全树（包括 `defaults/`）在运行时不可写。用户配置覆盖、日志、缓存与实例工作区统一存储在 `<launcher>/config/<id>/` 下；升级或卸载模组默认保留用户外置数据。大体积外部资产通过 `.fcasset` 独立安装到 `%LOCALAPPDATA%/FrostCompose/shared_assets/<asset_id>/<sha256>/`。
 
 ---
 

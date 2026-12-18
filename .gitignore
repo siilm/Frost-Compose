@@ -8,6 +8,7 @@ datapack/
 datapacks-v3/
 datapacks-v3-dev/
 backups/
+/config/
 state/
 *.o
 *.obj

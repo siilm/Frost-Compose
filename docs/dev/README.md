@@ -53,7 +53,7 @@ Frost Compose **不使用** `.fbmod` 差分格式或 `dinput8.dll` 代理劫持�
 ```text
 <mod-id>.fcmod  （标准 Zip 归档，解压至只读的 mods/<mod-id>/）
 ├── mod.json                    # [必需] 唯一清单与冲突契约（schema_version = 4）
-├── defaults/config.json        # [可选] 只读默认配置（用户覆盖写入 %LOCALAPPDATA%/FrostCompose/moddata/<id>/config/）
+├── defaults/config.json        # [可选] 只读默认配置（用户覆盖写入 <launcher>/config/<id>/）
 ├── runtime/<my_mod>.dll        # [载荷 1: Code]   原生 x64 C-ABI v4 动态库
 ├── rules/*.json                # [载荷 2: Rules]  零代码世界/资产规则
 ├── assets/...                  # [载荷 3: Assets] 原生资产覆盖载荷（与 mod.json assets[] 绑定）

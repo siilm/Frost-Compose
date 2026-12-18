@@ -1,4 +1,5 @@
 #include "core/datapack.hpp"
+#include "core/install_root.hpp"
 #include "core/json_mini.hpp"
 #include <windows.h>
 #include <bcrypt.h>
@@ -260,9 +261,7 @@ bool verify_workspace(const Snapshot& pack, const Path& work, const Path& assets
 bool verify(const Path& binary_dir, const Path& installation, const Path& assets, bool dev, Snapshot& result,
             std::string& error, bool running_copy) {
     try {
-        auto root = binary_dir;
-        if (_wcsicmp(root.filename().c_str(), L"bin") == 0 || _wcsicmp(root.filename().c_str(), L"build") == 0)
-            root = root.parent_path();
+        const auto root = fc::install_root(binary_dir);
         const auto state = root / "state" / (dev ? "v3-dev" : "v3");
         const auto storage = root / (dev ? "datapacks-v3-dev" : "datapacks-v3");
         plain(root / "state", true); plain(state, true); plain(storage, true);

@@ -45,7 +45,7 @@ struct SaveConfigResult {
 /* Validate safe mod / instance token (no path traversal, no reserved DOS names). */
 bool is_valid_token(std::string_view token);
 
-/* Default per-user writable root: %LOCALAPPDATA%/FrostCompose/moddata */
+/* Writable root: <launcher>/config */
 bool default_moddata_root(std::filesystem::path& out_root, std::string& out_error);
 
 /*
@@ -87,7 +87,7 @@ bool canonicalize_sync_config_json(std::string_view                effective_jso
 
 /*
  * Compute GameplayConfigHash over effective (defaults + override) synchronized fields.
- * Never mutates mods/<id>/; reads defaults read-only and override from moddata/<id>/config/config.json.
+ * Never mutates mods/<id>/; reads defaults read-only and override from config/<id>/config.json.
  */
 bool compute_effective_gameplay_config_hash(const std::filesystem::path&    mod_dir,
                                             const std::filesystem::path&    moddata_root,
@@ -99,14 +99,14 @@ bool compute_effective_gameplay_config_hash(const std::filesystem::path&    mod_
                                             std::string&                    out_hex,
                                             std::string&                    out_error);
 
-/* Load defaults + override + current revision metadata from moddata/<id>/config/. */
+/* Load defaults + override + current revision metadata from config/<id>/. */
 LoadedConfigState load_mod_config_state(const std::filesystem::path& mod_dir,
                                         const std::filesystem::path& moddata_root,
                                         std::string_view             mod_id,
                                         std::string_view             config_file);
 
 /*
- * Atomically persist user override JSON into <moddata_root>/<id>/config/config.json.
+ * Atomically persist user override JSON into <moddata_root>/<id>/config.json.
  * Checks expected_revision (and expected_override_sha256 if non-empty) to detect concurrent edits.
  * Fails closed with ConfigSaveStatus::IoError if target is read-only; never falls back to mods/.
  */

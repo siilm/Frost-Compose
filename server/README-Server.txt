@@ -7,6 +7,7 @@ Layout:
   bin\fc_runtime.dll     Frost Compose native runtime (ABI v4)
   datapacks-v3\          Place verified Build 5161504 Datapack v3 folder here
   mods\                  Installed .fcmod payloads (read-only at runtime) + enabled_mods.json
+  config\<mod-id>\       Mod settings (config.json), logs, cache and per-instance workspaces
   logs\                  Rotating supervisor logs (outside game/datapack/mods trees)
   server.example.json    Copy to server.json and fill datapack_dir / game_assets_dir
 

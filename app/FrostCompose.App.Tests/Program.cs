@@ -886,7 +886,7 @@ await RunTestAsync("ModAuditService_CrossValidationAndDeterministicSha256", asyn
 {
     string tmpRoot = Path.Combine(Path.GetTempPath(), "fc_cs_fp_test_" + Guid.NewGuid().ToString("N")[..8]);
     string modDir = Path.Combine(tmpRoot, "mods", "fp-mod");
-    string modDataRoot = Path.Combine(tmpRoot, "moddata");
+    string modDataRoot = Path.Combine(tmpRoot, "config");
     try
     {
         Directory.CreateDirectory(Path.Combine(modDir, "assets"));
@@ -934,7 +934,7 @@ await RunTestAsync("ModAuditService_CrossValidationAndDeterministicSha256", asyn
             System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("""{"damage_scale":1.5,"ticket_count":1000}"""))).ToLowerInvariant();
         Assert(fp0.GameplayConfigSha256Hex == expectedCanonSha, "C#/C++ GameplayConfigHash canonical parity");
 
-        // Personal prefs / log_path / online_players in externalized moddata/ must change NEITHER PackageHash NOR GameplayConfigHash
+        // Personal prefs / log_path / online_players in externalized config/ must change NEITHER PackageHash NOR GameplayConfigHash
         var save1 = ModStateService.SaveConfigOverrideAtomic(
             modDataRoot, "fp-mod",
             """{"player_name":"PersonalNick","log_path":"D:/other/run.log","online_players":64}""",
@@ -987,7 +987,7 @@ await RunTestAsync("ModStateService_ConcurrencyConflictAndReadOnlyNoFallback", (
 {
     string tmpRoot = Path.Combine(Path.GetTempPath(), "fc_cs_state_test_" + Guid.NewGuid().ToString("N")[..8]);
     string modDir = Path.Combine(tmpRoot, "mods", "state-mod");
-    string modDataRoot = Path.Combine(tmpRoot, "moddata");
+    string modDataRoot = Path.Combine(tmpRoot, "config");
     try
     {
         Directory.CreateDirectory(Path.Combine(modDir, "defaults"));
@@ -996,6 +996,11 @@ await RunTestAsync("ModStateService_ConcurrencyConflictAndReadOnlyNoFallback", (
 
         Assert(ModStateService.TryCanonicalizeSyncConfigJson("""{"scale":0.00001}""", null, out var normalized, out _)
             && normalized == """{"scale":1.0000000000000001e-05}""", "native canonical exponent parity");
+        Assert(ModStateService.DefaultModDataRoot == Path.Combine(LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory), "config"), "launcher config root");
+        Assert(ModStateService.TryResolveModDataDir(modDataRoot, "State-Mod", ModDataKind.Config, "", out var flat, out _)
+               && flat == Path.Combine(modDataRoot, "state-mod"), "direct config path");
+        Assert(ModStateService.TryResolveModDataDir(modDataRoot, "state-mod", ModDataKind.Workspace, "A", out var workspace, out _)
+               && workspace == Path.Combine(flat, "workspaces", "A"), "separate workspace");
         var s1 = ModStateService.LoadConfigState(modDir, modDataRoot, "state-mod", "defaults/config.json");
         var s2 = ModStateService.LoadConfigState(modDir, modDataRoot, "state-mod", "defaults/config.json");
         Assert(s1.Ok && s2.Ok && s1.Revision == 0 && s2.Revision == 0, "initial load");

@@ -190,7 +190,7 @@ Windows x64 使用 Python 3.11+、MSYS2 UCRT64 的 GCC 与 binutils、.NET 10 SD
 ### 4.5 统一模组形态、外置状态、独立资产与冲突检测体系
 > 详细契约、JSON Schema 与 C ABI 结构见：[`docs/dev/manifest-v2.md`](./dev/manifest-v2.md) 与 [`docs/dev/native-c-abi.md`](./dev/native-c-abi.md)。
 
-- **不可变发行载荷与外置状态**：`mods/<mod-id>/`（含 `defaults/`、`mod.json`、`runtime/`、`rules/`、`assets/`、`ui/`）在运行时全树只读；用户持久化配置、日志、缓存和实例隔离工作区统一外置到 `%LOCALAPPDATA%/FrostCompose/moddata/<mod-id>/{config,logs,cache,workspaces/<instance_id>}`。写入失败直接报错，绝不回退写入 `mods/` 或游戏目录；卸载或升级模组默认保留外置用户数据。
+- **不可变发行载荷与外置状态**：`mods/<mod-id>/`（含 `defaults/`、`mod.json`、`runtime/`、`rules/`、`assets/`、`ui/`）在运行时全树只读；用户持久化配置、日志、缓存和实例隔离工作区统一外置到 `<launcher>/config/<mod-id>/{config.json,logs/,cache/,workspaces/<instance_id>/}`。写入失败直接报错，绝不回退写入 `mods/` 或游戏目录；卸载或升级模组默认保留外置用户数据。
 - **独立外部资产（`.fcasset`）**：大体积外部资产经 `mod.json` 的 `external_assets[]` 声明（含 64 位大小、SHA-256、宿主构建、必需范围与同步策略），通过启动器或 `fc_launcher asset` 流式校验暂存后原子安装到 `%LOCALAPPDATA%/FrostCompose/shared_assets/<asset_id>/<sha256>/`，活动版本不原地覆盖，并基于可信记录与 NTFS FileId/USN 变更检测避免重复读盘且拦截同大小篡改。
 - **双指纹分离**：`PackageHash` 仅覆盖不可变发行载荷（含 `defaults/` 与资产声明）；`GameplayConfigHash` 仅在 `network.sync_config=true` 时对默认与覆盖合并后的规范化同步字段计算；共享外部资产以已验证内容身份汇总为 `SharedAssetsHash`。
 - **Schema v4 求解与冲突模型**：清单必填 `schema_version: 4`、`target_host_build`、`network`，原生模组必填 `target_host_profiles`，`runtime_profiles` 缺省为 `["standard"]`。求解时先校验版本/审计/宿主兼容，再按运行形态过滤 `runtime_profiles`，随后解析硬依赖与四合一 `ResourceClaim`（`observe` / `layer` / `lease` / `replace`）。仅未豁免的语义 `replace` 或显式冲突允许用户明确强制启动；旧清单、宿主不兼容、缺硬依赖、外部资产缺失/篡改、ABI 不匹配与物理 Hook 碰撞一律阻断。

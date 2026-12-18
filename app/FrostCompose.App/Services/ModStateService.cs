@@ -47,7 +47,7 @@ public sealed class ModConfigSaveOutcome
 }
 
 /// <summary>
-/// Externalized writable per-mod state manager (%LOCALAPPDATA%/FrostCompose/moddata/&lt;id&gt;/).
+/// Externalized writable per-mod state manager (&lt;launcher&gt;/config/&lt;id&gt;/).
 /// Mirrors runtime/core/mod_state.cpp verbatim for canonical JSON merging, GameplayConfigHash,
 /// atomic replacement, concurrent revision conflict detection, and read-only payload protection.
 /// </summary>
@@ -57,7 +57,7 @@ public static class ModStateService
     private static readonly Regex DosReservedRegex = new(@"\A(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\z", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public static string DefaultModDataRoot =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FrostCompose", "moddata");
+        Path.Combine(LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory), "config");
 
     public static bool IsValidToken(string? token)
     {
@@ -101,7 +101,7 @@ public static class ModStateService
         }
         if (string.IsNullOrWhiteSpace(modDataRoot) || HasReparsePoint(modDataRoot))
         {
-            error = "base moddata root is invalid or a reparse point";
+            error = "base mod configuration root is invalid or a reparse point";
             return false;
         }
 
@@ -109,9 +109,7 @@ public static class ModStateService
         switch (kind)
         {
             case ModDataKind.Root:
-                break;
             case ModDataKind.Config:
-                parts.Add("config");
                 break;
             case ModDataKind.Logs:
                 parts.Add("logs");
@@ -142,7 +140,7 @@ public static class ModStateService
                 if (!Directory.Exists(cur)) Directory.CreateDirectory(cur);
                 if (HasReparsePoint(cur) || !Directory.Exists(cur))
                 {
-                    error = "moddata root is not a valid writable directory";
+                    error = "mod configuration root is not a valid writable directory";
                     return false;
                 }
             }

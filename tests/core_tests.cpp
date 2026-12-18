@@ -962,10 +962,10 @@ void test_mod_audit_and_fingerprint() {
     const auto bad_res = audit_mod_manifest(bad_visual);
     EXPECT_TRUE(!bad_res.ok && bad_res.audit_violation);
 
-    // 2. Deterministic SHA-256 PackageHash (immutable mods/<id>/ incl. defaults/) vs externalized moddata/
+    // 2. Deterministic SHA-256 PackageHash (immutable mods/<id>/ incl. defaults/) vs externalized config/
     const fs::path tmp_root = fs::temp_directory_path() / L"fc_test_mod_fingerprint_v03";
     const fs::path mod_dir = tmp_root / L"mods" / L"fp-mod";
-    const fs::path moddata_root = tmp_root / L"moddata";
+    const fs::path moddata_root = tmp_root / L"config";
     std::error_code ec;
     fs::remove_all(tmp_root, ec);
     fs::create_directories(mod_dir / L"assets", ec);
@@ -1030,7 +1030,7 @@ void test_mod_audit_and_fingerprint() {
     EXPECT_TRUE(sha256_buffer(reinterpret_cast<const uint8_t*>(canon_expected.data()), canon_expected.size(), exp_cfg_dig, exp_cfg_hex));
     EXPECT_TRUE(fp0.gameplay_config_sha256_hex == exp_cfg_hex);
 
-    // Changing ONLY personal prefs / log_path / online_players in externalized moddata/<id>/config/config.json:
+    // Changing ONLY personal prefs / log_path / online_players in externalized config/<id>/config.json:
     // MUST preserve PackageHash (H1 == H0) AND MUST NOT alter GameplayConfigHash!
     const auto save1 = fc::state::save_mod_config_override_atomic(
         moddata_root, "fp-mod",
@@ -1069,7 +1069,7 @@ void test_mod_state_concurrency_and_readonly_failure() {
     namespace fs = std::filesystem;
     const fs::path tmp_root = fs::temp_directory_path() / L"fc_test_mod_state_v03";
     const fs::path mod_dir = tmp_root / L"mods" / L"state-mod";
-    const fs::path moddata_root = tmp_root / L"moddata";
+    const fs::path moddata_root = tmp_root / L"config";
     std::error_code ec;
     fs::remove_all(tmp_root, ec);
     fs::create_directories(mod_dir / L"defaults", ec);
@@ -1083,6 +1083,12 @@ void test_mod_state_concurrency_and_readonly_failure() {
     std::string normalized, err;
     EXPECT_TRUE(fc::state::canonicalize_sync_config_json(R"({"scale":0.00001})", {}, normalized, err));
     EXPECT_TRUE(normalized == R"({"scale":1.0000000000000001e-05})");
+    fs::path actual, workspace;
+    EXPECT_TRUE(fc::state::default_moddata_root(actual, err) && actual.filename() == L"config");
+    EXPECT_TRUE(fc::state::resolve_mod_data_dir(moddata_root, "State-Mod", fc::state::ModDataKind::Config, "", actual, err));
+    EXPECT_TRUE(actual == moddata_root / L"state-mod");
+    EXPECT_TRUE(fc::state::resolve_mod_data_dir(moddata_root, "state-mod", fc::state::ModDataKind::Workspace, "A", workspace, err));
+    EXPECT_TRUE(workspace == actual / L"workspaces" / L"A");
     // Two concurrent editors load revision 0
     const auto s1 = fc::state::load_mod_config_state(mod_dir, moddata_root, "state-mod", "defaults/config.json");
     const auto s2 = fc::state::load_mod_config_state(mod_dir, moddata_root, "state-mod", "defaults/config.json");
