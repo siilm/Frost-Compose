@@ -53,7 +53,7 @@
                                     Padding="8,2"
                                     Margin="12,0,0,0"
                                     VerticalAlignment="Center">
-                                <TextBlock Text="server / 原生专用服"
+                                <TextBlock Text="实验性"
                                            FontFamily="{StaticResource FontUi}"
                                            FontSize="11.5"
                                            FontWeight="SemiBold"
@@ -77,7 +77,7 @@
                                 </StackPanel>
                             </Border>
                         </StackPanel>
-                        <TextBlock Text="激活 Frostbite 原生 Dedicated Server 模式（跳过 Client / 渲染 / 音频 / UI，无窗口）并实时监看资源与引擎 Tick；不自动守护重启，进程意外退出时立即回报。"
+                        <TextBlock Text="面向希望在不启动正常游戏的情况下主持游戏的服主，如果你没有相关需求，请不要使用此功能"
                                    Style="{StaticResource SecondaryText}"
                                    Margin="0,8,0,0"
                                    TextWrapping="Wrap"/>
@@ -93,7 +93,7 @@
                                     MinWidth="112"
                                     Visibility="{Binding Dedicated.ShowForceStartAction, Converter={StaticResource BoolToVis}}"
                                     Command="{Binding Dedicated.ForceStartDedicatedCommand}"/>
-                            <Button Content="启动专用服实例"
+                            <Button Content="启动"
                                     Style="{StaticResource PrimaryButton}"
                                     Height="38"
                                     MinWidth="136"
@@ -230,7 +230,7 @@
             </UniformGrid>
 
             <!-- Instance IPC & Launch Options -->
-            <TextBlock Text="启动配置（可选覆盖）" Style="{StaticResource SectionTitleText}" Margin="2,26,0,10"/>
+            <TextBlock Text="启动配置" Style="{StaticResource SectionTitleText}" Margin="2,26,0,10"/>
 
             <Border Style="{StaticResource FluentCard}" Padding="0">
                 <StackPanel>
@@ -296,7 +296,7 @@
                                  Margin="12,0,14,0"
                                  AutomationProperties.Name="模拟帧率上限"/>
                         <TextBlock Grid.Column="2"
-                                   Text="默认 60（同步覆盖前/后台 MaxVariableFps，允许范围 15–240）"
+                                   Text="默认 60（允许范围 15–240）"
                                    Style="{StaticResource CaptionText}"
                                    VerticalAlignment="Center"
                                    TextWrapping="Wrap"/>

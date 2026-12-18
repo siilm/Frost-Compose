@@ -205,7 +205,7 @@ public sealed class DedicatedInstanceViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _stageDisplay, value);
     }
 
-    private string _profileDisplay = "server (原生专用服)";
+    private string _profileDisplay = "server";
     public string ProfileDisplay
     {
         get => _profileDisplay;
@@ -509,13 +509,13 @@ public sealed class DedicatedInstanceViewModel : ObservableObject, IDisposable
             PidDisplay = $"PID {pid}";
             UptimeDisplay = "00:00:00";
             StageDisplay = "platform_ready";
-            ProfileDisplay = "server (原生专用服)";
+            ProfileDisplay = "server";
             StatusBadgeText = "等待专服初始化";
             StatusTone = "info";
             IsRunning = true;
 
             RecordEvent("OK", $"专用服实例已启动（PID {pid}，Stage0 {stage0Ms} ms，Pipe {_trackedPipeName}）");
-            SetAlert($"BF1 进程已启动（PID {pid}），正在监控专服初始化（不自动重启）。", "info");
+            SetAlert($"BF1 进程已启动（PID {pid}），正在监控", "info");
 
             StartExitWatcher(pid, procStartUtc, gen);
             await PollAsync();
