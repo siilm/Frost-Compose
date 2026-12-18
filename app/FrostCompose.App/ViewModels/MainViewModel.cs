@@ -1510,6 +1510,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
         if (_disposed || IsGameRunning) return;
+        if (Dedicated.IsRunning && MessageBox.Show(Application.Current.MainWindow,
+            "你正在运行 Dedicated 服务端，同时启动标准离线实例可能导致配置冲突或控制目标混淆。\n\n多实例混用暂不受支持，请勿反馈由此引起的问题。是否仍要启动标准实例？",
+            "确认同时运行两个实例", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         StartupStatus = "正在启动 Battlefield 1…";
         {
             AddLog("INFO", forceLaunch ? "正在强制启动离线版（数据包隔离模式）..." : "正在启动离线版（数据包隔离模式）...");
