@@ -204,6 +204,18 @@ public static class ModAuditService
             return result;
         }
 
+        if (mod.StartupSettings is null || (mod.StartupSettings.Count != 0 &&
+            (!hasCode || side != "both" || scope != "gameplay_shared" ||
+             mod.StartupSettings is not ["network_slots=70" or "network_slots=256"])))
+        {
+            result.Ok = false;
+            result.AuditViolation = true;
+            result.NetworkTier = ModNetworkTier.GameplayShared;
+            result.DiagnosticKind = "manifest_audit_violation";
+            result.Reason = "Invalid startup_settings or incompatible network declaration";
+            return result;
+        }
+
         var seenAssetIds = new HashSet<string>(StringComparer.Ordinal);
         bool hasSharedExternalAsset = false;
         bool hasHostOnlyExternalAsset = false;

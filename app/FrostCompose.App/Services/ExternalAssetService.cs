@@ -50,6 +50,7 @@ public sealed class ExternalAssetVerifyResult
     public bool ReusedTrustRecord { get; set; }
     public bool Rehashed { get; set; }
     public bool Tampered { get; set; }
+    public bool TrustCacheWritten { get; set; }
     public ulong PayloadBytesRead { get; set; }
     public string InstalledDirectory { get; set; } = "";
     public string PayloadPath { get; set; } = "";
@@ -70,14 +71,16 @@ public sealed class ExternalAssetGcResult
     public bool Ok { get; set; }
     public int RemovedVersions { get; set; }
     public int RemovedStagingDirs { get; set; }
+    public int RetainedUnprovenVersions { get; set; }
     public ulong ReclaimedBytes { get; set; }
     public List<string> RemovedEntries { get; set; } = [];
+    public List<string> Warnings { get; set; } = [];
     public string Error { get; set; } = "";
 }
 
 /// <summary>
-/// Independent .fcasset external asset store (shared_assets/&lt;asset_id&gt;/&lt;sha256&gt;/).
-/// Interoperable byte-for-byte with runtime/core/external_asset.cpp (ZIP64 Store, NTFS FileId + USN trust records).
+/// Independent .fcasset external asset store (&lt;launcher&gt;/shared_assets/&lt;asset_id&gt;/&lt;sha256&gt;/).
+/// Interoperable byte-for-byte with runtime/core/external_asset.cpp (ZIP64 Store, out-of-tree NTFS FileId + USN trust records).
 /// </summary>
 public static class ExternalAssetService
 {
@@ -87,7 +90,36 @@ public static class ExternalAssetService
     private static readonly Regex SemverRegex = new(@"\A[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\z", RegexOptions.Compiled);
 
     public static string DefaultSharedAssetsRoot =>
+        DefaultSharedAssetsRootFor(LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory));
+
+    public static string DefaultSharedAssetsRootFor(string installRoot) =>
+        Path.Combine(Path.TrimEndingDirectorySeparator(Path.GetFullPath(installRoot)), "shared_assets");
+
+    public static string LegacyLocalAppDataSharedAssetsRoot =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FrostCompose", "shared_assets");
+
+    public static string ComputeStoreIdentityKey(string sharedAssetsRoot)
+    {
+        string norm = ModStateService.NormalizePathKey(sharedAssetsRoot);
+        if (string.IsNullOrEmpty(norm)) return "";
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(norm))).ToLowerInvariant()[..32];
+    }
+
+    public static string ResolveVerificationRecordPath(string verificationCacheRoot, string sharedAssetsRoot, string assetId, string sha256)
+    {
+        string storeKey = ComputeStoreIdentityKey(sharedAssetsRoot);
+        string idNorm = (assetId ?? "").Trim().ToLowerInvariant();
+        string shaNorm = (sha256 ?? "").Trim().ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(verificationCacheRoot) || string.IsNullOrEmpty(storeKey) ||
+            !ModStateService.IsValidToken(idNorm) || !IsValidSha256Hex(shaNorm))
+            return "";
+        return Path.Combine(verificationCacheRoot, storeKey, idNorm, $"{shaNorm}.json");
+    }
+
+    private static string ResolveEffectiveCacheRoot(string? explicitCacheRoot) =>
+        string.IsNullOrWhiteSpace(explicitCacheRoot)
+            ? ModStateService.DefaultVerificationCacheRoot(ModStateService.DefaultModDataRoot)
+            : explicitCacheRoot;
 
     public static bool IsValidSha256Hex(string? hex) => !string.IsNullOrEmpty(hex) && Sha256Regex.IsMatch(hex);
     public static bool IsValidSemver(string? ver) => !string.IsNullOrEmpty(ver) && SemverRegex.IsMatch(ver.Trim());
@@ -106,7 +138,8 @@ public static class ExternalAssetService
 
     private sealed class TrustRecordDto
     {
-        [JsonPropertyName("schema_version")] public int SchemaVersion { get; set; } = 1;
+        [JsonPropertyName("schema_version")] public int SchemaVersion { get; set; } = 2;
+        [JsonPropertyName("store_key")] public string StoreKey { get; set; } = "";
         [JsonPropertyName("asset_id")] public string AssetId { get; set; } = "";
         [JsonPropertyName("version")] public string Version { get; set; } = "";
         [JsonPropertyName("target_host_build")] public string TargetHostBuild { get; set; } = "";
@@ -272,7 +305,7 @@ public static class ExternalAssetService
 
     private static string ComputeTrustDigest(TrustRecordDto tr)
     {
-        string payload = $"fcasset-trust-v1|{tr.AssetId}|{tr.Version}|{tr.TargetHostBuild}|{tr.PayloadFile}|{tr.Size}|{tr.Sha256}|{tr.VolumeSerial}|{tr.FileIdHex}|{tr.LastWriteFt}|{(tr.UsnAvailable ? 1 : 0)}|{tr.Usn}";
+        string payload = $"fcasset-trust-v2|{tr.StoreKey}|{tr.AssetId}|{tr.Version}|{tr.TargetHostBuild}|{tr.PayloadFile}|{tr.Size}|{tr.Sha256}|{tr.VolumeSerial}|{tr.FileIdHex}|{tr.LastWriteFt}|{(tr.UsnAvailable ? 1 : 0)}|{tr.Usn}";
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))).ToLowerInvariant();
     }
 
@@ -323,37 +356,216 @@ public static class ExternalAssetService
         }
     }
 
-    private static bool WriteTrustRecord(string dir, ExternalAssetManifestDto m)
+    private static bool TryWriteTrustRecordOutOfTree(string verificationCacheRoot, string sharedAssetsRoot, string verDir, ExternalAssetManifestDto m)
     {
-        string payloadPath = Path.Combine(dir, m.PayloadFile);
-        var id = CaptureFileIdentity(payloadPath);
-        if (!id.Ok || id.FileSize != m.Size) return false;
-        var tr = new TrustRecordDto
+        try
         {
-            SchemaVersion = 1,
-            AssetId = m.AssetId,
-            Version = m.Version,
-            TargetHostBuild = m.TargetHostBuild,
-            PayloadFile = m.PayloadFile,
-            Size = m.Size,
-            Sha256 = m.Sha256,
-            VolumeSerial = id.VolumeSerial.ToString(),
-            FileIdHex = id.FileIdHex,
-            LastWriteFt = id.LastWriteFt.ToString(),
-            UsnAvailable = id.UsnAvailable,
-            Usn = id.Usn.ToString()
-        };
-        tr.RecordSha256 = ComputeTrustDigest(tr);
-        WriteTextAtomic(Path.Combine(dir, ".fcasset_trust.json"), JsonSerializer.Serialize(tr) + "\n");
-        return true;
+            if (string.IsNullOrWhiteSpace(verificationCacheRoot) || ModStateService.HasLinkedAncestor(verificationCacheRoot) ||
+                ModStateService.PathsOverlap(verificationCacheRoot, sharedAssetsRoot)) return false;
+            string payloadPath = Path.Combine(verDir, m.PayloadFile);
+            var id = CaptureFileIdentity(payloadPath);
+            if (!id.Ok || id.FileSize != m.Size) return false;
+            string storeKey = ComputeStoreIdentityKey(sharedAssetsRoot);
+            if (string.IsNullOrEmpty(storeKey)) return false;
+
+            Directory.CreateDirectory(verificationCacheRoot);
+            if (HasReparsePoint(verificationCacheRoot)) return false;
+            string storeDir = Path.Combine(verificationCacheRoot, storeKey);
+            if (HasReparsePoint(storeDir)) return false;
+            Directory.CreateDirectory(storeDir);
+            string assetDir = Path.Combine(storeDir, m.AssetId);
+            if (HasReparsePoint(assetDir)) return false;
+            Directory.CreateDirectory(assetDir);
+
+            string targetPath = Path.Combine(assetDir, $"{m.Sha256}.json");
+            if (HasReparsePoint(targetPath)) return false;
+
+            var tr = new TrustRecordDto
+            {
+                SchemaVersion = 2,
+                StoreKey = storeKey,
+                AssetId = m.AssetId,
+                Version = m.Version,
+                TargetHostBuild = m.TargetHostBuild,
+                PayloadFile = m.PayloadFile,
+                Size = m.Size,
+                Sha256 = m.Sha256,
+                VolumeSerial = id.VolumeSerial.ToString(),
+                FileIdHex = id.FileIdHex,
+                LastWriteFt = id.LastWriteFt.ToString(),
+                UsnAvailable = id.UsnAvailable,
+                Usn = id.Usn.ToString()
+            };
+            tr.RecordSha256 = ComputeTrustDigest(tr);
+            WriteTextAtomic(targetPath, JsonSerializer.Serialize(tr) + "\n");
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
-    internal static FileStream BeginMaintenance(string root)
+    internal sealed class MaintenanceLockHandle : IDisposable
+    {
+        private readonly Mutex _mutex;
+        private readonly FileStream _file;
+        private bool _disposed;
+
+        public MaintenanceLockHandle(Mutex mutex, FileStream file)
+        {
+            _mutex = mutex;
+            _file = file;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            try { _file.Dispose(); } catch { }
+            try { _mutex.ReleaseMutex(); } catch { }
+            try { _mutex.Dispose(); } catch { }
+        }
+    }
+
+    internal static MaintenanceLockHandle BeginMaintenance(string root)
     {
         Directory.CreateDirectory(root);
         string path = Path.Combine(root, ".maintenance.lock");
         if (HasReparsePoint(root) || HasReparsePoint(path)) throw new IOException("Invalid linked asset store");
-        return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+        string storeKey = ComputeStoreIdentityKey(root);
+        var mtx = new Mutex(false, $"Local\\FC_AssetStoreMaint_{storeKey}");
+        bool acquired = false;
+        try
+        {
+            try { acquired = mtx.WaitOne(0); }
+            catch (AbandonedMutexException) { acquired = true; }
+            if (!acquired) throw new IOException("External asset store busy");
+
+            var fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            return new MaintenanceLockHandle(mtx, fs);
+        }
+        catch
+        {
+            if (acquired) { try { mtx.ReleaseMutex(); } catch { } }
+            mtx.Dispose();
+            throw;
+        }
+    }
+
+    private static void TryRegisterStoreConsumerLocked(string sharedAssetsRoot, string? consumerModsDir)
+    {
+        if (string.IsNullOrWhiteSpace(consumerModsDir) || HasReparsePoint(consumerModsDir)) return;
+        string regPath = Path.Combine(sharedAssetsRoot, ".store_consumers.json");
+        if (HasReparsePoint(regPath)) return;
+        try
+        {
+            var byKey = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            if (File.Exists(regPath))
+            {
+                var existing = JsonSerializer.Deserialize<List<string>>(File.ReadAllText(regPath, Encoding.UTF8));
+                if (existing is null) return; // do not overwrite corrupt consumer list
+                foreach (string d in existing)
+                {
+                    string k = ModStateService.NormalizePathKey(d);
+                    if (!string.IsNullOrEmpty(k)) byKey[k] = Path.GetFullPath(d);
+                }
+            }
+            string ck = ModStateService.NormalizePathKey(consumerModsDir);
+            if (!string.IsNullOrEmpty(ck)) byKey[ck] = Path.GetFullPath(consumerModsDir);
+            WriteTextAtomic(regPath, JsonSerializer.Serialize(byKey.Values.ToList()) + "\n");
+        }
+        catch { /* non-fatal */ }
+    }
+
+    public static (bool Ok, HashSet<(string AssetId, string Sha256)> ReferencedPairs, List<string> UnprovenConsumers, string Error)
+        CollectStoreReferencedAssets(string sharedAssetsRoot, IEnumerable<string> modsDirs)
+    {
+        var refs = new HashSet<(string AssetId, string Sha256)>();
+        var unproven = new List<string>();
+        var allDirs = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (string d in modsDirs)
+        {
+            if (string.IsNullOrWhiteSpace(d)) continue;
+            string k = ModStateService.NormalizePathKey(d);
+            if (!string.IsNullOrEmpty(k)) allDirs[k] = Path.GetFullPath(d);
+        }
+
+        string regPath = Path.Combine(sharedAssetsRoot, ".store_consumers.json");
+        if (File.Exists(regPath))
+        {
+            if (HasReparsePoint(regPath))
+            {
+                unproven.Add(".store_consumers.json (reparse point)");
+            }
+            else
+            {
+                try
+                {
+                    var registered = JsonSerializer.Deserialize<List<string>>(File.ReadAllText(regPath, Encoding.UTF8));
+                    if (registered is null) unproven.Add(".store_consumers.json (invalid)");
+                    else
+                    {
+                        foreach (string d in registered)
+                        {
+                            string k = ModStateService.NormalizePathKey(d);
+                            if (!string.IsNullOrEmpty(k)) allDirs[k] = Path.GetFullPath(d);
+                        }
+                    }
+                }
+                catch
+                {
+                    unproven.Add(".store_consumers.json (corrupt)");
+                }
+            }
+        }
+
+        if (allDirs.Count == 0)
+        {
+            return (false, refs, unproven, "No mods directory available to establish external asset references");
+        }
+
+        var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        foreach (var (key, modsDir) in allDirs)
+        {
+            if (HasReparsePoint(modsDir) || !Directory.Exists(modsDir))
+            {
+                unproven.Add($"{key} (missing, linked, or inaccessible)");
+                continue;
+            }
+            try
+            {
+                bool ok = true;
+                foreach (string dir in Directory.EnumerateDirectories(modsDir))
+                {
+                    if (HasReparsePoint(dir)) { ok = false; break; }
+                    string mp = Path.Combine(dir, "mod.json");
+                    if (!File.Exists(mp)) continue;
+                    if (HasReparsePoint(mp)) { ok = false; break; }
+                    var m = JsonSerializer.Deserialize<ModManifestDto>(File.ReadAllText(mp, Encoding.UTF8), jsonOpts);
+                    if (m is null || !ModAuditService.AuditManifest(SolverModInput.FromManifest(m, true)).Ok)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    if (m.ExternalAssets is not null)
+                    {
+                        foreach (var ea in m.ExternalAssets)
+                        {
+                            refs.Add(((ea.AssetId ?? "").Trim().ToLowerInvariant(), (ea.Sha256 ?? "").Trim().ToLowerInvariant()));
+                        }
+                    }
+                }
+                if (!ok) unproven.Add($"{key} (invalid or unreadable mod manifest)");
+            }
+            catch
+            {
+                unproven.Add($"{key} (unreadable)");
+            }
+        }
+
+        return (true, refs, unproven, "");
     }
 
     public static ExternalAssetImportResult ImportArchive(
@@ -363,7 +575,9 @@ public static class ExternalAssetService
         string? expectedSha256 = null,
         ulong expectedSize = 0,
         string? expectedHostBuild = null,
-        ulong abortAfterBytes = 0)
+        ulong abortAfterBytes = 0,
+        string? verificationCacheRoot = null,
+        string? consumerModsDir = null)
     {
         var result = new ExternalAssetImportResult();
         if (string.IsNullOrWhiteSpace(sharedAssetsRoot) || HasReparsePoint(sharedAssetsRoot))
@@ -441,15 +655,18 @@ public static class ExternalAssetService
             }
 
             using var maintenance = BeginMaintenance(sharedAssetsRoot);
+            string cacheRoot = ResolveEffectiveCacheRoot(verificationCacheRoot);
             string finalParent = Path.Combine(sharedAssetsRoot, validManifest.AssetId);
             string finalDir = Path.Combine(finalParent, validManifest.Sha256);
             if (HasReparsePoint(finalParent) || HasReparsePoint(finalDir) || HasReparsePoint(Path.Combine(sharedAssetsRoot, ".staging")))
                 throw new IOException("Invalid linked asset destination");
             if (Directory.Exists(finalDir))
             {
-                var existing = VerifyInstalledAsset(sharedAssetsRoot, validManifest.AssetId, validManifest.Sha256, validManifest.Size, validManifest.TargetHostBuild);
+                var existing = VerifyInstalledAsset(sharedAssetsRoot, validManifest.AssetId, validManifest.Sha256,
+                    validManifest.Size, validManifest.TargetHostBuild, forceRehash: false, verificationCacheRoot: cacheRoot);
                 if (existing.Status == ExternalAssetVerifyStatus.Ok)
                 {
+                    TryRegisterStoreConsumerLocked(sharedAssetsRoot, consumerModsDir);
                     result.Ok = true;
                     result.AlreadyInstalled = true;
                     result.PayloadBytesRead = existing.PayloadBytesRead;
@@ -511,7 +728,8 @@ public static class ExternalAssetService
             }
             stageDir = "";
             if (Directory.Exists(backup)) Directory.Delete(backup, recursive: true);
-            WriteTrustRecord(finalDir, validManifest);
+            TryRegisterStoreConsumerLocked(sharedAssetsRoot, consumerModsDir);
+            TryWriteTrustRecordOutOfTree(cacheRoot, sharedAssetsRoot, finalDir, validManifest);
 
             result.Ok = true;
             result.InstalledDirectory = finalDir;
@@ -536,7 +754,9 @@ public static class ExternalAssetService
         string expectedSha256,
         ulong expectedSize = 0,
         string? expectedHostBuild = null,
-        bool forceRehash = false)
+        bool forceRehash = false,
+        string? verificationCacheRoot = null,
+        bool disableUsnFastPath = false)
     {
         var result = new ExternalAssetVerifyResult();
         string idNorm = (assetId ?? "").Trim().ToLowerInvariant();
@@ -629,9 +849,12 @@ public static class ExternalAssetService
         result.PayloadPath = payloadPath;
         result.Manifest = validManifest;
 
-        if (!forceRehash)
+        string cacheRoot = ResolveEffectiveCacheRoot(verificationCacheRoot);
+        string storeKey = ComputeStoreIdentityKey(sharedAssetsRoot);
+        string trustPath = ResolveVerificationRecordPath(cacheRoot, sharedAssetsRoot, idNorm, shaNorm);
+
+        if (!forceRehash && !disableUsnFastPath && !string.IsNullOrEmpty(trustPath))
         {
-            string trustPath = Path.Combine(verDir, ".fcasset_trust.json");
             if (!HasReparsePoint(trustPath) && File.Exists(trustPath))
             {
                 try
@@ -639,7 +862,8 @@ public static class ExternalAssetService
                     var tr = JsonSerializer.Deserialize<TrustRecordDto>(File.ReadAllText(trustPath, Encoding.UTF8));
                     var cur = CaptureFileIdentity(payloadPath);
                     if (tr is not null && cur.Ok && cur.UsnAvailable &&
-                        tr.SchemaVersion == 1 &&
+                        tr.SchemaVersion == 2 &&
+                        tr.StoreKey.Equals(storeKey, StringComparison.OrdinalIgnoreCase) &&
                         tr.RecordSha256.Equals(ComputeTrustDigest(tr), StringComparison.OrdinalIgnoreCase) &&
                         tr.AssetId == validManifest.AssetId &&
                         tr.Version == validManifest.Version &&
@@ -690,7 +914,10 @@ public static class ExternalAssetService
                 return result;
             }
 
-            WriteTrustRecord(verDir, validManifest);
+            if (!disableUsnFastPath)
+            {
+                result.TrustCacheWritten = TryWriteTrustRecordOutOfTree(cacheRoot, sharedAssetsRoot, verDir, validManifest);
+            }
             result.Status = ExternalAssetVerifyStatus.Ok;
             return result;
         }
@@ -702,10 +929,11 @@ public static class ExternalAssetService
         }
     }
 
-    public static List<InstalledExternalAssetSummary> ListInstalledAssets(string sharedAssetsRoot)
+    public static List<InstalledExternalAssetSummary> ListInstalledAssets(string sharedAssetsRoot, string? verificationCacheRoot = null)
     {
         var list = new List<InstalledExternalAssetSummary>();
         if (string.IsNullOrWhiteSpace(sharedAssetsRoot) || !Directory.Exists(sharedAssetsRoot)) return list;
+        string cacheRoot = ResolveEffectiveCacheRoot(verificationCacheRoot);
 
         foreach (string idDir in Directory.EnumerateDirectories(sharedAssetsRoot))
         {
@@ -719,12 +947,13 @@ public static class ExternalAssetService
                 {
                     var m = JsonSerializer.Deserialize<ExternalAssetManifestDto>(File.ReadAllText(mp, Encoding.UTF8));
                     if (!TryValidateManifest(m, out _)) continue;
+                    string trustPath = ResolveVerificationRecordPath(cacheRoot, sharedAssetsRoot, m!.AssetId, m.Sha256);
                     list.Add(new InstalledExternalAssetSummary
                     {
                         Manifest = m!,
                         InstalledDirectory = verDir,
                         PayloadPath = Path.Combine(verDir, m!.PayloadFile),
-                        TrustRecordPresent = File.Exists(Path.Combine(verDir, ".fcasset_trust.json"))
+                        TrustRecordPresent = !string.IsNullOrEmpty(trustPath) && File.Exists(trustPath)
                     });
                 }
                 catch { }
@@ -738,7 +967,8 @@ public static class ExternalAssetService
     public static ExternalAssetGcResult GcUnreferencedAssets(
         string sharedAssetsRoot,
         ISet<(string AssetId, string Sha256)> referencedPairs,
-        bool dryRun = false)
+        bool dryRun = false,
+        bool retainAllDueToUnproven = false, IEnumerable<string>? consumers = null)
     {
         var res = new ExternalAssetGcResult();
         if (string.IsNullOrWhiteSpace(sharedAssetsRoot) || !Directory.Exists(sharedAssetsRoot))
@@ -758,6 +988,14 @@ public static class ExternalAssetService
         try
         {
             using var maintenance = BeginMaintenance(sharedAssetsRoot);
+            if (consumers != null)
+            {
+                var scan = CollectStoreReferencedAssets(sharedAssetsRoot, consumers);
+                if (!scan.Ok) return new ExternalAssetGcResult { Error = scan.Error };
+                referencedPairs = new HashSet<(string, string)>(referencedPairs.Concat(scan.ReferencedPairs));
+                retainAllDueToUnproven |= scan.UnprovenConsumers.Count > 0 ||
+                    !File.Exists(Path.Combine(sharedAssetsRoot, ".store_consumers.json"));
+            }
             string stagingRoot = Path.Combine(sharedAssetsRoot, ".staging");
             if (Directory.Exists(stagingRoot) && !HasReparsePoint(stagingRoot))
             {
@@ -792,11 +1030,18 @@ public static class ExternalAssetService
                         kept++;
                         continue;
                     }
+                    if (retainAllDueToUnproven)
+                    {
+                        kept++;
+                        res.RetainedUnprovenVersions++;
+                        res.Warnings.Add($"Retained {idName}/{shaName} because another consumer installation could not be verified");
+                        continue;
+                    }
                     ulong sz = DirSize(verDir);
+                    if (!dryRun) Directory.Delete(verDir, recursive: true);
                     res.RemovedVersions++;
                     res.ReclaimedBytes += sz;
                     res.RemovedEntries.Add($"{idName}/{shaName}");
-                    if (!dryRun) Directory.Delete(verDir, recursive: true);
                 }
                 if (kept == 0 && !dryRun)
                 {

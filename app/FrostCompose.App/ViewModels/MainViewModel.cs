@@ -127,6 +127,94 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public bool IsDevMode { get; }
     public DedicatedInstanceViewModel Dedicated { get; }
+    public string ActiveModDataRoot => _modRegistry.ModDataRoot;
+    public string ActiveSharedAssetsRoot => StateMigrationService.ResolveStore(_launcher.RepoRoot, _envService.LoadSettings());
+    private string VerificationCacheRoot => ModStateService.DefaultVerificationCacheRoot(ActiveModDataRoot);
+
+    private bool CanMaintainMods()
+    {
+        if (IsBusy || IsGameRunning || Dedicated.IsRunning || Dedicated.IsBusy)
+        {
+            SetFeedback("请先停止游戏和专服并等待当前操作完成", "warning");
+            return false;
+        }
+        try
+        {
+            StateMigrationService.ValidateRoots(_modRegistry, ActiveSharedAssetsRoot, GameDirectory, _envService.DatapackDir);
+            return true;
+        }
+        catch (Exception ex) { SetFeedback(ex.Message, "error"); return false; }
+    }
+
+    public async Task ManageStateAsync(string operation, string? modId = null)
+    {
+        if (!CanMaintainMods()) return;
+        IsBusy = true;
+        try
+        {
+            var store = ActiveSharedAssetsRoot;
+            var service = new StateMigrationService(_launcher, _modRegistry.ModsDirectory, store);
+            var owner = Application.Current.MainWindow;
+            if (operation == "backup")
+            {
+                string destination = Path.Combine(_launcher.RepoRoot, "backups", $"mods-data-{DateTime.Now:yyyyMMdd-HHmmss-fff}");
+                if (!ModStateService.ValidateStateDirNotProtected(destination, [GameDirectory, _envService.DatapackDir], out var error))
+                    throw new IOException(error);
+                await service.BackupUserState(destination);
+                MessageBox.Show(owner, destination, "备份已保存");
+                return;
+            }
+            if (operation == "reset" && modId != null)
+            {
+                if (MessageBox.Show(owner, $"删除 {modId} 的配置、方案和所有运行数据？建议先备份。\n安装文件和启用状态会保留。",
+                    "重置模组数据", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+                await service.ResetModUserState(modId);
+            }
+            else if (operation is "legacy" or "portable")
+            {
+                bool legacy = operation == "legacy";
+                var path = legacy ? ExternalAssetService.LegacyLocalAppDataSharedAssetsRoot
+                                  : ExternalAssetService.DefaultSharedAssetsRootFor(_launcher.RepoRoot);
+                if (legacy && !Directory.Exists(path)) throw new IOException("找不到旧资产仓");
+                StateMigrationService.ValidateRoots(_modRegistry, path, GameDirectory, _envService.DatapackDir);
+                if (MessageBox.Show(owner, $"切换到以下资产仓？文件将保留在原处。\n{path}",
+                    "切换资产仓", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+                var settings = _envService.LoadSettings();
+                settings.SharedAssetsDirectory = legacy ? path : "";
+                _envService.SaveSettings(settings);
+                OnPropertyChanged(nameof(ActiveSharedAssetsRoot));
+            }
+            else if (operation == "migrate")
+            {
+                var check = await service.InspectLegacyState();
+                int conflicts = check.GetProperty("conflict_count").GetInt32();
+                int ready = check.GetProperty("ready_count").GetInt32();
+                int assets = check.GetProperty("legacy_assets_count").GetInt32();
+                string summary = $"旧配置   {check.GetProperty("source_config_dir")}\n启用清单   {check.GetProperty("source_enabled_file")}\n" +
+                    $"目标   {ActiveModDataRoot}\n待导入 {ready} 项，已相同 {check.GetProperty("identical_count")} 项，冲突 {conflicts} 项\n" +
+                    $"旧资产仓   {check.GetProperty("legacy_assets_dir")}（{assets} 项）\n当前资产仓   {store}";
+                if (conflicts != 0 || (ready == 0 && assets == 0))
+                {
+                    var paths = check.GetProperty("conflicts").EnumerateArray().Select(p => p.GetString()).ToList();
+                    foreach (var path in paths) AddLog("WARN", $"迁移冲突 {path}");
+                    MessageBox.Show(owner, summary + "\n" + string.Join("\n", paths.Take(6)), "旧数据检查");
+                    return;
+                }
+                if (MessageBox.Show(owner, summary + "\n\n导入旧数据并保留原件？大资产将单独确认。",
+                    "旧数据检查", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+                bool importAssets = assets > 0 && MessageBox.Show(owner,
+                    $"同时校验并导入旧资产？总大小 {check.GetProperty("legacy_assets_total_bytes").GetUInt64() / 1048576.0:N1} MiB。\n选择“否”只导入用户数据。",
+                    "导入大资产", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
+                if (ready == 0 && !importAssets) return;
+                await service.MigrateLegacyState(importAssets);
+            }
+            else return;
+            await RefreshModCatalogInBackgroundAsync();
+            SetFeedback("模组数据已更新", "success");
+        }
+        catch (Exception ex) { AddLog("ERR", ex.Message); SetFeedback(ex.Message, "error"); }
+        finally { IsBusy = false; }
+    }
 
     public MainViewModel() : this(App.IsDevMode)
     {
@@ -1124,7 +1212,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         var list = paths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
         if (list.Count == 0 || IsBusy || IsImportingDatapack) return;
-        if (IsGameRunning) { SetFeedback("请先退出游戏再安装或更新模组", "warning"); return; }
+        if (!CanMaintainMods()) return;
+        var prior = _modRegistry.ReadEnabledModIdsStrict();
+        if (prior.Status == EnabledSelectionStatus.Corrupt) { SetFeedback(prior.Error, "error"); return; }
 
         IsBusy = true;
         IsImportingMod = true;
@@ -1175,19 +1265,25 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public async Task ToggleModEnabledAsync(ModPackageItem mod)
     {
-        var enabled = Mods.Where(m => m.IsEnabled).Select(m => m.Id).ToList();
-        _modRegistry.SaveEnabledModIds(enabled);
-        AddLog("INFO", $"{(mod.IsEnabled ? "已启用" : "已禁用")}模组：{mod.Name}");
+        try
+        {
+            StateMigrationService.ValidateRoots(_modRegistry, ActiveSharedAssetsRoot, GameDirectory, _envService.DatapackDir);
+            _modRegistry.SaveEnabledModIds(Mods.Where(m => m.IsEnabled).Select(m => m.Id));
+            AddLog("INFO", $"{(mod.IsEnabled ? "已启用" : "已禁用")}模组：{mod.Name}");
+        }
+        catch (Exception ex) { SetFeedback(ex.Message, "error"); }
         await RefreshModCatalogInBackgroundAsync();
     }
 
     public async Task ImportExternalAssetFilesAsync(IEnumerable<string> paths)
     {
         int imported = 0;
-        string sharedRoot = ExternalAssetService.DefaultSharedAssetsRoot;
+        if (!CanMaintainMods()) return;
+        string sharedRoot = ActiveSharedAssetsRoot;
         foreach (string path in paths)
         {
-            var res = await Task.Run(() => ExternalAssetService.ImportArchive(path, sharedRoot));
+            var res = await Task.Run(() => ExternalAssetService.ImportArchive(path, sharedRoot,
+                verificationCacheRoot: VerificationCacheRoot, consumerModsDir: _modRegistry.ModsDirectory));
             if (res.Ok && res.Manifest is not null)
             {
                 imported++;
@@ -1213,40 +1309,31 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public async Task VerifyAndGcExternalAssetsAsync()
     {
-        string sharedRoot = ExternalAssetService.DefaultSharedAssetsRoot;
-        if (IsGameRunning) { SetFeedback("请先退出游戏再维护外部资产", "warning"); return; }
+        if (!CanMaintainMods()) return;
+        string sharedRoot = ActiveSharedAssetsRoot;
         var (verifiedCount, failedCount, gcResult) = await Task.Run(() =>
         {
-            var refs = new HashSet<(string AssetId, string Sha256)>();
-            try
-            {
-                foreach (var dir in Directory.EnumerateDirectories(_modRegistry.ModsDirectory))
-                {
-                    string path = Path.Combine(dir, "mod.json");
-                    if (!File.Exists(path)) continue;
-                    var manifest = System.Text.Json.JsonSerializer.Deserialize<ModManifestDto>(File.ReadAllText(path));
-                    if (manifest is null || !ModAuditService.AuditManifest(SolverModInput.FromManifest(manifest, false)).Ok)
-                        throw new InvalidDataException($"无效清单：{path}");
-                    foreach (var ea in manifest.ExternalAssets ?? [])
-                        refs.Add((ea.AssetId.Trim().ToLowerInvariant(), ea.Sha256.Trim().ToLowerInvariant()));
-                }
-            }
-            catch (Exception ex) { return (0, 0, new ExternalAssetGcResult { Error = ex.Message }); }
-            var installed = ExternalAssetService.ListInstalledAssets(sharedRoot);
+            string[] consumers = [_modRegistry.ModsDirectory];
+            var refs = ExternalAssetService.CollectStoreReferencedAssets(sharedRoot, consumers);
+            if (!refs.Ok) return (0, 0, new ExternalAssetGcResult { Error = refs.Error });
+            var installed = ExternalAssetService.ListInstalledAssets(sharedRoot, VerificationCacheRoot);
             int ok = 0, fail = 0;
             foreach (var item in installed)
             {
                 var vr = ExternalAssetService.VerifyInstalledAsset(
                     sharedRoot, item.Manifest.AssetId, item.Manifest.Sha256,
-                    item.Manifest.Size, item.Manifest.TargetHostBuild, forceRehash: true);
+                    item.Manifest.Size, item.Manifest.TargetHostBuild, forceRehash: true, verificationCacheRoot: VerificationCacheRoot);
                 if (vr.Status == ExternalAssetVerifyStatus.Ok) ok++;
                 else fail++;
             }
 
-            var gc = ExternalAssetService.GcUnreferencedAssets(sharedRoot, refs, dryRun: false);
+            var gc = ExternalAssetService.GcUnreferencedAssets(sharedRoot, refs.ReferencedPairs,
+                retainAllDueToUnproven: refs.UnprovenConsumers.Count > 0, consumers: consumers);
+            gc.Warnings.AddRange(refs.UnprovenConsumers);
             return (ok, fail, gc);
         });
 
+        foreach (var warning in gcResult.Warnings) AddLog("WARN", warning);
         if (!gcResult.Ok)
         {
             AddLog("ERR", gcResult.Error);
@@ -1311,6 +1398,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public (bool Ok, IModConfigProvider? Provider, ModConfigContext? Context, ModIpcTargetSession? TargetSession, string Error) PrepareModConfig(ModPackageItem mod)
     {
+        try { StateMigrationService.ValidateRoots(_modRegistry, ActiveSharedAssetsRoot, GameDirectory, _envService.DatapackDir); }
+        catch (Exception ex) { return (false, null, null, null, ex.Message); }
         var (ok, provider, err) = _modRegistry.CreateConfigProvider(mod);
         if (!ok || provider is null)
         {
@@ -1318,11 +1407,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return (false, null, null, null, err);
         }
 
-        string modDataRoot = ModStateService.DefaultModDataRoot;
-        ModStateService.TryResolveModDataDir(modDataRoot, mod.Id, ModDataKind.Root, "", out string modDataDir, out _, createIfMissing: false);
-        ModStateService.TryResolveModDataDir(modDataRoot, mod.Id, ModDataKind.Config, "", out string cfgDir, out _, createIfMissing: false);
-        ModStateService.TryResolveModDataDir(modDataRoot, mod.Id, ModDataKind.Logs, "", out string logsDir, out _, createIfMissing: false);
-        ModStateService.TryResolveModDataDir(modDataRoot, mod.Id, ModDataKind.Cache, "", out string cacheDir, out _, createIfMissing: false);
+        if (!ModStateService.TryResolveModDataDir(ActiveModDataRoot, mod.Id, ModDataKind.Root, "", out var modDataDir, out err, false) ||
+            !ModStateService.TryResolveModDataDir(ActiveModDataRoot, mod.Id, ModDataKind.Logs, "", out var logsDir, out err, false) ||
+            !ModStateService.TryResolveModDataDir(ActiveModDataRoot, mod.Id, ModDataKind.Cache, "", out var cacheDir, out err, false))
+            return (false, null, null, null, err);
+        string cfgDir = modDataDir;
         string defaultCfgPath = ModStateService.ResolveReadOnlyDefaultConfigPath(mod.ModDirectory, mod.Manifest?.ConfigFile);
 
         var session = new ModIpcTargetSession(
@@ -1346,7 +1435,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             DefaultConfigPath = defaultCfgPath,
             LogsDirectory = logsDir,
             CacheDirectory = cacheDir,
-            SharedAssetsDirectory = ExternalAssetService.DefaultSharedAssetsRoot,
+            SharedAssetsDirectory = ActiveSharedAssetsRoot,
             IsRuntimeConnected = () => session.IsConnected(),
             SendIpcAsync = (method, parameters) => session.SendAsync(method, parameters),
             Log = (level, message) => Application.Current?.Dispatcher.BeginInvoke(() => AddLog(level, message))
@@ -1519,7 +1608,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             _earlyExitChecked = true;
             _targetGamePid = 0;
             var res = await _launcher.LaunchAndInjectAsync(_envService.DatapackDir, GameDirectory,
-                EnvironmentSnapshot.ConfiguredPlayerName, LaunchArgs, forceLaunch, IsDevMode);
+                EnvironmentSnapshot.ConfiguredPlayerName, LaunchArgs, forceLaunch, IsDevMode,
+                modsDir: _modRegistry.ModsDirectory, sharedAssetsDir: ActiveSharedAssetsRoot);
 
             if (res.Ok)
             {
@@ -1648,8 +1738,22 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         int request = ++_catalogRequest;
         var runtimeMods = _runtimeLoadedMods.ToList();
+        string store;
+        try
+        {
+            store = ActiveSharedAssetsRoot;
+            StateMigrationService.ValidateRoots(_modRegistry, store, GameDirectory, _envService.DatapackDir);
+        }
+        catch (Exception ex)
+        {
+            var failure = new ModResolutionResult();
+            failure.Diagnostics.Add(new ConflictDiagnostic { Severity = ConflictSeverity.Fatal, Message = ex.Message });
+            ApplyModCatalog([], failure);
+            return;
+        }
         var (allMods, resolution) = await Task.Run(
-            () => _modRegistry.DiscoverAllModsWithResolution(runtimeMods, forceLaunch: false));
+            () => _modRegistry.DiscoverAllModsWithResolution(runtimeMods, forceLaunch: false,
+                modDataRoot: ActiveModDataRoot, sharedAssetsRoot: store));
         if (request == _catalogRequest) ApplyModCatalog(allMods, resolution);
     }
 

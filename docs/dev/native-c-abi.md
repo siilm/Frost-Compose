@@ -161,7 +161,7 @@ FC_MOD_EXPORT FcResult fc_mod_init_v4(const FcHostApi* host) {
    - 由 `EngineTickPump` 在引擎主逻辑循环中驱动，不依赖相机或 `RenderReady`；`register_frame_callback` 仅用于渲染相关回调。
    - 模组卸载或回滚时自动注销该 DLL 所属的逻辑回调并等待在途调用退出。
 2. **外置可写目录解析（`get_mod_data_dir`）**
-   - 按 `FcModDataKind` 返回 `<launcher>/config/<mod_id>/` 下对应目录（`ROOT` 与 `CONFIG` 均指向该目录，另有 `logs` / `cache` / `workspaces/<instance_id>`）。
+   - 按 `FcModDataKind` 返回 `<launcher>/mods-data/<mod_id>/` 下对应目录（`ROOT` 与 `CONFIG` 均指向该目录，另有 `logs` / `cache` / `workspaces/<instance_id>`）。
    - 目标不可写或创建失败时返回 `FC_ERR_IO`，绝不回退到只读的 `mods/<id>/` 或游戏目录。
 3. **已声明外部资产只读路径解析（`resolve_declared_asset_path`）**
    - 按模组在 `mod.json` `external_assets[]` 中声明的 `asset_id` 查验 `shared_assets/<asset_id>/<sha256>/` 的可信记录与文件身份（异常或变更时自动全量重验），返回只读载荷路径；未声明或缺失返回 `FC_ERR_NOT_FOUND`，完整性校验失败返回 `FC_ERR_INTEGRITY`。

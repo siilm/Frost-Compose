@@ -319,7 +319,7 @@ await RunTestAsync("ConflictSolver_SharedSsotVectorsParity", () =>
 
     using var doc = JsonDocument.Parse(File.ReadAllText(vecPath));
     var vectors = doc.RootElement.GetProperty("vectors");
-    Assert(vectors.GetArrayLength() == 25, $"Expected 25 shared vectors, got {vectors.GetArrayLength()}");
+    Assert(vectors.GetArrayLength() == 32, $"Expected 32 shared vectors, got {vectors.GetArrayLength()}");
 
     var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 
@@ -345,6 +345,8 @@ await RunTestAsync("ConflictSolver_SharedSsotVectorsParity", () =>
         var res = ModConflictSolver.Solve(inputs, solveOpts);
         var exp = vec.GetProperty("expect");
 
+        if (exp.TryGetProperty("network_slots", out var slots))
+            Assert(res.NetworkSlots == slots.GetString(), $"[{name}] network_slots mismatch");
         Assert(res.HasFatalErrors == exp.GetProperty("has_fatal_errors").GetBoolean(), $"[{name}] has_fatal_errors mismatch");
         Assert(res.HasSemanticConflicts == exp.GetProperty("has_semantic_conflicts").GetBoolean(), $"[{name}] has_semantic_conflicts mismatch");
         Assert(res.CanLaunchNormally == exp.GetProperty("can_launch_normally").GetBoolean(), $"[{name}] can_launch_normally mismatch");
@@ -996,7 +998,7 @@ await RunTestAsync("ModStateService_ConcurrencyConflictAndReadOnlyNoFallback", (
 
         Assert(ModStateService.TryCanonicalizeSyncConfigJson("""{"scale":0.00001}""", null, out var normalized, out _)
             && normalized == """{"scale":1.0000000000000001e-05}""", "native canonical exponent parity");
-        Assert(ModStateService.DefaultModDataRoot == Path.Combine(LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory), "config"), "launcher config root");
+        Assert(ModStateService.DefaultModDataRoot == Path.Combine(LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory), "mods-data"), "launcher state root");
         Assert(ModStateService.TryResolveModDataDir(modDataRoot, "State-Mod", ModDataKind.Config, "", out var flat, out _)
                && flat == Path.Combine(modDataRoot, "state-mod"), "direct config path");
         Assert(ModStateService.TryResolveModDataDir(modDataRoot, "state-mod", ModDataKind.Workspace, "A", out var workspace, out _)
@@ -1029,6 +1031,54 @@ await RunTestAsync("ModStateService_ConcurrencyConflictAndReadOnlyNoFallback", (
     return Task.CompletedTask;
 });
 
+await RunTestAsync("PortableState_SelectionAndNativeMaintenance", async () =>
+{
+    string root = Directory.CreateTempSubdirectory("fc 中文 ").FullName;
+    try
+    {
+        string mods = Directory.CreateDirectory(Path.Combine(root, "mods")).FullName;
+        string custom = Directory.CreateDirectory(Path.Combine(root, "另一个 集合")).FullName;
+        var standard = new ModRegistryService(root);
+        var alternate = new ModRegistryService(root, custom);
+        Assert(standard.ReadEnabledModIdsStrict().Status == EnabledSelectionStatus.Missing, "missing");
+        standard.SaveEnabledModIds([]);
+        Assert(standard.ReadEnabledModIdsStrict().Status == EnabledSelectionStatus.Present, "explicit []");
+        Assert(alternate.ReadEnabledModIdsStrict().Status == EnabledSelectionStatus.Missing, "isolated");
+        Assert(!Directory.EnumerateFileSystemEntries(mods).Any(), "selection outside payload");
+        string selected = standard.GetEnabledSelectionFilePath();
+        foreach (string invalid in new[] { "[12]", "[\"a\",]", "[\"../x\"]" })
+        {
+            File.WriteAllText(selected, invalid);
+            Assert(standard.DiscoverAllModsWithResolution([]).Resolution.HasFatalErrors, "corrupt selection must block");
+        }
+        File.Delete(selected);
+        string data = standard.ModDataRoot;
+        Assert(!ModStateService.ValidateStateDirNotProtected(Path.Combine(mods, "sub"), [mods], out _), "protected");
+        string native = new LauncherService().LauncherExePath;
+        if (!File.Exists(native)) return; // Standalone app build. CI always builds native first.
+        var bin = Directory.CreateDirectory(Path.Combine(root, "bin")).FullName;
+        File.Copy(native, Path.Combine(bin, "fc_launcher.exe"));
+        Assert(LauncherService.DiscoverRepoRoot(bin) == root, "bin root");
+        var svc = new StateMigrationService(new LauncherService(root), custom, Path.Combine(root, "shared_assets"));
+        string src = Directory.CreateDirectory(Path.Combine(root, "config", "sample")).FullName;
+        File.WriteAllText(Path.Combine(custom, "enabled_mods.json"), "[\"sample\"]");
+        File.WriteAllText(Path.Combine(src, "config.json"), "{}");
+        File.WriteAllText(Path.Combine(src, "config.meta.json"), "{\"revision\":1}");
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(src, "logs")).FullName, "a.log"), "ignored");
+        Assert((await svc.InspectLegacyState()).GetProperty("ready_count").GetInt32() == 3, "preview");
+        Assert((await svc.MigrateLegacyState()).GetProperty("migrated_files").GetInt32() == 3, "migrate");
+        Assert(alternate.ReadEnabledModIdsStrict().Ids.Contains("sample") && !File.Exists(selected), "native key parity");
+        Assert((await svc.MigrateLegacyState()).GetProperty("skipped_identical").GetInt32() == 3, "idempotent");
+        File.WriteAllText(Path.Combine(src, "config.json"), "{\"different\":true}");
+        Assert((await svc.InspectLegacyState()).GetProperty("conflicts").GetArrayLength() == 1, "visible conflict");
+        try { await svc.MigrateLegacyState(); throw new Exception("overwrite"); } catch (IOException) { }
+        Assert((await svc.BackupUserState(Path.Combine(root, "backup"))).GetProperty("copied_files").GetInt32() == 3, "persistent backup");
+        await svc.ResetModUserState("sample");
+        Assert(!Directory.Exists(Path.Combine(data, "sample")) && File.Exists(Path.Combine(src, "config.json")), "reset isolated");
+    }
+    finally { Directory.Delete(root, true); }
+});
+
 await RunTestAsync("ExternalAssetService_StreamingTamperRecoveryAndGc", () =>
 {
     string tmpRoot = Path.Combine(Path.GetTempPath(), "fc_cs_asset_test_" + Guid.NewGuid().ToString("N")[..8]);
@@ -1058,15 +1108,31 @@ await RunTestAsync("ExternalAssetService_StreamingTamperRecoveryAndGc", () =>
         var aborted = ExternalAssetService.ImportArchive(arcPath, sharedRoot, abortAfterBytes: 16384);
         Assert(!aborted.Ok, "interrupted import must fail");
 
-        var imp = ExternalAssetService.ImportArchive(arcPath, sharedRoot);
+        string localCache = Path.Combine(tmpRoot, "import-cache");
+        var imp = ExternalAssetService.ImportArchive(arcPath, sharedRoot, verificationCacheRoot: localCache);
         Assert(imp.Ok && !imp.AlreadyInstalled && imp.Manifest is not null, $"import failed: {imp.Error}");
         Assert(imp.PayloadBytesRead == 65536UL, $"expected full streaming read, got {imp.PayloadBytesRead}");
 
         // Cold-start verify reuses trust record with 0 bytes read on NTFS USN
-        var vrCold = ExternalAssetService.VerifyInstalledAsset(sharedRoot, "cs-synth-asset", imp.Manifest!.Sha256, 65536UL, "5161504");
+        var vrCold = ExternalAssetService.VerifyInstalledAsset(sharedRoot, "cs-synth-asset", imp.Manifest!.Sha256, 65536UL, "5161504", verificationCacheRoot: localCache);
         Assert(vrCold.Status == ExternalAssetVerifyStatus.Ok, $"cold verify failed: {vrCold.Error}");
         if (vrCold.ReusedTrustRecord) Assert(vrCold.PayloadBytesRead == 0UL, "trust reuse must read 0 payload bytes");
 
+        string cache = Path.Combine(tmpRoot, "cache");
+        var full = ExternalAssetService.VerifyInstalledAsset(sharedRoot, "cs-synth-asset", imp.Manifest.Sha256,
+            verificationCacheRoot: cache, disableUsnFastPath: true);
+        Assert(full.Rehashed && full.PayloadBytesRead == 65536, "no USN");
+        var denied = ExternalAssetService.VerifyInstalledAsset(sharedRoot, "cs-synth-asset", imp.Manifest.Sha256,
+            verificationCacheRoot: arcPath);
+        Assert(denied.Rehashed && denied.Status == ExternalAssetVerifyStatus.Ok, "no cache fallback");
+        string other = Path.Combine(tmpRoot, "other");
+        string consumer = Directory.CreateDirectory(Path.Combine(tmpRoot, "second", "mods")).FullName;
+        Assert(ExternalAssetService.ImportArchive(arcPath, other, verificationCacheRoot: cache, consumerModsDir: consumer).Ok, "other store");
+        Assert(File.Exists(ExternalAssetService.ResolveVerificationRecordPath(cache, other, "cs-synth-asset", imp.Manifest.Sha256)), "outside trust");
+        Assert(!Directory.EnumerateFiles(other, ".fcasset_trust.json", SearchOption.AllDirectories).Any(), "immutable versions");
+        Directory.Delete(consumer);
+        var gcSafe = ExternalAssetService.GcUnreferencedAssets(other, new HashSet<(string, string)>(), consumers: [tmpRoot]);
+        Assert(gcSafe.Ok && gcSafe.RetainedUnprovenVersions == 1, "unreachable registered consumer");
         // Same-size 1-byte tamper with restored mtime MUST be caught via USN + forced rehash!
         DateTime origMtime = File.GetLastWriteTimeUtc(imp.PayloadPath);
         using (var fs = new FileStream(imp.PayloadPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
@@ -1077,7 +1143,7 @@ await RunTestAsync("ExternalAssetService_StreamingTamperRecoveryAndGc", () =>
         }
         File.SetLastWriteTimeUtc(imp.PayloadPath, origMtime);
 
-        var vrTamper = ExternalAssetService.VerifyInstalledAsset(sharedRoot, "cs-synth-asset", imp.Manifest.Sha256, 65536UL, "5161504");
+        var vrTamper = ExternalAssetService.VerifyInstalledAsset(sharedRoot, "cs-synth-asset", imp.Manifest.Sha256, 65536UL, "5161504", verificationCacheRoot: localCache);
         Assert(vrTamper.Status == ExternalAssetVerifyStatus.IntegrityFailed && vrTamper.Tampered,
             $"same-size tamper was not detected! status={vrTamper.Status}");
 
@@ -1087,9 +1153,9 @@ await RunTestAsync("ExternalAssetService_StreamingTamperRecoveryAndGc", () =>
         {
             Assert(!ExternalAssetService.GcUnreferencedAssets(sharedRoot, new HashSet<(string, string)>()).Ok,
                 "GC must refuse active store");
-            Assert(!ExternalAssetService.ImportArchive(arcPath, sharedRoot).Ok, "maintenance must refuse active store");
+            Assert(!ExternalAssetService.ImportArchive(arcPath, sharedRoot, verificationCacheRoot: localCache).Ok, "maintenance must refuse active store");
         }
-        Assert(ExternalAssetService.ImportArchive(arcPath, sharedRoot).Ok, "repair after release");
+        Assert(ExternalAssetService.ImportArchive(arcPath, sharedRoot, verificationCacheRoot: localCache).Ok, "repair after release");
         // GC cleans unreferenced version and stale .staging entries
         var gc = ExternalAssetService.GcUnreferencedAssets(sharedRoot, new HashSet<(string, string)>(), dryRun: false);
         Assert(gc.Ok && gc.RemovedVersions == 1 && gc.RemovedStagingDirs >= 1, "GC should reclaim unreferenced asset & staging");

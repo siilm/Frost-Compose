@@ -6,6 +6,7 @@
 #include "server_core.hpp"
 #include "core/exit_intent.hpp"
 #include "core/json_mini.hpp"
+#include "core/install_root.hpp"
 #include "core/pipe_rpc.hpp"
 
 #include <algorithm>
@@ -665,7 +666,7 @@ private:
             }
             fc::server::ServerConfig next{};
             std::string err;
-            if (!fc::server::parse_server_config_json(raw, config_path_.parent_path(), next, err)) {
+            if (!fc::server::parse_server_config_json(raw, config_path_.parent_path(), next, err, fc::install_root(current_exe_dir()))) {
                 return rpc_err(req.id_raw, -32002, "Config validation failed: " + err);
             }
             {
@@ -1047,7 +1048,7 @@ int main(int argc, char** argv) {
         }
         fc::server::ServerConfig cfg{};
         std::string err;
-        if (!fc::server::parse_server_config_json(raw, cfg_file.parent_path(), cfg, err)) {
+        if (!fc::server::parse_server_config_json(raw, cfg_file.parent_path(), cfg, err, fc::install_root(current_exe_dir()))) {
             if (json_out) std::cout << "{\"ok\":false,\"error\":" << fc::json::quote(err) << "}\n";
             else std::cerr << "[ERROR] Invalid server config: " << err << "\n";
             return 1;

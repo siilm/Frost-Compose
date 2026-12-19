@@ -90,6 +90,9 @@ public sealed class LauncherSettings
 
     [JsonPropertyName("oobe_completed")]
     public bool OobeCompleted { get; set; }
+
+    [JsonPropertyName("shared_assets_directory")]
+    public string SharedAssetsDirectory { get; set; } = "";
 }
 
 public sealed record EnvOperationResult(bool Ok, string Message, IReadOnlyList<string>? Warnings = null)

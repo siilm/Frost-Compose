@@ -37,7 +37,7 @@ def archive(source, output, *, sdk=False):
 
 def assemble(kind, folder, config, version, mods):
     folder.mkdir(parents=True, exist_ok=False)
-    for sub in ('bin', 'mods', 'config', 'logs', 'state', 'datapacks-v3'):
+    for sub in ('bin', 'mods', 'shared_assets', 'mods-data', 'logs', 'state', 'datapacks-v3'):
         (folder / sub).mkdir()
     server = kind == 'server'
     for name in NATIVE if server else NATIVE[:2]:
@@ -45,9 +45,8 @@ def assemble(kind, folder, config, version, mods):
     for mod in mods:
         subprocess.run([folder / 'bin/fc_launcher.exe', 'mod', 'install', '--file', mod.resolve(strict=True),
                         '--mods-dir', folder / 'mods'], cwd=folder, check=True)
-    enabled = folder / 'mods/enabled_mods.json'
-    if not enabled.exists():
-        enabled.write_text('[]', encoding='utf-8')
+    # A missing selection permits manifest defaults and first-time migration. [] means disable all.
+    (folder / 'mods-data/@fc').mkdir(exist_ok=True)
     if server:
         subprocess.run([folder / 'bin/fc_server.exe', 'init-config', '--out', folder / 'server.example.json'],
                        cwd=folder, check=True)

@@ -1,5 +1,6 @@
 #include "core/mod_manager.hpp"
 
+#include "core/install_root.hpp"
 #include "core/json_mini.hpp"
 #include "core/mod_audit.hpp"
 #include "core/mod_state.hpp"
@@ -310,20 +311,55 @@ bool extract_zip_with_system_tar(const fs::path& archive_path, const fs::path& d
     return true;
 }
 
+bool resolve_selection_file(const fs::path& mods_dir,
+                            const fs::path& moddata_root_in,
+                            const fs::path& default_mods_dir_in,
+                            bool            create_parent,
+                            fs::path&       out_list_path,
+                            std::string&    out_error) {
+    fs::path eff_moddata = moddata_root_in;
+    fs::path eff_default_mods = default_mods_dir_in;
+    if (eff_moddata.empty()) {
+        if (!fc::state::default_moddata_root(eff_moddata, out_error)) {
+            return false;
+        }
+        if (eff_default_mods.empty()) {
+            fs::path root;
+            std::string rerr;
+            if (fc::resolve_install_root(root, rerr)) {
+                eff_default_mods = root / L"mods";
+            }
+        }
+    } else if (eff_default_mods.empty()) {
+        eff_default_mods = eff_moddata.parent_path() / L"mods";
+    }
+    return fc::state::resolve_enabled_mods_path(
+        mods_dir, eff_moddata, eff_default_mods, out_list_path, out_error, create_parent);
+}
+
 } // namespace
 
 bool read_enabled_mods(const fs::path&           mods_dir,
                        std::vector<std::string>& out_enabled,
                        bool&                     out_explicit,
-                       std::string&              out_error) {
+                       std::string&              out_error,
+                       const fs::path&           moddata_root,
+                       const fs::path&           default_mods_dir) {
     out_enabled.clear();
     out_explicit = false;
     out_error.clear();
 
-    const fs::path list_path = mods_dir / L"enabled_mods.json";
+    fs::path list_path;
+    if (!resolve_selection_file(mods_dir, moddata_root, default_mods_dir, false, list_path, out_error)) {
+        return false;
+    }
     std::error_code ec;
     if (!fs::exists(list_path, ec)) {
         return true;
+    }
+    if (has_reparse_point(list_path) || !fs::is_regular_file(list_path, ec)) {
+        out_error = "Invalid enabled_mods.json: path is a directory or reparse point";
+        return false;
     }
     out_explicit = true;
     std::string raw;
@@ -331,6 +367,10 @@ bool read_enabled_mods(const fs::path&           mods_dir,
         out_error = "Cannot read enabled_mods.json";
         return false;
     }
+    return parse_enabled_mods(raw, out_enabled, out_error);
+}
+
+bool parse_enabled_mods(const std::string& raw, std::vector<std::string>& out_enabled, std::string& out_error) {
     size_t i = 0;
     fc::json::detail::skip_ws(raw, i);
     if (i >= raw.size() || raw[i++] != '[') {
@@ -346,11 +386,19 @@ bool read_enabled_mods(const fs::path&           mods_dir,
             return false;
         }
         const std::string key = fc::conflict::to_lower_ascii(trim_ascii(id));
-        if (!key.empty()) uniq.insert(key);
+        if (!fc::state::is_valid_token(key)) {
+            out_error = "Invalid enabled_mods.json: invalid mod ID";
+            return false;
+        }
+        uniq.insert(key);
         fc::json::detail::skip_ws(raw, i);
         if (i < raw.size() && raw[i] == ',') {
             ++i;
             fc::json::detail::skip_ws(raw, i);
+            if (i < raw.size() && raw[i] == ']') {
+                out_error = "Invalid enabled_mods.json: trailing comma";
+                return false;
+            }
         } else {
             break;
         }
@@ -370,14 +418,15 @@ bool read_enabled_mods(const fs::path&           mods_dir,
 
 bool write_enabled_mods_atomic(const fs::path&                 mods_dir,
                                const std::vector<std::string>& enabled_ids,
-                               std::string&                    out_error) {
+                               std::string&                    out_error,
+                               const fs::path&                 moddata_root,
+                               const fs::path&                 default_mods_dir) {
     out_error.clear();
-    std::error_code ec;
-    fs::create_directories(mods_dir, ec);
-    if (ec) {
-        out_error = "Failed to create mods directory: " + ec.message();
+    fs::path target;
+    if (!resolve_selection_file(mods_dir, moddata_root, default_mods_dir, true, target, out_error)) {
         return false;
     }
+    std::error_code ec;
 
     std::set<std::string> sorted_ids;
     for (const auto& id : enabled_ids) {
@@ -396,8 +445,7 @@ bool write_enabled_mods_atomic(const fs::path&                 mods_dir,
     oss << "]";
     const std::string content = oss.str();
 
-    const fs::path target = mods_dir / L"enabled_mods.json";
-    const fs::path tmp = mods_dir / (L"enabled_mods.json.tmp_" + unique_suffix());
+    const fs::path tmp = target.parent_path() / (target.filename().wstring() + L".tmp_" + unique_suffix());
     {
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) {
@@ -426,7 +474,9 @@ bool set_mod_enabled(const fs::path&    mods_dir,
                      const std::string& mod_id,
                      bool               enable,
                      bool&              out_changed,
-                     std::string&       out_error) {
+                     std::string&       out_error,
+                     const fs::path&    moddata_root,
+                     const fs::path&    default_mods_dir) {
     out_changed = false;
     out_error.clear();
     const std::string key = fc::conflict::to_lower_ascii(trim_ascii(mod_id));
@@ -461,7 +511,7 @@ bool set_mod_enabled(const fs::path&    mods_dir,
 
     std::vector<std::string> current;
     bool explicit_list = false;
-    if (!read_enabled_mods(mods_dir, current, explicit_list, out_error)) {
+    if (!read_enabled_mods(mods_dir, current, explicit_list, out_error, moddata_root, default_mods_dir)) {
         return false;
     }
 
@@ -481,12 +531,14 @@ bool set_mod_enabled(const fs::path&    mods_dir,
     out_changed = (was_enabled != enable) || !explicit_list;
 
     std::vector<std::string> next(enabled_set.begin(), enabled_set.end());
-    return write_enabled_mods_atomic(mods_dir, next, out_error);
+    return write_enabled_mods_atomic(mods_dir, next, out_error, moddata_root, default_mods_dir);
 }
 
 InstallModResult install_mod_from_directory(const fs::path& src_dir,
                                             const fs::path& mods_dir,
-                                            int             enable_override) {
+                                            int             enable_override,
+                                            const fs::path& moddata_root,
+                                            const fs::path& default_mods_dir) {
     InstallModResult res{};
     std::error_code ec;
     if (!fs::is_directory(src_dir, ec) || has_reparse_point(src_dir)) {
@@ -535,7 +587,10 @@ InstallModResult install_mod_from_directory(const fs::path& src_dir,
 
     // Verify full package fingerprint inside staging before touching any live installation.
     fc::audit::ModFingerprintResult fp{};
-    if (!fc::audit::compute_mod_fingerprint(staging_dir.wstring(), manifest, fp) || !fp.ok) {
+    const bool fp_ok = moddata_root.empty()
+        ? fc::audit::compute_mod_fingerprint(staging_dir.wstring(), manifest, fp)
+        : fc::audit::compute_mod_fingerprint(staging_dir.wstring(), manifest, moddata_root, fp);
+    if (!fp_ok || !fp.ok) {
         res.error = "Failed to compute SHA-256 package fingerprint for staged mod";
         cleanup_staging();
         return res;
@@ -544,7 +599,7 @@ InstallModResult install_mod_from_directory(const fs::path& src_dir,
     // Preserve previous enabled state if updating an existing installation and caller didn't override.
     std::vector<std::string> cur_enabled;
     bool explicit_list = false;
-    if (!read_enabled_mods(mods_dir, cur_enabled, explicit_list, res.error)) {
+    if (!read_enabled_mods(mods_dir, cur_enabled, explicit_list, res.error, moddata_root, default_mods_dir)) {
         cleanup_staging();
         return res;
     }
@@ -592,7 +647,7 @@ InstallModResult install_mod_from_directory(const fs::path& src_dir,
 
     std::vector<std::string> next_enabled(enabled_set.begin(), enabled_set.end());
     std::string en_err;
-    if (!write_enabled_mods_atomic(mods_dir, next_enabled, en_err)) {
+    if (!write_enabled_mods_atomic(mods_dir, next_enabled, en_err, moddata_root, default_mods_dir)) {
         res.error = "Failed updating enabled_mods.json: " + en_err;
         if (!MoveFileExW(target_dir.c_str(), staging_dir.c_str(), MOVEFILE_WRITE_THROUGH)) {
             res.error += "; rollback failed moving new payload aside";
@@ -620,11 +675,13 @@ InstallModResult install_mod_from_directory(const fs::path& src_dir,
 
 InstallModResult install_mod_from_archive(const fs::path& archive_path,
                                           const fs::path& mods_dir,
-                                          int             enable_override) {
+                                          int             enable_override,
+                                          const fs::path& moddata_root,
+                                          const fs::path& default_mods_dir) {
     InstallModResult res{};
     std::error_code ec;
     if (fs::is_directory(archive_path, ec)) {
-        return install_mod_from_directory(archive_path, mods_dir, enable_override);
+        return install_mod_from_directory(archive_path, mods_dir, enable_override, moddata_root, default_mods_dir);
     }
     if (!fs::is_regular_file(archive_path, ec)) {
         res.error = "Mod archive not found: " + wide_to_utf8(archive_path.wstring());
@@ -654,14 +711,16 @@ InstallModResult install_mod_from_archive(const fs::path& archive_path,
         return res;
     }
 
-    res = install_mod_from_directory(unpack_dir, mods_dir, enable_override);
+    res = install_mod_from_directory(unpack_dir, mods_dir, enable_override, moddata_root, default_mods_dir);
     cleanup_unpack();
     return res;
 }
 
 bool remove_installed_mod(const fs::path&    mods_dir,
                           const std::string& mod_id,
-                          std::string&       out_error) {
+                          std::string&       out_error,
+                          const fs::path&    moddata_root,
+                          const fs::path&    default_mods_dir) {
     out_error.clear();
     const std::string key = fc::conflict::to_lower_ascii(trim_ascii(mod_id));
     if (!fc::state::is_valid_token(key)) {
@@ -685,7 +744,7 @@ bool remove_installed_mod(const fs::path&    mods_dir,
     }
     std::vector<std::string> current;
     bool explicit_list = false;
-    if (!read_enabled_mods(mods_dir, current, explicit_list, out_error)) return false;
+    if (!read_enabled_mods(mods_dir, current, explicit_list, out_error, moddata_root, default_mods_dir)) return false;
     std::set<std::string> enabled_set(current.begin(), current.end());
     const bool update_list = explicit_list && enabled_set.erase(key) > 0;
     std::vector<std::string> next(enabled_set.begin(), enabled_set.end());
@@ -694,7 +753,7 @@ bool remove_installed_mod(const fs::path&    mods_dir,
         out_error = "Cannot stage mod removal (GetLastError=" + std::to_string(GetLastError()) + ")";
         return false;
     }
-    if (update_list && !write_enabled_mods_atomic(mods_dir, next, out_error)) {
+    if (update_list && !write_enabled_mods_atomic(mods_dir, next, out_error, moddata_root, default_mods_dir)) {
         if (!MoveFileExW(backup.c_str(), target_dir.c_str(), MOVEFILE_WRITE_THROUGH))
             out_error += "; rollback failed, payload retained at " + wide_to_utf8(backup.wstring());
         return false;

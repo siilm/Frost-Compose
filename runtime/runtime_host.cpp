@@ -2,6 +2,7 @@
 #include "core/exit_intent.hpp"
 #include "core/datapack.hpp"
 
+#include "core/install_root.hpp"
 #include "core/json_mini.hpp"
 #include "core/log.hpp"
 #include "core/pattern_scanner.hpp"
@@ -1157,13 +1158,27 @@ FcResult RuntimeHost::resolve_declared_asset_path_abi(
 
     const std::string mod_key = to_lower_ascii(mod_id);
     const std::string asset_key = to_lower_ascii(asset_id);
+    std::lock_guard<std::mutex> asset_lock(asset_mu_);
+    const std::string cache_key = mod_key + "|" + asset_key;
     fc::assets::ExternalAssetDeclaration decl{};
     bool found_decl = false;
     std::filesystem::path assets_root;
+    std::filesystem::path data_root;
     std::string active_host_build;
     {
         std::lock_guard<std::mutex> lk(mods_mu_);
+        auto cit = verified_asset_paths_.find(cache_key);
+        if (cit != verified_asset_paths_.end()) {
+            const std::string& cached = cit->second;
+            if (out_len) *out_len = cached.size();
+            if (!out_path_utf8) return FC_OK;
+            if (out_cap <= cached.size()) return FC_ERR_BUFFER_TOO_SMALL;
+            std::memcpy(out_path_utf8, cached.data(), cached.size());
+            out_path_utf8[cached.size()] = '\0';
+            return FC_OK;
+        }
         assets_root = shared_assets_root_;
+        data_root = moddata_root_;
         auto it = manifest_records_.find(mod_key);
         if (it != manifest_records_.end()) {
             for (const auto& ea : it->second.external_assets) {
@@ -1179,16 +1194,24 @@ FcResult RuntimeHost::resolve_declared_asset_path_abi(
         std::lock_guard<std::mutex> lk(state_mu_);
         active_host_build = host_build_.empty() ? fc::conflict::kDefaultHostBuild : host_build_;
     }
-    if (!found_decl || asset_read_lease_ == INVALID_HANDLE_VALUE) {
+    if (!found_decl || !asset_read_lease_.active()) {
         return FC_ERR_NOT_FOUND;
     }
     std::string err;
     if (assets_root.empty() && !fc::assets::default_shared_assets_root(assets_root, err)) {
         return FC_ERR_IO;
     }
+    if (data_root.empty()) {
+        std::string derr;
+        fc::state::default_moddata_root(data_root, derr);
+    }
+    const std::filesystem::path verify_cache = data_root.empty()
+        ? std::filesystem::path{}
+        : fc::state::default_verification_cache_root(data_root);
 
-    const auto vr = fc::assets::verify_installed_asset(
-        assets_root, decl.asset_id, decl.sha256, decl.size, active_host_build, false);
+    fc::assets::VerifyAssetOptions verify{decl.size, active_host_build, false, verify_cache};
+    verify.lease = &asset_read_lease_;
+    const auto vr = fc::assets::verify_installed_asset(assets_root, decl.asset_id, decl.sha256, verify);
     if (vr.status == fc::assets::AssetVerifyStatus::Missing) {
         return FC_ERR_NOT_FOUND;
     }
@@ -1202,6 +1225,10 @@ FcResult RuntimeHost::resolve_declared_asset_path_abi(
     }
 
     const std::string utf8 = fc::pe::wide_to_utf8(vr.payload_path.wstring());
+    {
+        std::lock_guard<std::mutex> lk(mods_mu_);
+        verified_asset_paths_[cache_key] = utf8;
+    }
     if (out_len) *out_len = utf8.size();
     if (!out_path_utf8) return FC_OK;
     if (out_cap <= utf8.size()) return FC_ERR_BUFFER_TOO_SMALL;
@@ -1486,19 +1513,24 @@ void RuntimeHost::ensure_mod_resolution_plan() {
 void RuntimeHost::build_mod_resolution_plan() {
     std::error_code ec;
     const std::filesystem::path rt_dir(runtime_dir_);
+    const std::filesystem::path install_root = fc::install_root(rt_dir);
+    const std::filesystem::path default_mods_dir = install_root / L"mods";
+
     const std::wstring env_mods = get_env_wstr(L"FC_MODS_DIR");
-    std::filesystem::path mods_dir;
-    if (!env_mods.empty()) {
-        mods_dir = std::filesystem::path(env_mods);
-    } else {
-        mods_dir = rt_dir / L"mods";
-        if (!std::filesystem::exists(mods_dir, ec)) {
-            mods_dir = rt_dir / L".." / L"mods";
-        }
-    }
-    std::filesystem::path assets_root = get_env_wstr(L"FC_SHARED_ASSETS_DIR");
+    const std::filesystem::path mods_dir = env_mods.empty()
+        ? default_mods_dir
+        : std::filesystem::path(env_mods);
+
+    std::filesystem::path data_root = get_env_wstr(L"FC_MOD_DATA_DIR");
     std::string root_err;
-    if (assets_root.empty()) fc::assets::default_shared_assets_root(assets_root, root_err);
+    if (data_root.empty()) {
+        data_root = fc::state::default_moddata_root_for(install_root);
+    }
+
+    std::filesystem::path assets_root = get_env_wstr(L"FC_SHARED_ASSETS_DIR");
+    if (assets_root.empty()) {
+        assets_root = fc::assets::default_shared_assets_root_for(install_root);
+    }
 
     bool force_launch = false;
     wchar_t fl_buf[16]{};
@@ -1516,23 +1548,38 @@ void RuntimeHost::build_mod_resolution_plan() {
     }
     solve_opts.check_external_assets = true;
     solve_opts.shared_assets_root = assets_root;
+    solve_opts.moddata_root = data_root;
+    solve_opts.default_mods_dir = default_mods_dir;
+    solve_opts.verification_cache_root = fc::state::default_verification_cache_root(data_root);
 
-    if (!assets_root.empty() && std::filesystem::is_directory(assets_root, ec) &&
-        !(GetFileAttributesW(assets_root.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        asset_read_lease_ = CreateFileW((assets_root / L".maintenance.lock").c_str(), GENERIC_READ,
-                                        FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    std::string lease_err;
+    if (!assets_root.empty() && std::filesystem::is_directory(assets_root, ec)) {
+        asset_read_lease_.acquire(assets_root, lease_err);
     }
+    solve_opts.asset_lease = &asset_read_lease_;
+    const bool state_ready = fc::state::validate_state_dir_not_protected(data_root, {mods_dir, assets_root}, root_err)
+        && state_lease_.acquire(data_root, false, root_err);
     auto discovered = fc::audit::resolve_installed_mods(mods_dir, solve_opts);
+    if (!state_ready) {
+        discovered.resolution.diagnostics.push_back({conflict::Severity::Fatal, "state_unavailable", "", "", "", "blocked", root_err});
+    }
     const bool needs_assets = std::any_of(discovered.manifests.begin(), discovered.manifests.end(), [&](const auto& m) {
         return !m.external_assets.empty() && std::find(discovered.resolution.load_order.begin(),
             discovered.resolution.load_order.end(), m.id) != discovered.resolution.load_order.end();
     });
-    if (!needs_assets && asset_read_lease_ != INVALID_HANDLE_VALUE) {
-        CloseHandle(asset_read_lease_);
-        asset_read_lease_ = INVALID_HANDLE_VALUE;
-    } else if (needs_assets && asset_read_lease_ == INVALID_HANDLE_VALUE && std::filesystem::exists(assets_root, ec)) {
+    if (!needs_assets && asset_read_lease_.active()) {
+        asset_read_lease_.release();
+    } else if (needs_assets && !asset_read_lease_.active() && std::filesystem::exists(assets_root, ec)) {
         discovered.resolution.diagnostics.push_back({conflict::Severity::Fatal, "asset_store_busy", "", "", "", "blocked",
-                                                      "Cannot acquire shared asset read lease"});
+                                                      lease_err.empty() ? "Cannot acquire shared asset read lease" : lease_err});
+    } else if (needs_assets && asset_read_lease_.active()) {
+        // Only profile-required declarations have been verified. Others are resolved lazily.
+        for (const auto& mod : discovered.resolution.mods) {
+            for (const auto& [id, path] : mod.pinned_assets) {
+                verified_asset_paths_[to_lower_ascii(mod.id) + "|" + to_lower_ascii(id)] =
+                    fc::pe::wide_to_utf8(path.wstring());
+            }
+        }
     }
     auto& plan = discovered.resolution;
     auto& manifests = discovered.manifests;
@@ -3282,9 +3329,12 @@ bool RuntimeHost::shutdown_internal() {
         }
     }
 
-    if (asset_read_lease_ != INVALID_HANDLE_VALUE) {
-        CloseHandle(asset_read_lease_);
-        asset_read_lease_ = INVALID_HANDLE_VALUE;
+    {
+        std::lock_guard<std::mutex> asset_lock(asset_mu_);
+        std::lock_guard lock(mods_mu_);
+        asset_read_lease_.release();
+        state_lease_.release();
+        verified_asset_paths_.clear();
     }
     settings_service_.shutdown();
     asset_composer_.shutdown();

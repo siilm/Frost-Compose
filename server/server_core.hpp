@@ -81,11 +81,12 @@ bool is_path_same_or_inside(const std::filesystem::path& root, const std::filesy
 
 // Parses server.json into ServerConfig and resolves relative paths against base_dir.
 // Validates schema_version, required fields, security constraints (auth_token on non-loopback TCP),
-// and ensures log directory never resides inside game_assets_dir, datapack_dir, or mods_dir.
+// and ensures log directory never resides inside game_assets_dir, datapack_dir, mods_dir or shared_assets_dir. Explicit paths remain relative to base_dir.
 bool parse_server_config_json(std::string_view             json_text,
                               const std::filesystem::path& base_dir,
                               ServerConfig&                out_cfg,
-                              std::string&                 out_error);
+                              std::string&                 out_error,
+                              const std::filesystem::path& default_install_root = {});
 
 // Generates a ready-to-edit mod-agnostic example server.json.
 std::string format_example_server_config_json(std::string_view instance_id,

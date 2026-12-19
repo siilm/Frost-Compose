@@ -87,6 +87,7 @@ struct CompatWaiver {
 };
 
 struct ModManifest {
+    std::vector<std::string>                     startup_settings;
     int                                          schema_version = 1;
     std::string                                  id;
     std::string                                  name;
@@ -118,9 +119,14 @@ struct SolveOptions {
     std::string           runtime_profile = kDefaultRuntimeProfile;
     bool                  check_external_assets = false;
     std::filesystem::path shared_assets_root;
+    std::filesystem::path moddata_root;
+    std::filesystem::path default_mods_dir;
+    std::filesystem::path verification_cache_root;
+    fc::assets::AssetStoreReadLease* asset_lease = nullptr;
 };
 
 struct ResolvedModState {
+    std::vector<std::pair<std::string, std::filesystem::path>> pinned_assets;
     std::string              id;
     std::string              version;
     std::string              load_stage = "runtime";
@@ -149,6 +155,7 @@ struct Diagnostic {
 };
 
 struct ResolutionResult {
+    std::string                   network_slots; // Empty leaves process defaults intact.
     bool                          force_launched = false;
     std::string                   runtime_profile = kDefaultRuntimeProfile;
     std::vector<ResolvedModState> mods;

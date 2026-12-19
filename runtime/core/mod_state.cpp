@@ -83,7 +83,7 @@ bool ensure_directory_no_reparse(const fs::path& base, const std::vector<std::ws
         err = "base directory is empty";
         return false;
     }
-    if (has_reparse_point(base)) {
+    if (fc::has_link_component(base)) {
         err = "base directory cannot be a reparse point";
         return false;
     }
@@ -594,24 +594,189 @@ bool is_valid_token(std::string_view token) {
     return true;
 }
 
+bool StateLease::acquire(const fs::path& root, bool exclusive, std::string& error) {
+    release();
+    fs::path dir;
+    if (!ensure_directory_no_reparse(root, {L"@fc"}, true, dir, error)) return false;
+    const auto file = dir / L"state.lock";
+    HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, exclusive ? 0 : FILE_SHARE_READ, nullptr,
+                           OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE || has_reparse_point(file)) {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        error = "mods-data is busy or unavailable; stop all instances before maintenance";
+        return false;
+    }
+    handle_ = h;
+    return true;
+}
+
+void StateLease::release() noexcept {
+    if (handle_) CloseHandle(handle_);
+    handle_ = nullptr;
+}
+
 bool default_moddata_root(fs::path& out_root, std::string& out_error) {
-    // This code is linked into both the CLI and the runtime. The process EXE in the latter is the staged game.
-    static const wchar_t anchor = 0;
-    HMODULE module = nullptr;
+    fs::path root;
     out_root.clear();
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            &anchor, &module)) {
-        out_error = "cannot locate FC module for configuration";
+    if (!fc::resolve_install_root(root, out_error)) {
         return false;
     }
-    std::wstring path(32768, L'\0');
-    const DWORD n = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
-    if (n == 0 || n >= path.size()) {
-        out_error = "cannot resolve FC installation directory";
+    out_root = default_moddata_root_for(root);
+    return true;
+}
+
+fs::path default_moddata_root_for(const fs::path& install_root) {
+    return install_root / L"mods-data";
+}
+
+fs::path fc_state_dir(const fs::path& moddata_root) {
+    return moddata_root / L"@fc";
+}
+
+fs::path default_verification_cache_root(const fs::path& moddata_root) {
+    return fc_state_dir(moddata_root) / L"asset-verification";
+}
+
+bool resolve_enabled_mods_path(const fs::path& mods_dir,
+                               const fs::path& moddata_root,
+                               const fs::path& default_mods_dir,
+                               fs::path&       out_path,
+                               std::string&    out_error,
+                               bool            create_parent) {
+    out_path.clear();
+    out_error.clear();
+    if (moddata_root.empty()) {
+        out_error = "moddata root is empty";
         return false;
     }
-    path.resize(n);
-    out_root = fc::install_root(fs::path(path).parent_path()) / L"config";
+    const fs::path eff_default_mods = default_mods_dir.empty()
+        ? (moddata_root.parent_path() / L"mods")
+        : default_mods_dir;
+    const std::string mods_key = fc::normalize_path_key(mods_dir);
+    const std::string def_key = fc::normalize_path_key(eff_default_mods);
+    if (mods_key.empty()) {
+        out_error = "mods directory is empty";
+        return false;
+    }
+
+    const bool is_default = (!def_key.empty() && mods_key == def_key);
+    std::vector<std::wstring> parts;
+    parts.push_back(L"@fc");
+    if (!is_default) {
+        parts.push_back(L"selections");
+    }
+
+    fs::path parent_dir;
+    if (!ensure_directory_no_reparse(moddata_root, parts, create_parent, parent_dir, out_error)) {
+        return false;
+    }
+
+    if (is_default) {
+        out_path = parent_dir / L"enabled_mods.json";
+    } else {
+        uint8_t digest[32]{};
+        std::string hex;
+        if (!fc::audit::sha256_buffer(reinterpret_cast<const uint8_t*>(mods_key.data()),
+                                      mods_key.size(), digest, hex)) {
+            out_error = "failed hashing explicit mods_dir key";
+            return false;
+        }
+        out_path = parent_dir / utf8_to_wide(hex.substr(0, 32) + ".json");
+    }
+    if (has_reparse_point(out_path)) {
+        out_error = "enabled_mods selection file cannot be a reparse point";
+        out_path.clear();
+        return false;
+    }
+    return true;
+}
+
+bool validate_state_dir_not_protected(const fs::path&              candidate_dir,
+                                      const std::vector<fs::path>& protected_dirs,
+                                      std::string&                 out_error) {
+    out_error.clear();
+    if (candidate_dir.empty()) {
+        out_error = "state directory is empty";
+        return false;
+    }
+    if (fc::has_link_component(candidate_dir)) {
+        out_error = "state directory cannot be a reparse point";
+        return false;
+    }
+    for (const auto& prot : protected_dirs) {
+        if (prot.empty()) continue;
+        if (fc::paths_overlap(candidate_dir, prot)) {
+            out_error = "state directory overlaps a protected read-only tree";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool reset_mod_user_state(const fs::path& moddata_root,
+                          std::string_view mod_id,
+                          std::string&     out_error) {
+    out_error.clear();
+    fs::path target_dir;
+    if (!resolve_mod_data_dir(moddata_root, mod_id, ModDataKind::Root, "", target_dir, out_error, false)) {
+        return false;
+    }
+    std::error_code ec;
+    if (!fs::exists(target_dir, ec)) {
+        if (has_reparse_point(target_dir)) {
+            out_error = "refusing to reset reparse point mod state directory";
+            return false;
+        }
+        return true;
+    }
+    if (has_reparse_point(target_dir) || !fs::is_directory(target_dir, ec)) {
+        out_error = "mod state path is invalid or a reparse point";
+        return false;
+    }
+    StateLease lease;
+    if (!lease.acquire(moddata_root, true, out_error)) return false;
+    // Validate the whole tree before the first deletion.
+    std::vector<fs::path> files;
+    std::vector<fs::path> dirs;
+    std::vector<fs::path> stack{target_dir};
+    while (!stack.empty()) {
+        const fs::path cur = stack.back();
+        stack.pop_back();
+        if (has_reparse_point(cur)) {
+            out_error = "refusing to traverse reparse point during mod state reset";
+            return false;
+        }
+        dirs.push_back(cur);
+        for (const auto& ent : fs::directory_iterator(cur, ec)) {
+            if (ec) {
+                out_error = "failed enumerating mod state directory: " + ec.message();
+                return false;
+            }
+            if (has_reparse_point(ent.path())) {
+                out_error = "refusing to delete reparse point inside mod state directory";
+                return false;
+            }
+            if (ent.is_directory(ec)) {
+                stack.push_back(ent.path());
+            } else {
+                files.push_back(ent.path());
+            }
+        }
+    }
+    for (const auto& file : files) {
+        if (!fs::remove(file, ec) && ec) {
+            out_error = "failed removing mod state file: " + ec.message();
+            return false;
+        }
+    }
+    for (auto it = dirs.rbegin(); it != dirs.rend(); ++it) {
+        SetFileAttributesW(it->c_str(), FILE_ATTRIBUTE_NORMAL);
+        fs::remove(*it, ec);
+        if (ec) {
+            out_error = "failed removing mod state directory: " + ec.message();
+            return false;
+        }
+    }
     return true;
 }
 

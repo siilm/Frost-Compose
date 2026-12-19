@@ -47,7 +47,7 @@ public sealed class ModConfigSaveOutcome
 }
 
 /// <summary>
-/// Externalized writable per-mod state manager (&lt;launcher&gt;/config/&lt;id&gt;/).
+/// Externalized writable per-mod state manager (&lt;launcher&gt;/mods-data/&lt;id&gt;/).
 /// Mirrors runtime/core/mod_state.cpp verbatim for canonical JSON merging, GameplayConfigHash,
 /// atomic replacement, concurrent revision conflict detection, and read-only payload protection.
 /// </summary>
@@ -57,7 +57,194 @@ public static class ModStateService
     private static readonly Regex DosReservedRegex = new(@"\A(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\z", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public static string DefaultModDataRoot =>
-        Path.Combine(LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory), "config");
+        DefaultModDataRootFor(LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory));
+
+    public static string DefaultModDataRootFor(string installRoot) =>
+        Path.Combine(Path.TrimEndingDirectorySeparator(Path.GetFullPath(installRoot)), "mods-data");
+
+    public static string FcStateDir(string modDataRoot) =>
+        Path.Combine(modDataRoot, "@fc");
+
+    public static string DefaultVerificationCacheRoot(string modDataRoot) =>
+        Path.Combine(FcStateDir(modDataRoot), "asset-verification");
+
+    public static string NormalizePathKey(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "";
+        try
+        {
+            string absolute = Path.GetFullPath(path.Trim());
+            string full = Path.GetPathRoot(absolute)!;
+            foreach (var part in absolute[full.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+            {
+                full = Path.Combine(full, part);
+                if (!HasReparsePoint(full)) continue;
+                FileSystemInfo entry = Directory.Exists(full) ? new DirectoryInfo(full) : new FileInfo(full);
+                full = entry.ResolveLinkTarget(true)?.FullName ?? throw new IOException("无法解析链接");
+            }
+            // Match the native key byte-for-byte, including non-ASCII path components.
+            string norm = string.Concat(full.Replace('\\', '/').Select(c => c is >= 'A' and <= 'Z' ? char.ToLowerInvariant(c) : c));
+            while (norm.Length > 1 && norm.EndsWith('/'))
+            {
+                if (norm.Length == 3 && norm[1] == ':') break;
+                norm = norm[..^1];
+            }
+            return norm;
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    public static bool PathsOverlap(string a, string b)
+    {
+        string ka = NormalizePathKey(a);
+        string kb = NormalizePathKey(b);
+        if (string.IsNullOrEmpty(ka) || string.IsNullOrEmpty(kb)) return false;
+        if (ka == kb) return true;
+        static bool IsInside(string parent, string child) =>
+            child.Length > parent.Length &&
+            child.StartsWith(parent, StringComparison.Ordinal) &&
+            (parent.EndsWith('/') || child[parent.Length] == '/');
+        return IsInside(ka, kb) || IsInside(kb, ka);
+    }
+
+    public static bool ValidateStateDirNotProtected(string candidateDir, IEnumerable<string> protectedDirs, out string error)
+    {
+        error = "";
+        if (string.IsNullOrWhiteSpace(candidateDir))
+        {
+            error = "state directory is empty";
+            return false;
+        }
+        if (HasLinkedAncestor(candidateDir) || string.IsNullOrEmpty(NormalizePathKey(candidateDir)))
+        {
+            error = "state directory cannot be a reparse point";
+            return false;
+        }
+        foreach (string prot in protectedDirs)
+        {
+            if (string.IsNullOrWhiteSpace(prot)) continue;
+            if (PathsOverlap(candidateDir, prot))
+            {
+                error = "state directory overlaps a protected read-only tree";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static bool TryResolveEnabledModsPath(
+        string modsDir,
+        string modDataRoot,
+        string? defaultModsDir,
+        out string resolvedPath,
+        out string error,
+        bool createParent = false)
+    {
+        resolvedPath = "";
+        error = "";
+        if (string.IsNullOrWhiteSpace(modDataRoot) || HasLinkedAncestor(modDataRoot))
+        {
+            error = "base moddata root is invalid or a reparse point";
+            return false;
+        }
+        string modsKey = NormalizePathKey(modsDir);
+        if (string.IsNullOrEmpty(modsKey))
+        {
+            error = "mods directory is empty";
+            return false;
+        }
+        string effDefault = string.IsNullOrWhiteSpace(defaultModsDir)
+            ? Path.Combine(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(modDataRoot))) ?? modDataRoot, "mods")
+            : defaultModsDir;
+        string defKey = NormalizePathKey(effDefault);
+        bool isDefault = !string.IsNullOrEmpty(defKey) && modsKey == defKey;
+
+        try
+        {
+            string cur = Path.GetFullPath(modDataRoot);
+            if (createParent)
+            {
+                if (!Directory.Exists(cur)) Directory.CreateDirectory(cur);
+                if (HasReparsePoint(cur) || !Directory.Exists(cur))
+                {
+                    error = "moddata root is not a valid writable directory";
+                    return false;
+                }
+            }
+            string fcDir = Path.Combine(cur, "@fc");
+            if (HasReparsePoint(fcDir))
+            {
+                error = "@fc state directory cannot be a reparse point";
+                return false;
+            }
+            if (createParent)
+            {
+                if (!Directory.Exists(fcDir)) Directory.CreateDirectory(fcDir);
+                if (HasReparsePoint(fcDir) || !Directory.Exists(fcDir))
+                {
+                    error = "@fc state directory is not a valid directory";
+                    return false;
+                }
+            }
+
+            string target;
+            if (isDefault)
+            {
+                target = Path.Combine(fcDir, "enabled_mods.json");
+            }
+            else
+            {
+                string selDir = Path.Combine(fcDir, "selections");
+                if (HasReparsePoint(selDir))
+                {
+                    error = "selections directory cannot be a reparse point";
+                    return false;
+                }
+                if (createParent)
+                {
+                    if (!Directory.Exists(selDir)) Directory.CreateDirectory(selDir);
+                    if (HasReparsePoint(selDir) || !Directory.Exists(selDir))
+                    {
+                        error = "selections directory is not a valid directory";
+                        return false;
+                    }
+                }
+                string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(modsKey))).ToLowerInvariant()[..32];
+                target = Path.Combine(selDir, $"{hash}.json");
+            }
+
+            if (HasReparsePoint(target))
+            {
+                error = "enabled_mods selection file cannot be a reparse point";
+                return false;
+            }
+            resolvedPath = target;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"failed to resolve enabled_mods path: {ex.Message}";
+            return false;
+        }
+    }
+
+    internal static bool HasLinkedAncestor(string path)
+    {
+        for (string? p = Path.GetFullPath(path); p != null; p = Path.GetDirectoryName(p))
+            if (HasReparsePoint(p)) return true;
+        return false;
+    }
+
+    internal static FileStream AcquireStateLease(string root)
+    {
+        var path = Path.Combine(FcStateDir(root), "state.lock");
+        if (HasLinkedAncestor(path)) throw new IOException("模组数据路径包含链接");
+        Directory.CreateDirectory(FcStateDir(root));
+        return new FileStream(path, FileMode.OpenOrCreate, FileAccess.Read, FileShare.Read);
+    }
 
     public static bool IsValidToken(string? token)
     {
@@ -99,7 +286,7 @@ public static class ModStateService
             error = "invalid mod_id for externalized state directory";
             return false;
         }
-        if (string.IsNullOrWhiteSpace(modDataRoot) || HasReparsePoint(modDataRoot))
+        if (string.IsNullOrWhiteSpace(modDataRoot) || HasLinkedAncestor(modDataRoot))
         {
             error = "base mod configuration root is invalid or a reparse point";
             return false;
@@ -656,6 +843,8 @@ public static class ModStateService
         FileStream? lockStream = null;
         try
         {
+            using var stateLease = AcquireStateLease(modDataRoot);
+            if (HasReparsePoint(lockPath)) throw new IOException("配置锁文件无效");
             long deadline = Environment.TickCount64 + 2000;
             while (true)
             {

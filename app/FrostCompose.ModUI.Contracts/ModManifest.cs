@@ -23,6 +23,9 @@ public sealed class ModManifestDto
     /// <summary>v4 Supported runtime profiles ("standard", "server"). Defaults to ["standard"] when omitted.</summary>
     [JsonPropertyName("runtime_profiles")] public List<string>? RuntimeProfiles { get; set; }
 
+    /// <summary>Audited BF1 process requirements shared by all participating peers.</summary>
+    [JsonPropertyName("startup_settings")] public List<string> StartupSettings { get; set; } = [];
+
     [JsonPropertyName("runtime_dll")] public string RuntimeDll { get; set; } = "";
     [JsonPropertyName("load_stage")] public string LoadStage { get; set; } = "runtime";
     [JsonPropertyName("priority")] public int Priority { get; set; }
@@ -37,7 +40,7 @@ public sealed class ModManifestDto
     /// <summary>Unified Package Payload 3: Optional Frost Compose native asset overlay entries.</summary>
     [JsonPropertyName("assets")] public List<AssetEntryDto>? Assets { get; set; }
 
-    /// <summary>v4 Independent external asset (.fcasset) declarations stored under shared_assets/.</summary>
+    /// <summary>v4 Independent external asset (.fcasset) declarations installed in the configured read-only store (default &lt;launcher&gt;/shared_assets/).</summary>
     [JsonPropertyName("external_assets")] public List<ExternalAssetDeclarationDto>? ExternalAssets { get; set; }
 
     /// <summary>Conflict Contract: Semantic capability claims (observe / layer / lease / replace).</summary>

@@ -9,6 +9,8 @@ datapacks-v3/
 datapacks-v3-dev/
 backups/
 /config/
+/mods-data/
+/shared_assets/
 state/
 *.o
 *.obj
@@ -32,6 +34,7 @@ docs/*
 !docs/architecture.md
 !docs/dev/
 !docs/mod-authoring-guide.md
+!docs/portable-state.md
 !docs/reverse-engineering-notes.md
 
 # External/local mods live outside core framework git tracking

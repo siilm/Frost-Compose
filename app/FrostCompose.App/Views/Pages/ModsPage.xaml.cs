@@ -16,6 +16,29 @@ public partial class ModsPage : UserControl
 
     private MainViewModel? Vm => DataContext as MainViewModel;
 
+    private void DataMenu_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { ContextMenu: { } menu } button)
+        {
+            menu.PlacementTarget = button;
+            menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+            menu.IsOpen = true;
+        }
+    }
+
+    private async void DataAction_Click(object sender, RoutedEventArgs e)
+    {
+        if (Vm is null || sender is not MenuItem { Tag: string action }) return;
+        if (action == "open") Vm.OpenModsFolderCommand.Execute(null);
+        else await Vm.ManageStateAsync(action);
+    }
+
+    private async void ResetData_Click(object sender, RoutedEventArgs e)
+    {
+        if (Vm != null && sender is FrameworkElement { DataContext: ModPackageItem mod })
+            await Vm.ManageStateAsync("reset", mod.Id);
+    }
+
     private async void InstallMod_Click(object sender, RoutedEventArgs e)
     {
         if (Vm is null) return;

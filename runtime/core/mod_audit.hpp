@@ -59,9 +59,9 @@ ModAuditResult audit_mod_manifest(const fc::conflict::ModManifest& mod);
 // Deterministic SHA-256 package fingerprint + effective GameplayConfigHash + SharedAssetsHash:
 // - PackageHash covers immutable payloads: mod.json, defaults/*, runtime/*, rules/*, assets/*, ui/*
 //   plus any explicitly referenced runtime_dll / rules[] / assets[].path / read-only config_file inside mod_dir.
-// - Excludes *.pdb, *.log, *.tmp and NEVER includes writable config/<id>/ state.
+// - Excludes *.pdb, *.log, *.tmp and NEVER includes writable mods-data/<id>/ state.
 // - GameplayConfigHash (when network.sync_config == true) hashes canonicalized effective synchronized
-//   fields merged from read-only defaults and externalized config/<id>/config.json.
+//   fields merged from read-only defaults and externalized mods-data/<id>/config.json.
 // - SharedAssetsHash hashes declared external_assets with sync_policy == "shared".
 bool compute_mod_fingerprint(const std::wstring&              mod_dir,
                              const fc::conflict::ModManifest& mod,

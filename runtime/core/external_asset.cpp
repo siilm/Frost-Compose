@@ -1,4 +1,6 @@
 #include "core/external_asset.hpp"
+#include "core/conflict_solver.hpp"
+#include "core/install_root.hpp"
 #include "core/json_mini.hpp"
 #include "core/mod_audit.hpp"
 #include "core/mod_state.hpp"
@@ -43,6 +45,11 @@ std::string trim_ascii(std::string_view s) {
     size_t e = s.size();
     while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
     return std::string(s.substr(b, e - b));
+}
+
+std::string filename_utf8(const fs::path& path) {
+    const auto bytes = path.filename().u8string();
+    return {bytes.begin(), bytes.end()};
 }
 
 std::wstring utf8_to_wide(std::string_view s) {
@@ -377,7 +384,8 @@ FileIdentitySnapshot capture_file_identity(const fs::path& file_path) {
 }
 
 struct TrustRecord {
-    int         schema_version = 1;
+    int         schema_version = 2;
+    std::string store_key;
     std::string asset_id;
     std::string version;
     std::string target_host_build;
@@ -394,7 +402,8 @@ struct TrustRecord {
 
 std::string compute_trust_record_digest(const TrustRecord& r) {
     std::ostringstream os;
-    os << "fcasset-trust-v1|"
+    os << "fcasset-trust-v2|"
+       << r.store_key << '|'
        << r.asset_id << '|' << r.version << '|' << r.target_host_build << '|'
        << r.payload_file << '|' << r.size << '|' << r.sha256 << '|'
        << r.volume_serial << '|' << r.file_id_hex << '|' << r.last_write_ft << '|'
@@ -408,7 +417,8 @@ std::string compute_trust_record_digest(const TrustRecord& r) {
 
 std::string serialize_trust_record(const TrustRecord& r) {
     std::ostringstream os;
-    os << "{\"schema_version\":1"
+    os << "{\"schema_version\":2"
+       << ",\"store_key\":\"" << fc::json::escape(r.store_key) << "\""
        << ",\"asset_id\":\"" << fc::json::escape(r.asset_id) << "\""
        << ",\"version\":\"" << fc::json::escape(r.version) << "\""
        << ",\"target_host_build\":\"" << fc::json::escape(r.target_host_build) << "\""
@@ -449,7 +459,7 @@ bool parse_i64_str(std::string_view s, int64_t& out) {
 }
 
 bool read_trust_record(const fs::path& trust_path, TrustRecord& out) {
-    if (has_reparse_point(trust_path)) return false;
+    if (trust_path.empty() || has_reparse_point(trust_path)) return false;
     std::ifstream ifs(trust_path, std::ios::binary);
     if (!ifs.is_open()) return false;
     std::ostringstream ss;
@@ -458,8 +468,9 @@ bool read_trust_record(const fs::path& trust_path, TrustRecord& out) {
     if (raw.empty() || raw.size() > 64u * 1024u) return false;
 
     double sv = 0.0;
-    if (!fc::json::extract_double_param(raw, "schema_version", sv) || static_cast<int>(sv) != 1) return false;
-    out.schema_version = 1;
+    if (!fc::json::extract_double_param(raw, "schema_version", sv) || static_cast<int>(sv) != 2) return false;
+    out.schema_version = 2;
+    if (!fc::json::extract_string_param(raw, "store_key", out.store_key) || out.store_key.empty()) return false;
     if (!fc::json::extract_string_param(raw, "asset_id", out.asset_id)) return false;
     if (!fc::json::extract_string_param(raw, "version", out.version)) return false;
     if (!fc::json::extract_string_param(raw, "target_host_build", out.target_host_build)) return false;
@@ -475,6 +486,7 @@ bool read_trust_record(const fs::path& trust_path, TrustRecord& out) {
     if (!fc::json::extract_string_param(raw, "usn", usn_s) || !parse_i64_str(usn_s, out.usn)) return false;
     if (!fc::json::extract_string_param(raw, "record_sha256", out.record_sha256)) return false;
 
+    out.store_key = to_lower_ascii(out.store_key);
     out.asset_id = to_lower_ascii(out.asset_id);
     out.sha256 = to_lower_ascii(out.sha256);
     out.record_sha256 = to_lower_ascii(out.record_sha256);
@@ -482,6 +494,7 @@ bool read_trust_record(const fs::path& trust_path, TrustRecord& out) {
 }
 
 bool write_small_file_atomic(const fs::path& target, std::string_view content) {
+    if (has_reparse_point(target) || has_reparse_point(target.parent_path())) return false;
     static std::atomic<uint64_t> s_tmp_seq{1};
     const fs::path tmp = target.parent_path() / (target.filename().wstring() + L".tmp." +
                                                  std::to_wstring(GetCurrentProcessId()) + L"." +
@@ -503,12 +516,60 @@ bool write_small_file_atomic(const fs::path& target, std::string_view content) {
     return true;
 }
 
-bool write_trust_record_for_payload(const fs::path& dir, const ExternalAssetManifest& manifest) {
-    const fs::path payload_path = dir / utf8_to_wide(manifest.payload_file);
+fs::path resolve_effective_cache_root(const fs::path& explicit_cache_root) {
+    if (!explicit_cache_root.empty()) {
+        return explicit_cache_root;
+    }
+    fs::path moddata_root;
+    std::string err;
+    if (fc::state::default_moddata_root(moddata_root, err) && !moddata_root.empty()) {
+        return fc::state::default_verification_cache_root(moddata_root);
+    }
+    return {};
+}
+
+bool ensure_cache_parent_no_reparse(const fs::path& cache_root,
+                                    const std::string& store_key,
+                                    const std::string& asset_id,
+                                    fs::path& out_parent) {
+    if (cache_root.empty() || store_key.empty() || !is_valid_asset_token(asset_id)) return false;
+    if (fc::has_link_component(cache_root)) return false;
+    std::error_code ec;
+    fs::create_directories(cache_root, ec);
+    if (ec || has_reparse_point(cache_root) || !fs::is_directory(cache_root, ec)) return false;
+
+    const fs::path store_dir = cache_root / utf8_to_wide(store_key);
+    if (has_reparse_point(store_dir)) return false;
+    fs::create_directory(store_dir, ec);
+    if (!fs::is_directory(store_dir, ec) || has_reparse_point(store_dir)) return false;
+
+    const fs::path asset_dir = store_dir / utf8_to_wide(asset_id);
+    if (has_reparse_point(asset_dir)) return false;
+    fs::create_directory(asset_dir, ec);
+    if (!fs::is_directory(asset_dir, ec) || has_reparse_point(asset_dir)) return false;
+
+    out_parent = asset_dir;
+    return true;
+}
+
+bool write_trust_record_out_of_tree(const fs::path&              cache_root,
+                                    const fs::path&              shared_assets_root,
+                                    const fs::path&              ver_dir,
+                                    const ExternalAssetManifest& manifest) {
+    if (fc::paths_overlap(cache_root, shared_assets_root)) return false;
+    const fs::path payload_path = ver_dir / utf8_to_wide(manifest.payload_file);
     const FileIdentitySnapshot id = capture_file_identity(payload_path);
     if (!id.ok || id.file_size != manifest.size) return false;
 
+    const std::string store_key = compute_store_identity_key(shared_assets_root);
+    fs::path cache_parent;
+    if (!ensure_cache_parent_no_reparse(cache_root, store_key, manifest.asset_id, cache_parent)) {
+        return false;
+    }
+
     TrustRecord tr{};
+    tr.schema_version = 2;
+    tr.store_key = store_key;
     tr.asset_id = manifest.asset_id;
     tr.version = manifest.version;
     tr.target_host_build = manifest.target_host_build;
@@ -521,7 +582,168 @@ bool write_trust_record_for_payload(const fs::path& dir, const ExternalAssetMani
     tr.usn_available = id.usn_available;
     tr.usn = id.usn;
     tr.record_sha256 = compute_trust_record_digest(tr);
-    return write_small_file_atomic(dir / L".fcasset_trust.json", serialize_trust_record(tr));
+    return write_small_file_atomic(cache_parent / utf8_to_wide(manifest.sha256 + ".json"),
+                                   serialize_trust_record(tr));
+}
+
+class StoreMaintenanceLock {
+public:
+    StoreMaintenanceLock() = default;
+    ~StoreMaintenanceLock() { release(); }
+    StoreMaintenanceLock(const StoreMaintenanceLock&) = delete;
+    StoreMaintenanceLock& operator=(const StoreMaintenanceLock&) = delete;
+
+    bool acquire(const fs::path& shared_assets_root, std::string& out_error) {
+        release();
+        std::error_code ec;
+        fs::create_directories(shared_assets_root, ec);
+        if (ec || has_reparse_point(shared_assets_root)) {
+            out_error = "External asset store root is linked or unavailable";
+            return false;
+        }
+        const std::string store_key = compute_store_identity_key(shared_assets_root);
+        const std::wstring mtx_name = L"Local\\FC_AssetStoreMaint_" + utf8_to_wide(store_key);
+        mutex_ = CreateMutexW(nullptr, FALSE, mtx_name.c_str());
+        if (!mutex_) {
+            out_error = "Cannot create external asset store maintenance mutex";
+            return false;
+        }
+        const DWORD wr = WaitForSingleObject(mutex_, 0);
+        if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) {
+            CloseHandle(mutex_);
+            mutex_ = nullptr;
+            out_error = "External asset store busy";
+            return false;
+        }
+        mutex_owned_ = true;
+
+        const fs::path lock_path = shared_assets_root / L".maintenance.lock";
+        if (has_reparse_point(lock_path)) {
+            release();
+            out_error = "External asset store maintenance lock is a reparse point";
+            return false;
+        }
+        file_ = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                            OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (file_ == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(file_, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+            info.nNumberOfLinks != 1) {
+            release();
+            out_error = "External asset store busy, linked or unavailable";
+            return false;
+        }
+        return true;
+    }
+
+    void release() noexcept {
+        if (file_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(file_);
+            file_ = INVALID_HANDLE_VALUE;
+        }
+        if (mutex_) {
+            if (mutex_owned_) ReleaseMutex(mutex_);
+            CloseHandle(mutex_);
+            mutex_ = nullptr;
+            mutex_owned_ = false;
+        }
+    }
+
+private:
+    HANDLE mutex_ = nullptr;
+    bool   mutex_owned_ = false;
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+};
+
+bool read_store_consumers(const fs::path& shared_assets_root, std::vector<fs::path>& out_dirs, bool& out_corrupt) {
+    out_dirs.clear();
+    out_corrupt = false;
+    const fs::path reg_path = shared_assets_root / L".store_consumers.json";
+    std::error_code ec;
+    if (!fs::exists(reg_path, ec)) return true;
+    if (has_reparse_point(reg_path) || !fs::is_regular_file(reg_path, ec)) {
+        out_corrupt = true;
+        return false;
+    }
+    std::ifstream ifs(reg_path, std::ios::binary);
+    if (!ifs.is_open()) {
+        out_corrupt = true;
+        return false;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string raw = ss.str();
+    size_t i = 0;
+    fc::json::detail::skip_ws(raw, i);
+    if (i >= raw.size() || raw[i++] != '[') {
+        out_corrupt = true;
+        return false;
+    }
+    fc::json::detail::skip_ws(raw, i);
+    while (i < raw.size() && raw[i] != ']') {
+        std::string item;
+        if (!fc::json::detail::parse_string(raw, i, item)) {
+            out_corrupt = true;
+            return false;
+        }
+        if (!item.empty()) {
+            out_dirs.push_back(fs::path(utf8_to_wide(item)));
+        }
+        fc::json::detail::skip_ws(raw, i);
+        if (i < raw.size() && raw[i] == ',') {
+            ++i;
+            fc::json::detail::skip_ws(raw, i);
+        } else {
+            break;
+        }
+    }
+    if (i >= raw.size() || raw[i++] != ']') {
+        out_corrupt = true;
+        return false;
+    }
+    fc::json::detail::skip_ws(raw, i);
+    if (i != raw.size()) {
+        out_corrupt = true;
+        return false;
+    }
+    return true;
+}
+
+void register_store_consumer_locked(const fs::path& shared_assets_root, const fs::path& consumer_mods_dir) {
+    if (consumer_mods_dir.empty() || has_reparse_point(consumer_mods_dir)) return;
+    std::vector<fs::path> existing;
+    bool corrupt = false;
+    if (!read_store_consumers(shared_assets_root, existing, corrupt) || corrupt) {
+        return; // Never overwrite a corrupt consumer registry silently.
+    }
+    std::map<std::string, std::string> by_key;
+    auto add_entry = [&](const fs::path& p) {
+        const std::string key = fc::normalize_path_key(p);
+        if (key.empty()) return;
+        std::error_code ec;
+        fs::path norm = fs::weakly_canonical(p, ec);
+        if (ec) norm = fs::absolute(p, ec);
+        const std::wstring w = norm.wstring();
+        const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                          nullptr, 0, nullptr, nullptr);
+        if (n <= 0) return;
+        std::string u8(static_cast<size_t>(n), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), u8.data(), n, nullptr, nullptr);
+        by_key[key] = std::move(u8);
+    };
+    for (const auto& p : existing) add_entry(p);
+    add_entry(consumer_mods_dir);
+
+    std::ostringstream os;
+    os << "[";
+    bool first = true;
+    for (const auto& kv : by_key) {
+        if (!first) os << ",";
+        first = false;
+        os << fc::json::quote(kv.second);
+    }
+    os << "]\n";
+    write_small_file_atomic(shared_assets_root / L".store_consumers.json", os.str());
 }
 
 bool hash_file_streaming(const fs::path& file_path,
@@ -794,7 +1016,157 @@ bool is_valid_sync_policy(std::string_view policy) {
     return p == "shared" || p == "host_only" || p == "local_only";
 }
 
+AssetStoreReadLease::~AssetStoreReadLease() {
+    release();
+}
+
+AssetStoreReadLease::AssetStoreReadLease(AssetStoreReadLease&& other) noexcept
+    : active_(other.active_),
+      lock_handle_(other.lock_handle_),
+      pinned_handles_(std::move(other.pinned_handles_)) {
+    other.active_ = false;
+    other.lock_handle_ = nullptr;
+    other.pinned_handles_.clear();
+}
+
+AssetStoreReadLease& AssetStoreReadLease::operator=(AssetStoreReadLease&& other) noexcept {
+    if (this != &other) {
+        release();
+        active_ = other.active_;
+        lock_handle_ = other.lock_handle_;
+        pinned_handles_ = std::move(other.pinned_handles_);
+        other.active_ = false;
+        other.lock_handle_ = nullptr;
+        other.pinned_handles_.clear();
+    }
+    return *this;
+}
+
+bool AssetStoreReadLease::acquire(const fs::path& shared_assets_root, std::string& out_error) {
+    release();
+    out_error.clear();
+    std::error_code ec;
+    if (shared_assets_root.empty() || has_reparse_point(shared_assets_root) ||
+        !fs::is_directory(shared_assets_root, ec)) {
+        out_error = "shared_assets store is missing, linked or invalid";
+        return false;
+    }
+
+    // Check cross-install maintenance mutex without creating any file in shared_assets_root.
+    const std::string store_key = compute_store_identity_key(shared_assets_root);
+    const std::wstring mtx_name = L"Local\\FC_AssetStoreMaint_" + utf8_to_wide(store_key);
+    HANDLE hMtx = OpenMutexW(SYNCHRONIZE, FALSE, mtx_name.c_str());
+    if (hMtx) {
+        const DWORD wr = WaitForSingleObject(hMtx, 0);
+        if (wr == WAIT_TIMEOUT) {
+            CloseHandle(hMtx);
+            out_error = "External asset store maintenance in progress";
+            return false;
+        }
+        if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED) {
+            ReleaseMutex(hMtx);
+        }
+        CloseHandle(hMtx);
+    }
+
+    // Open existing .maintenance.lock read-only (NEVER create it during runtime so read-only stores work!).
+    const fs::path lock_path = shared_assets_root / L".maintenance.lock";
+    if (has_reparse_point(lock_path)) {
+        out_error = "External asset store maintenance lock is a reparse point";
+        return false;
+    }
+    HANDLE h = CreateFileW(lock_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND) {
+            // Read-only / manually populated store without .maintenance.lock; active assets will be pinned directly.
+            active_ = true;
+            return true;
+        }
+        if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) {
+            out_error = "External asset store busy";
+            return false;
+        }
+        out_error = "Cannot acquire shared asset read lease (err=" + std::to_string(err) + ")";
+        return false;
+    }
+
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+        info.nNumberOfLinks != 1) {
+        CloseHandle(h);
+        out_error = "External asset store maintenance lock is invalid";
+        return false;
+    }
+    lock_handle_ = h;
+    active_ = true;
+    return true;
+}
+
+bool AssetStoreReadLease::pin_asset_files(const fs::path& installed_dir,
+                                          const fs::path& payload_path,
+                                          std::string&    out_error) {
+    out_error.clear();
+    if (!active_) {
+        out_error = "Asset store read lease is not active";
+        return false;
+    }
+    auto pin_one = [&](const fs::path& p) -> bool {
+        if (p.empty() || has_reparse_point(p)) {
+            out_error = "Cannot pin missing or linked external asset file";
+            return false;
+        }
+        // Share read ONLY (no write, no delete) so concurrent GC/repair cannot remove or overwrite active files.
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            out_error = "Cannot pin active external asset file (err=" + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        pinned_handles_.push_back(h);
+        return true;
+    };
+    if (!pin_one(installed_dir / L"asset.json")) return false;
+    if (!pin_one(payload_path)) {
+        CloseHandle(pinned_handles_.back());
+        pinned_handles_.pop_back();
+        return false;
+    }
+    return true;
+}
+
+void AssetStoreReadLease::release() noexcept {
+    for (void* h : pinned_handles_) {
+        if (h && h != INVALID_HANDLE_VALUE) {
+            CloseHandle(static_cast<HANDLE>(h));
+        }
+    }
+    pinned_handles_.clear();
+    if (lock_handle_ && lock_handle_ != INVALID_HANDLE_VALUE) {
+        CloseHandle(static_cast<HANDLE>(lock_handle_));
+        lock_handle_ = nullptr;
+    }
+    active_ = false;
+}
+
 bool default_shared_assets_root(fs::path& out_root, std::string& out_error) {
+    fs::path root;
+    out_root.clear();
+    if (!fc::resolve_install_root(root, out_error)) {
+        return false;
+    }
+    out_root = default_shared_assets_root_for(root);
+    return true;
+}
+
+fs::path default_shared_assets_root_for(const fs::path& install_root) {
+    return install_root / L"shared_assets";
+}
+
+bool legacy_localappdata_shared_assets_root(fs::path& out_root, std::string& out_error) {
+    out_root.clear();
     PWSTR known = nullptr;
     const HRESULT hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &known);
     if (FAILED(hr) || !known || !*known) {
@@ -806,6 +1178,31 @@ bool default_shared_assets_root(fs::path& out_root, std::string& out_error) {
     CoTaskMemFree(known);
     out_root = base / L"FrostCompose" / L"shared_assets";
     return true;
+}
+
+std::string compute_store_identity_key(const fs::path& shared_assets_root) {
+    const std::string key = fc::normalize_path_key(shared_assets_root);
+    uint8_t digest[32]{};
+    std::string hex;
+    if (!fc::audit::sha256_buffer(reinterpret_cast<const uint8_t*>(key.data()), key.size(), digest, hex)) {
+        return {};
+    }
+    return hex.substr(0, 32);
+}
+
+fs::path resolve_verification_record_path(const fs::path& verification_cache_root,
+                                          const fs::path& shared_assets_root,
+                                          std::string_view asset_id,
+                                          std::string_view sha256) {
+    const std::string store_key = compute_store_identity_key(shared_assets_root);
+    const std::string id_norm = to_lower_ascii(trim_ascii(asset_id));
+    const std::string sha_norm = to_lower_ascii(trim_ascii(sha256));
+    if (verification_cache_root.empty() || store_key.empty() ||
+        !is_valid_asset_token(id_norm) || !is_valid_sha256_hex(sha_norm)) {
+        return {};
+    }
+    return verification_cache_root / utf8_to_wide(store_key) / utf8_to_wide(id_norm) /
+           utf8_to_wide(sha_norm + ".json");
 }
 
 ImportAssetResult import_fcasset_archive(const fs::path&           archive_path,
@@ -904,11 +1301,10 @@ ImportAssetResult import_fcasset_archive(const fs::path&           archive_path,
     }
 
     std::error_code ec;
-    fs::create_directories(shared_assets_root, ec);
-    WinHandle maintenance(CreateFileW((shared_assets_root / L".maintenance.lock").c_str(), GENERIC_READ,
-                                      0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (ec || !maintenance.valid() || has_reparse_point(shared_assets_root / L".staging")) {
-        res.error = "External asset store busy, linked or unavailable";
+    StoreMaintenanceLock maintenance;
+    if (!maintenance.acquire(shared_assets_root, res.error) ||
+        has_reparse_point(shared_assets_root / L".staging")) {
+        if (res.error.empty()) res.error = "External asset store busy, linked or unavailable";
         return res;
     }
     fs::create_directories(shared_assets_root / L".staging", ec);
@@ -917,6 +1313,7 @@ ImportAssetResult import_fcasset_archive(const fs::path&           archive_path,
         return res;
     }
 
+    const fs::path cache_root = resolve_effective_cache_root(opts.verification_cache_root);
     const fs::path asset_parent = shared_assets_root / utf8_to_wide(manifest.asset_id);
     const fs::path final_dir = asset_parent / utf8_to_wide(manifest.sha256);
 
@@ -926,10 +1323,17 @@ ImportAssetResult import_fcasset_archive(const fs::path&           archive_path,
     }
     bool repair = false;
     if (fs::exists(final_dir, ec)) {
+        VerifyAssetOptions vopts{};
+        vopts.expected_size = manifest.size;
+        vopts.expected_host_build = manifest.target_host_build;
+        vopts.force_rehash = false;
+        vopts.verification_cache_root = cache_root;
         const auto existing = verify_installed_asset(shared_assets_root, manifest.asset_id,
-                                                     manifest.sha256, manifest.size,
-                                                     manifest.target_host_build, false);
+                                                     manifest.sha256, vopts);
         if (existing.status == AssetVerifyStatus::Ok) {
+            if (!opts.consumer_mods_dir.empty()) {
+                register_store_consumer_locked(shared_assets_root, opts.consumer_mods_dir);
+            }
             res.ok = true;
             res.already_installed = true;
             res.payload_bytes_read = existing.payload_bytes_read;
@@ -1048,8 +1452,12 @@ ImportAssetResult import_fcasset_archive(const fs::path&           archive_path,
         return res;
     }
     if (repair) fs::remove_all(backup, ec);
-    // The record is a cache; failure requires a full verification on next use.
-    write_trust_record_for_payload(final_dir, manifest);
+    if (!opts.consumer_mods_dir.empty()) {
+        register_store_consumer_locked(shared_assets_root, opts.consumer_mods_dir);
+    }
+    // Verification record is stored out-of-tree under mods-data/@fc/asset-verification/;
+    // failure never invalidates the import and simply requires full verification on next use.
+    write_trust_record_out_of_tree(cache_root, shared_assets_root, final_dir, manifest);
 
     res.ok = true;
     res.installed_dir = final_dir;
@@ -1058,12 +1466,10 @@ ImportAssetResult import_fcasset_archive(const fs::path&           archive_path,
     return res;
 }
 
-VerifyAssetResult verify_installed_asset(const fs::path&  shared_assets_root,
-                                         std::string_view asset_id,
-                                         std::string_view expected_sha256,
-                                         uint64_t         expected_size,
-                                         std::string_view expected_host_build,
-                                         bool             force_rehash) {
+VerifyAssetResult verify_installed_asset(const fs::path&           shared_assets_root,
+                                         std::string_view          asset_id,
+                                         std::string_view          expected_sha256,
+                                         const VerifyAssetOptions& opts) {
     VerifyAssetResult res{};
     const std::string id_norm = to_lower_ascii(trim_ascii(asset_id));
     const std::string sha_norm = to_lower_ascii(trim_ascii(expected_sha256));
@@ -1114,13 +1520,13 @@ VerifyAssetResult verify_installed_asset(const fs::path&  shared_assets_root,
         res.error = "asset.json identity does not match content-addressed directory";
         return res;
     }
-    if (expected_size > 0 && manifest.size != expected_size) {
+    if (opts.expected_size > 0 && manifest.size != opts.expected_size) {
         res.status = AssetVerifyStatus::IntegrityFailed;
         res.tampered = true;
         res.error = "installed asset size does not match declaration";
         return res;
     }
-    if (!expected_host_build.empty() && manifest.target_host_build != trim_ascii(expected_host_build)) {
+    if (!opts.expected_host_build.empty() && manifest.target_host_build != trim_ascii(opts.expected_host_build)) {
         res.status = AssetVerifyStatus::InvalidMetadata;
         res.error = "installed asset target_host_build mismatch";
         return res;
@@ -1133,16 +1539,34 @@ VerifyAssetResult verify_installed_asset(const fs::path&  shared_assets_root,
         return res;
     }
 
+    // Pin before trusting identity or streaming bytes. Verify the metadata still describes the pinned pair.
+    if (opts.lease) {
+        if (!opts.lease->pin_asset_files(ver_dir, payload_path, res.error)) {
+            res.status = AssetVerifyStatus::IoError;
+            return res;
+        }
+        std::ifstream pinned(manifest_path, std::ios::binary);
+        if (!pinned || std::string(std::istreambuf_iterator<char>(pinned), {}) != mss.str()) {
+            res.status = AssetVerifyStatus::IntegrityFailed;
+            res.error = "Asset manifest changed during verification";
+            return res;
+        }
+    }
     res.installed_dir = ver_dir;
     res.payload_path = payload_path;
     res.manifest = manifest;
 
-    /* Fast path: reuse verified trust record ONLY when FileId + Size + LastWriteTime + NTFS USN all match. */
-    if (!force_rehash) {
+    const fs::path cache_root = resolve_effective_cache_root(opts.verification_cache_root);
+    const std::string store_key = compute_store_identity_key(shared_assets_root);
+    const fs::path trust_path = resolve_verification_record_path(cache_root, shared_assets_root, id_norm, sha_norm);
+
+    /* Fast path: reuse verified out-of-tree trust record ONLY when store_key + FileId + Size + LastWriteTime + NTFS USN all match. */
+    if (!opts.force_rehash && !opts.disable_usn_fast_path && !trust_path.empty()) {
         TrustRecord tr{};
         const FileIdentitySnapshot cur = capture_file_identity(payload_path);
         if (cur.ok && cur.usn_available &&
-            read_trust_record(ver_dir / L".fcasset_trust.json", tr) &&
+            read_trust_record(trust_path, tr) &&
+            tr.store_key == store_key &&
             tr.asset_id == manifest.asset_id &&
             tr.version == manifest.version &&
             tr.target_host_build == manifest.target_host_build &&
@@ -1162,7 +1586,7 @@ VerifyAssetResult verify_installed_asset(const fs::path&  shared_assets_root,
         }
     }
 
-    /* Trust record missing, untrusted, non-USN volume, or file identity/USN changed -> full streaming rehash. */
+    /* Trust record missing, untrusted, non-USN volume, moved store, or file identity/USN changed -> full streaming rehash. */
     uint64_t actual_size = 0;
     std::string actual_sha;
     uint64_t bytes_read = 0;
@@ -1181,18 +1605,37 @@ VerifyAssetResult verify_installed_asset(const fs::path&  shared_assets_root,
         return res;
     }
 
-    /* Rehash succeeded; refresh trust record so subsequent cold starts can reuse cleanly. */
-    write_trust_record_for_payload(ver_dir, manifest);
+    /* Rehash succeeded; refresh out-of-tree trust record if cache is writable. Never fails verification if unwritable. */
+    if (!opts.disable_usn_fast_path) {
+        res.trust_cache_written = write_trust_record_out_of_tree(cache_root, shared_assets_root, ver_dir, manifest);
+    }
     res.status = AssetVerifyStatus::Ok;
     return res;
 }
 
-std::vector<InstalledAssetSummary> list_installed_assets(const fs::path& shared_assets_root) {
+VerifyAssetResult verify_installed_asset(const fs::path&  shared_assets_root,
+                                         std::string_view asset_id,
+                                         std::string_view expected_sha256,
+                                         uint64_t         expected_size,
+                                         std::string_view expected_host_build,
+                                         bool             force_rehash,
+                                         const fs::path&  verification_cache_root) {
+    VerifyAssetOptions opts{};
+    opts.expected_size = expected_size;
+    opts.expected_host_build = std::string(expected_host_build);
+    opts.force_rehash = force_rehash;
+    opts.verification_cache_root = verification_cache_root;
+    return verify_installed_asset(shared_assets_root, asset_id, expected_sha256, opts);
+}
+
+std::vector<InstalledAssetSummary> list_installed_assets(const fs::path& shared_assets_root,
+                                                         const fs::path& verification_cache_root) {
     std::vector<InstalledAssetSummary> out;
     std::error_code ec;
     if (!fs::exists(shared_assets_root, ec) || !fs::is_directory(shared_assets_root, ec)) {
         return out;
     }
+    const fs::path cache_root = resolve_effective_cache_root(verification_cache_root);
     for (const auto& id_ent : fs::directory_iterator(shared_assets_root, ec)) {
         if (ec || !id_ent.is_directory(ec)) continue;
         const std::wstring id_name = id_ent.path().filename().wstring();
@@ -1211,7 +1654,8 @@ std::vector<InstalledAssetSummary> list_installed_assets(const fs::path& shared_
             s.manifest = m;
             s.installed_dir = ver_ent.path();
             s.payload_path = ver_ent.path() / utf8_to_wide(m.payload_file);
-            s.trust_record_present = fs::is_regular_file(ver_ent.path() / L".fcasset_trust.json", ec);
+            const fs::path trust_path = resolve_verification_record_path(cache_root, shared_assets_root, m.asset_id, m.sha256);
+            s.trust_record_present = !trust_path.empty() && fs::is_regular_file(trust_path, ec);
             out.push_back(std::move(s));
         }
     }
@@ -1222,9 +1666,90 @@ std::vector<InstalledAssetSummary> list_installed_assets(const fs::path& shared_
     return out;
 }
 
+bool collect_store_referenced_assets(const fs::path&                                shared_assets_root,
+                                     const std::vector<fs::path>&                   mods_dirs,
+                                     std::set<std::pair<std::string, std::string>>& out_referenced_pairs,
+                                     std::vector<std::string>&                      out_unproven_consumers,
+                                     std::string&                                   out_error) {
+    out_referenced_pairs.clear();
+    out_unproven_consumers.clear();
+    out_error.clear();
+
+    std::map<std::string, fs::path> all_dirs;
+    for (const auto& d : mods_dirs) {
+        if (d.empty()) continue;
+        const std::string k = fc::normalize_path_key(d);
+        if (!k.empty()) all_dirs[k] = d;
+    }
+
+    std::vector<fs::path> registered;
+    bool reg_corrupt = false;
+    if (!read_store_consumers(shared_assets_root, registered, reg_corrupt) || reg_corrupt) {
+        out_unproven_consumers.push_back(".store_consumers.json (corrupt or unreadable)");
+    } else {
+        for (const auto& d : registered) {
+            const std::string k = fc::normalize_path_key(d);
+            if (!k.empty()) all_dirs[k] = d;
+        }
+    }
+
+    if (all_dirs.empty()) {
+        out_error = "No mods directory available to establish external asset references";
+        return false;
+    }
+
+    std::error_code ec;
+    for (const auto& [key, mods_dir] : all_dirs) {
+        if (has_reparse_point(mods_dir) || !fs::exists(mods_dir, ec) || !fs::is_directory(mods_dir, ec)) {
+            out_unproven_consumers.push_back(key + " (missing, linked, or inaccessible)");
+            continue;
+        }
+        bool dir_ok = true;
+        for (const auto& ent : fs::directory_iterator(mods_dir, ec)) {
+            if (ec) {
+                dir_ok = false;
+                break;
+            }
+            if (!ent.is_directory(ec)) continue;
+            if (has_reparse_point(ent.path())) {
+                dir_ok = false;
+                break;
+            }
+            const fs::path mp = ent.path() / L"mod.json";
+            if (!fs::exists(mp, ec)) continue;
+            if (has_reparse_point(mp) || !fs::is_regular_file(mp, ec)) {
+                dir_ok = false;
+                break;
+            }
+            std::ifstream ifs(mp, std::ios::binary);
+            if (!ifs.is_open()) {
+                dir_ok = false;
+                break;
+            }
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            fc::conflict::ModManifest m{};
+            if (!fc::conflict::parse_mod_manifest_json(ss.str(), m) || !fc::audit::audit_mod_manifest(m).ok) {
+                dir_ok = false;
+                break;
+            }
+            for (const auto& ea : m.external_assets) {
+                out_referenced_pairs.insert({to_lower_ascii(trim_ascii(ea.asset_id)),
+                                             to_lower_ascii(trim_ascii(ea.sha256))});
+            }
+        }
+        if (ec || !dir_ok) {
+            out_unproven_consumers.push_back(key + " (invalid or unreadable mod manifest)");
+        }
+    }
+    return true;
+}
+
 GcAssetsResult gc_unreferenced_assets(const fs::path&                                      shared_assets_root,
                                       const std::set<std::pair<std::string, std::string>>& referenced_pairs,
-                                      bool                                                 dry_run) {
+                                      bool                                                 dry_run,
+                                      bool                                                 retain_all_due_to_unproven,
+                                    const std::vector<fs::path>&                         consumers) {
     GcAssetsResult res{};
     std::error_code ec;
     if (!fs::exists(shared_assets_root, ec)) {
@@ -1236,9 +1761,19 @@ GcAssetsResult gc_unreferenced_assets(const fs::path&                           
         return res;
     }
 
-    WinHandle maintenance(CreateFileW((shared_assets_root / L".maintenance.lock").c_str(), GENERIC_READ,
-                                      0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (!maintenance.valid()) { res.error = "External asset store busy"; return res; }
+    StoreMaintenanceLock maintenance;
+    if (!maintenance.acquire(shared_assets_root, res.error)) {
+        if (res.error.empty()) res.error = "External asset store busy";
+        return res;
+    }
+
+    // Re-read under the maintenance lock. An import may have registered a new consumer since preview.
+    std::set<std::pair<std::string, std::string>> refreshed;
+    if (!consumers.empty()) {
+        std::vector<std::string> unknown;
+        if (!collect_store_referenced_assets(shared_assets_root, consumers, refreshed, unknown, res.error)) return res;
+        retain_all_due_to_unproven |= !unknown.empty() || !fs::is_regular_file(shared_assets_root / L".store_consumers.json", ec);
+    }
     // 1. Clean abandoned .staging subdirectories
     const fs::path staging_root = shared_assets_root / L".staging";
     if (fs::exists(staging_root, ec) && fs::is_directory(staging_root, ec) && !has_reparse_point(staging_root)) {
@@ -1249,7 +1784,7 @@ GcAssetsResult gc_unreferenced_assets(const fs::path&                           
                                                         : static_cast<uint64_t>(ent.file_size(ec));
             res.removed_staging_dirs++;
             res.reclaimed_bytes += bytes;
-            res.removed_entries.push_back(".staging/" + ent.path().filename().string());
+            res.removed_entries.push_back(".staging/" + filename_utf8(ent.path()));
             if (!dry_run) {
                 fs::remove_all(ent.path(), ec);
                 if (ec) { res.error = ec.message(); return res; }
@@ -1257,28 +1792,37 @@ GcAssetsResult gc_unreferenced_assets(const fs::path&                           
         }
     }
 
-    /* 2. Remove unreferenced <asset_id>/<sha256>/ versions */
+    /* 2. Remove unreferenced <asset_id>/<sha256>/ versions (retain conservatively if unproven or active) */
     for (const auto& id_ent : fs::directory_iterator(shared_assets_root, ec)) {
         if (ec || !id_ent.is_directory(ec) || has_reparse_point(id_ent.path())) continue;
-        const std::string id_str = to_lower_ascii(id_ent.path().filename().string());
+        const std::string id_str = to_lower_ascii(filename_utf8(id_ent.path()));
         if (id_str.empty() || id_str[0] == '.') continue;
 
         size_t kept = 0;
         for (const auto& ver_ent : fs::directory_iterator(id_ent.path(), ec)) {
             if (ec || !ver_ent.is_directory(ec) || has_reparse_point(ver_ent.path())) continue;
-            const std::string sha_str = to_lower_ascii(ver_ent.path().filename().string());
-            if (!is_valid_asset_token(id_str) || !is_valid_sha256_hex(sha_str) || referenced_pairs.count({id_str, sha_str}) > 0) {
+            const std::string sha_str = to_lower_ascii(filename_utf8(ver_ent.path()));
+            if (!is_valid_asset_token(id_str) || !is_valid_sha256_hex(sha_str) || referenced_pairs.count({id_str, sha_str}) > 0 || refreshed.count({id_str, sha_str}) > 0) {
                 ++kept;
                 continue;
             }
+            if (retain_all_due_to_unproven) {
+                ++kept;
+                res.retained_unproven_versions++;
+                res.warnings.push_back("Retained " + id_str + "/" + sha_str + " because another consumer installation could not be verified");
+                continue;
+            }
             const uint64_t bytes = compute_dir_size(ver_ent.path());
+            if (!dry_run) {
+                fs::remove_all(ver_ent.path(), ec);
+                if (ec) {
+                    res.error = "Cannot remove asset version " + id_str + "/" + sha_str + " (may be in use): " + ec.message();
+                    return res;
+                }
+            }
             res.removed_versions++;
             res.reclaimed_bytes += bytes;
             res.removed_entries.push_back(id_str + "/" + sha_str);
-            if (!dry_run) {
-                fs::remove_all(ver_ent.path(), ec);
-                if (ec) { res.error = ec.message(); return res; }
-            }
         }
         if (kept == 0 && !dry_run) {
             fs::remove(id_ent.path(), ec);

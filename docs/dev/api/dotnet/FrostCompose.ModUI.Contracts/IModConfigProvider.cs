@@ -11,19 +11,19 @@ public sealed class ModConfigContext
     public required string GameDirectory { get; init; }
     public required string RepoRoot { get; init; }
 
-    /// <summary>Writable per-mod state root (&lt;launcher&gt;/config/&lt;id&gt;/).</summary>
+    /// <summary>Writable per-mod state root (&lt;launcher&gt;/mods-data/&lt;id&gt;/).</summary>
     public string ModDataDirectory { get; init; } = "";
-    /// <summary>Writable persistent config directory (.../config/&lt;id&gt;/).</summary>
+    /// <summary>Writable persistent config directory (.../mods-data/&lt;id&gt;/).</summary>
     public string ConfigDirectory { get; init; } = "";
-    /// <summary>Writable user override file path (.../config/&lt;id&gt;/config.json).</summary>
+    /// <summary>Writable user override file path (.../mods-data/&lt;id&gt;/config.json).</summary>
     public string OverrideConfigPath { get; init; } = "";
     /// <summary>Read-only default configuration file inside mods/&lt;id&gt;/ (empty if none).</summary>
     public string DefaultConfigPath { get; init; } = "";
-    /// <summary>Writable per-mod logs directory (.../config/&lt;id&gt;/logs/).</summary>
+    /// <summary>Writable per-mod logs directory (.../mods-data/&lt;id&gt;/logs/).</summary>
     public string LogsDirectory { get; init; } = "";
-    /// <summary>Writable per-mod cache directory (.../config/&lt;id&gt;/cache/).</summary>
+    /// <summary>Writable per-mod cache directory (.../mods-data/&lt;id&gt;/cache/).</summary>
     public string CacheDirectory { get; init; } = "";
-    /// <summary>Shared external asset store (%LOCALAPPDATA%/FrostCompose/shared_assets/).</summary>
+    /// <summary>Shared external asset store (&lt;launcher&gt;/shared_assets/).</summary>
     public string SharedAssetsDirectory { get; init; } = "";
 
     public Func<bool> IsRuntimeConnected { get; init; } = () => false;

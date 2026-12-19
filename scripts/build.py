@@ -14,7 +14,7 @@ from release_notes import version_number
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / 'build'
 CORE = ('log datapack memory pe_info pattern_scanner hook_hub vtable_hook ipc_server '
-        'mod_audit mod_manager mod_state external_asset conflict_solver inline_hook resource_registry').split()
+        'mod_audit mod_manager mod_state state_migration external_asset conflict_solver inline_hook resource_registry').split()
 BF1 = ('typeinfo/typeinfo_scanner settings/settings_service world/world_service factory/world_composer '
        'assets/asset_composer tick/engine_tick_pump camera/camera_controller lsx/lsx_crypto '
        'lsx/native_lsx_server lsx/offline_bootstrap dedicated/dedicated_bootstrap').split()
@@ -68,7 +68,7 @@ def native(args, tools):
         objs = dict(zip(sources, pool.map(compile_one, sources)))
     common = [objs[s] for s in shared]
     cli = [objs['runtime/core/' + s] for s in ('conflict_solver', 'mod_audit', 'mod_manager', 'mod_state',
-                                              'external_asset', 'datapack')]
+                                              'state_migration', 'external_asset', 'datapack')]
     run(cxx, '-shared', '-m64', *common, objs['runtime/runtime_host'], objs['runtime/dllmain'], *static, *libs,
         '-o', BUILD / binaries[0])
     run(cxx, objs['launcher/main'], *cli, *static, '-lbcrypt', *shell, '-o', BUILD / binaries[1])
@@ -141,6 +141,7 @@ def main():
         run('pwsh', '-NoProfile', '-File', 'tests/inspect_bf1_host.ps1')
         run(sys.executable, '-X', 'utf8', 'tests/datapack_smoke.py')
         run(sys.executable, '-X', 'utf8', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_release.py')
+        run(sys.executable, '-X', 'utf8', 'tests/portable_smoke.py')
 
 
 if __name__ == '__main__':

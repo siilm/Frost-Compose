@@ -58,6 +58,10 @@ public sealed class LauncherService
 
     public static string DiscoverRepoRoot(string startDir)
     {
+        var start = new DirectoryInfo(startDir);
+        if (start.Parent != null && (start.Name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+            start.Name.Equals("build", StringComparison.OrdinalIgnoreCase)) && File.Exists(Path.Combine(startDir, "fc_launcher.exe")))
+            return start.Parent.FullName;
         if (File.Exists(Path.Combine(startDir, "bin", "fc_launcher.exe")) ||
             File.Exists(Path.Combine(startDir, "fc_launcher.exe")))
         {
@@ -254,11 +258,12 @@ public sealed class LauncherService
     public static IReadOnlyList<string> BuildLaunchArguments(string datapackDir, string runtimeDllPath,
         string gameAssetsDir, string playerName, string args, bool forceLaunch, bool devMode)
         => BuildLaunchArguments(datapackDir, runtimeDllPath, gameAssetsDir, playerName, args, forceLaunch, devMode,
-            profile: "standard", instanceId: null, pipeName: null, jsonOutput: false);
+            profile: "standard", instanceId: null, pipeName: null, jsonOutput: false, modsDir: null, sharedAssetsDir: null);
 
     public static IReadOnlyList<string> BuildLaunchArguments(string datapackDir, string runtimeDllPath,
         string gameAssetsDir, string playerName, string args, bool forceLaunch, bool devMode,
-        string profile, string? instanceId = null, string? pipeName = null, bool jsonOutput = false)
+        string profile, string? instanceId = null, string? pipeName = null, bool jsonOutput = false,
+        string? modsDir = null, string? sharedAssetsDir = null)
     {
         string normalizedProfile = string.IsNullOrWhiteSpace(profile) ? "standard" : profile.Trim().ToLowerInvariant();
         List<string> result = ["launch", "--datapack-dir", datapackDir, "--profile", normalizedProfile,
@@ -267,6 +272,8 @@ public sealed class LauncherService
         if (!string.IsNullOrWhiteSpace(pipeName)) result.AddRange(["--pipe", pipeName]);
         if (playerName.Length > 0) result.AddRange(["--player-name", playerName]);
         if (args.Length > 0) result.AddRange(["--args", args]);
+        if (!string.IsNullOrWhiteSpace(modsDir)) result.AddRange(["--mods-dir", modsDir]);
+        if (!string.IsNullOrWhiteSpace(sharedAssetsDir)) result.AddRange(["--shared-assets-dir", sharedAssetsDir]);
         if (forceLaunch) result.Add("--force-launch");
         if (devMode) result.Add("--dev-mode");
         if (jsonOutput) result.Add("--json");
@@ -274,14 +281,17 @@ public sealed class LauncherService
     }
 
     public Task<LauncherExecResult> LaunchAndInjectAsync(string datapackDir, string gameAssetsDir, string playerName,
-        string args, bool forceLaunch, bool devMode, CancellationToken ct = default)
+        string args, bool forceLaunch, bool devMode, CancellationToken ct = default,
+        string? modsDir = null, string? sharedAssetsDir = null)
         => RunLauncherAsync(BuildLaunchArguments(datapackDir, RuntimeDllPath, gameAssetsDir, playerName,
-            args, forceLaunch, devMode), ct);
+            args, forceLaunch, devMode, profile: "standard", modsDir: modsDir, sharedAssetsDir: sharedAssetsDir), ct);
 
     public Task<LauncherExecResult> LaunchDedicatedAsync(string datapackDir, string gameAssetsDir, string playerName,
-        string args, string instanceId, string pipeName, bool forceLaunch, bool devMode, CancellationToken ct = default)
+        string args, string instanceId, string pipeName, bool forceLaunch, bool devMode, CancellationToken ct = default,
+        string? modsDir = null, string? sharedAssetsDir = null)
         => RunLauncherAsync(BuildLaunchArguments(datapackDir, RuntimeDllPath, gameAssetsDir, playerName,
-            args, forceLaunch, devMode, profile: "server", instanceId: instanceId, pipeName: pipeName, jsonOutput: true), ct);
+            args, forceLaunch, devMode, profile: "server", instanceId: instanceId, pipeName: pipeName, jsonOutput: true,
+            modsDir: modsDir, sharedAssetsDir: sharedAssetsDir), ct);
 
     public Task<LauncherExecResult> StopPipeAsync(string pipeName, CancellationToken ct = default)
     {
@@ -419,7 +429,7 @@ public sealed class LauncherService
         return string.Join(Environment.NewLine, snap.Lines);
     }
 
-    private async Task<LauncherExecResult> RunLauncherAsync(IReadOnlyList<string> arguments, CancellationToken ct)
+    internal async Task<LauncherExecResult> RunLauncherAsync(IReadOnlyList<string> arguments, CancellationToken ct)
     {
         if (!File.Exists(LauncherExePath))
         {
@@ -433,6 +443,8 @@ public sealed class LauncherService
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = System.Text.Encoding.UTF8,
+            StandardErrorEncoding = System.Text.Encoding.UTF8,
             CreateNoWindow = true
         };
 

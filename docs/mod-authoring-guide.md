@@ -37,7 +37,7 @@ my-mod.fcmod (或只读的 mods/my-mod/)
     └── FrostCompose.Mod.MyMod.UI.deps.json
 ```
 
-> **不可变载荷与外置用户数据**：`mods/<id>/` 全树（包括 `defaults/`）在运行时不可写。用户配置覆盖、日志、缓存与实例工作区统一存储在 `<launcher>/config/<id>/` 下；升级或卸载模组默认保留用户外置数据。大体积外部资产通过 `.fcasset` 独立安装到 `%LOCALAPPDATA%/FrostCompose/shared_assets/<asset_id>/<sha256>/`。
+> **不可变载荷与外置用户数据**：`mods/<id>/` 全树（包括 `defaults/`）在运行时不可写。用户配置覆盖、日志、缓存与实例工作区统一存储在 `<launcher>/mods-data/<id>/` 下；升级或卸载模组默认保留用户外置数据。大体积外部资产通过 `.fcasset` 独立安装到 `<launcher>/shared_assets/<asset_id>/<sha256>/`。
 
 ---
 
@@ -62,7 +62,7 @@ my-mod.fcmod (或只读的 mods/my-mod/)
 | `runtime_dll` | `string` | 否 | `""` | 原生 DLL 相对路径。纯声明式规则/资产包可留空。 |
 | `load_stage` | `string` | 否 | `"runtime"` | 加载阶段：`"early"`（解包后、Frostbite 初始化前）或 `"runtime"`（引擎就绪后）。 |
 | `priority` | `int` | 否 | `0` | 优先级权重；数值越小加载越靠前（同级拓扑排序与链式 Hook 顺序依据）。 |
-| `enabled_by_default` | `bool` | 否 | `false` | 当 `mods/enabled_mods.json` 尚未初始化时的默认勾选状态。 |
+| `enabled_by_default` | `bool` | 否 | `false` | 当 `mods-data/@fc/enabled_mods.json` 尚未初始化时的默认勾选状态。 |
 | `rules` | `string[]` | 否 | `null` | 声明式规则 JSON 相对路径列表（如 `["rules/cleanup.json"]`）。 |
 | `assets` | `AssetEntry[]` | 否 | `null` | 资产覆盖条目（`path`、`kind: "overlay"`、`target`），自动映射为 `vfs:<target>` 资源占领。 |
 | `capabilities` | `Capability[]` | 否 | `null` | 模组语义能力声明，自动映射为 `cap:<name>` 资源占领。 |
@@ -288,3 +288,5 @@ public sealed class MyModConfigProvider : IModConfigProvider
    - `objdump -p fc_mod_main.dll` 必须包含导出 `fc_mod_init_v4` 与 `fc_mod_shutdown`；
    - 导入表仅允许 Windows 系统 DLL / UCRT，不得包含 `libstdc++`、`libgcc`、`libwinpthread` 或 `msys-*`。
 3. **打包 `.fcmod`**：使用 `System.IO.Compression.ZipFile`（PowerShell 5.1 需同时 `Add-Type -AssemblyName System.IO.Compression` 与 `System.IO.Compression.FileSystem`）仅打包运行所需文件（`mod.json`、DLL、配置、`rules/`、`assets/`、`ui/*.dll` & `*.deps.json`），勿将源码 `src/` 或中间构建物 `obj/` 打入分发包。
+
+运行时以 get_mod_data_dir 和 resolve_declared_asset_path 为准。桌面提供者使用 ModConfigContext 传入的目录。参阅[便携数据管理](portable-state.md)。

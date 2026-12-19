@@ -337,13 +337,13 @@ bool parse_mod_manifest_json(std::string_view json_text, ModManifest& out) {
         if (fc::json::extract_raw_param(json_text, key, raw_field) &&
             (!fc::json::extract_string_param(json_text, key, value) || value.find('\0') != std::string::npos)) return false;
     }
-    for (auto key : {"rules", "assets", "external_assets", "runtime_profiles", "target_host_profiles",
+    for (auto key : {"rules", "assets", "external_assets", "startup_settings", "runtime_profiles", "target_host_profiles",
                      "depends", "conflicts", "capabilities", "compatible_with", "load_after"}) {
         std::vector<std::string> entries;
         if (!fc::json::extract_raw_param(json_text, key, raw_field)) continue;
         if (!parse_json_array_elements(raw_field, entries)) return false;
         const std::string_view name(key);
-        const bool strings = name == "rules" || name == "load_after" || name == "runtime_profiles" || name == "target_host_profiles";
+        const bool strings = name == "startup_settings" || name == "rules" || name == "load_after" || name == "runtime_profiles" || name == "target_host_profiles";
         for (const auto& entry : entries) {
             if (entry.empty() || entry.front() != (strings ? '"' : '{')) return false;
             if (name == "depends" || name == "conflicts") {
@@ -385,6 +385,7 @@ bool parse_mod_manifest_json(std::string_view json_text, ModManifest& out) {
     fc::json::extract_bool_param(json_text, "enabled_by_default", out.enabled_by_default);
     fc::json::extract_bool_param(json_text, "enabled", out.enabled);
 
+    parse_string_array_param(json_text, "startup_settings", out.startup_settings);
     parse_string_array_param(json_text, "rules", out.rules);
     parse_string_array_param(json_text, "load_after", out.load_after);
 
@@ -775,8 +776,18 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, const S
                                     asset_blocked = true;
                                     break;
                                 }
+                                const std::filesystem::path cache_root = !options.verification_cache_root.empty()
+                                    ? options.verification_cache_root
+                                    : (!options.moddata_root.empty()
+                                           ? (options.moddata_root / L"@fc" / L"asset-verification")
+                                           : std::filesystem::path{});
+                                fc::assets::VerifyAssetOptions verify{ea.size, active_host_build, false, cache_root};
+                                verify.lease = options.asset_lease;
                                 const auto vr = fc::assets::verify_installed_asset(
-                                    options.shared_assets_root, ea.asset_id, ea.sha256, ea.size, active_host_build, false);
+                                    options.shared_assets_root, ea.asset_id, ea.sha256, verify);
+                                if (verify.lease && vr.status == fc::assets::AssetVerifyStatus::Ok) {
+                                    st.pinned_assets.emplace_back(ea.asset_id, vr.payload_path);
+                                }
                                 if (vr.status != fc::assets::AssetVerifyStatus::Ok) {
                                     st.state = LifecycleState::AssetMissing;
                                     st.reason = vr.error.empty() ? ("missing or invalid external asset: " + ea.asset_id) : vr.error;
@@ -973,6 +984,25 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, const S
     std::vector<size_t> active_indices;
     for (size_t i = 0; i < unique_inputs.size(); ++i) {
         if (res.mods[i].state == LifecycleState::Active) active_indices.push_back(i);
+    }
+
+    // Process settings are physical requirements. Only resolved participants may claim them.
+    std::string slot_owner;
+    for (size_t idx : active_indices) {
+        const auto& mod = unique_inputs[idx];
+        if (mod.startup_settings.empty()) continue;
+        const auto& setting = mod.startup_settings.front(); // audited exact enum
+        const std::string slots = setting.substr(setting.find('=') + 1);
+        if (res.network_slots.empty()) {
+            res.network_slots = slots;
+            slot_owner = mod.id;
+        } else if (res.network_slots != slots) {
+            res.diagnostics.push_back(Diagnostic{
+                Severity::Fatal, "startup_setting_conflict", slot_owner, mod.id,
+                "startup:network_slots", "blocked",
+                slot_owner + " and " + mod.id + " require different network slot counts"
+            });
+        }
     }
 
     // Pass 3: Explicit conflicts

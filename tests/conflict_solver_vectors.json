@@ -1,6 +1,44 @@
 {
   "vectors": [
     {
+      "name": "v4_startup_invalid_scope", "force_launch": true,
+      "mods": [{"schema_version":4,"id":"alpha","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"server_logic"},"startup_settings":["network_slots=256"]}],
+      "expect": {"has_fatal_errors":true,"has_semantic_conflicts":false,"can_launch_normally":false,"can_force_launch":false,"load_order":[],"states":{"alpha":"audit_blocked"},"diagnostic_kinds":["manifest_audit_violation"],"network_slots":""}
+    },
+    {
+      "name": "v4_startup_profile_skipped", "force_launch": true,
+      "mods": [{"schema_version":4,"id":"alpha","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=256"],"runtime_profiles":["server"]}],
+      "expect": {"has_fatal_errors":false,"has_semantic_conflicts":false,"can_launch_normally":true,"can_force_launch":true,"load_order":[],"states":{"alpha":"profile_skipped"},"diagnostic_kinds":["profile_skipped"],"network_slots":""}
+    },
+    {
+      "name": "v4_startup_conflict", "force_launch": true,
+      "mods": [{"schema_version":4,"id":"alpha","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=256"]},
+               {"schema_version":4,"id":"beta","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=70"]}],
+      "expect": {"has_fatal_errors":true,"has_semantic_conflicts":false,"can_launch_normally":false,"can_force_launch":false,"load_order":["alpha","beta"],"states":{"alpha":"active","beta":"active"},"diagnostic_kinds":["startup_setting_conflict"],"network_slots":"256"}
+    },
+    {
+      "name": "v4_startup_coalesce", "force_launch": true,
+      "mods": [{"schema_version":4,"id":"alpha","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=256"]},
+               {"schema_version":4,"id":"beta","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=256"]},
+               {"schema_version":4,"id":"gamma","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":false,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=70"]}],
+      "expect": {"has_fatal_errors":false,"has_semantic_conflicts":false,"can_launch_normally":true,"can_force_launch":true,"load_order":["alpha","beta"],"states":{"alpha":"active","beta":"active","gamma":"disabled"},"diagnostic_kinds":[],"network_slots":"256"}
+    },
+    {
+      "name": "v4_startup_disabled", "force_launch": true,
+      "mods": [{"schema_version":4,"id":"alpha","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":false,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=70"]}],
+      "expect": {"has_fatal_errors":false,"has_semantic_conflicts":false,"can_launch_normally":true,"can_force_launch":true,"load_order":[],"states":{"alpha":"disabled"},"diagnostic_kinds":[],"network_slots":""}
+    },
+    {
+      "name": "v4_startup_reject_raw", "force_launch": true,
+      "mods": [{"schema_version":4,"id":"alpha","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=256 -foo"]}],
+      "expect": {"has_fatal_errors":true,"has_semantic_conflicts":false,"can_launch_normally":false,"can_force_launch":false,"load_order":[],"states":{"alpha":"audit_blocked"},"diagnostic_kinds":["manifest_audit_violation"],"network_slots":""}
+    },
+    {
+      "name": "v4_startup_reject_duplicate", "force_launch": true,
+      "mods": [{"schema_version":4,"id":"alpha","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=70","network_slots=70"]}],
+      "expect": {"has_fatal_errors":true,"has_semantic_conflicts":false,"can_launch_normally":false,"can_force_launch":false,"load_order":[],"states":{"alpha":"audit_blocked"},"diagnostic_kinds":["manifest_audit_violation"],"network_slots":""}
+    },
+    {
       "name": "v4_shared_must_be_required_on_both_sides",
       "force_launch": true,
       "mods": [{"schema_version":4,"id":"optional-asset","version":"1.0.0","target_host_build":"5161504","enabled":true,

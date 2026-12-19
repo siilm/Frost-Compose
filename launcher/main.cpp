@@ -1,11 +1,13 @@
 #include "core/conflict_solver.hpp"
 #include "core/datapack.hpp"
 #include "core/external_asset.hpp"
+#include "core/install_root.hpp"
 #include "core/json_mini.hpp"
 #include "core/pipe_rpc.hpp"
 #include "core/mod_manager.hpp"
 #include "core/mod_state.hpp"
 #include "core/mod_audit.hpp"
+#include "core/state_migration.hpp"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -208,43 +210,75 @@ int cmd_eject(DWORD pid, const std::wstring& dll_name, const std::wstring& pipe_
     return 7;
 }
 
-fc::conflict::ResolutionResult resolve_mods_prelaunch(
-    const std::wstring& runtime_dll_path,
-    const std::wstring& mods_dir_override,
-    const std::wstring& shared_assets_override,
-    const std::string&  host_build,
-    const std::string&  host_profile,
-    const std::string&  runtime_profile,
-    bool force_launch) {
-    std::error_code ec;
-    std::filesystem::path rt = std::filesystem::weakly_canonical(std::filesystem::path(runtime_dll_path), ec);
-    if (ec) rt = std::filesystem::path(runtime_dll_path);
-    const std::filesystem::path rt_dir = rt.parent_path();
+struct ResolvedStorageRoots {
+    std::filesystem::path install_root;
+    std::filesystem::path default_mods_dir;
     std::filesystem::path mods_dir;
-    if (!mods_dir_override.empty()) {
-        mods_dir = std::filesystem::path(mods_dir_override);
-    } else {
-        mods_dir = rt_dir / L"mods";
-        if (!std::filesystem::exists(mods_dir, ec)) {
-            mods_dir = rt_dir / L".." / L"mods";
-        }
-    }
+    std::filesystem::path moddata_root;
+    std::filesystem::path shared_assets_root;
+    std::filesystem::path verification_cache_root;
+};
 
+ResolvedStorageRoots resolve_storage_roots(const std::filesystem::path& anchor_binary_dir,
+                                           const std::wstring&          mods_dir_override,
+                                           const std::wstring&          shared_assets_override) {
+    std::error_code ec;
+    ResolvedStorageRoots r{};
+    r.install_root = fc::install_root(anchor_binary_dir);
+    r.default_mods_dir = r.install_root / L"mods";
+    if (!mods_dir_override.empty()) {
+        auto m = std::filesystem::weakly_canonical(std::filesystem::path(mods_dir_override), ec);
+        r.mods_dir = ec ? std::filesystem::absolute(std::filesystem::path(mods_dir_override), ec) : m;
+    } else {
+        r.mods_dir = r.default_mods_dir;
+    }
+    r.moddata_root = fc::state::default_moddata_root_for(r.install_root);
+    if (!shared_assets_override.empty()) {
+        auto s = std::filesystem::weakly_canonical(std::filesystem::path(shared_assets_override), ec);
+        r.shared_assets_root = ec ? std::filesystem::absolute(std::filesystem::path(shared_assets_override), ec) : s;
+    } else {
+        r.shared_assets_root = fc::assets::default_shared_assets_root_for(r.install_root);
+    }
+    r.verification_cache_root = fc::state::default_verification_cache_root(r.moddata_root);
+    return r;
+}
+
+bool validate_storage_roots(const ResolvedStorageRoots& r, bool json, const std::filesystem::path& backup = {}) {
+    const auto packs = r.install_root / L"datapacks-v3";
+    std::string error;
+    if (fc::paths_overlap(r.mods_dir, r.shared_assets_root) ||
+        fc::paths_overlap(r.mods_dir, packs) || fc::paths_overlap(r.shared_assets_root, packs) ||
+        fc::paths_overlap(r.default_mods_dir, r.shared_assets_root) ||
+        fc::paths_overlap(r.install_root / L"shared_assets", r.mods_dir)) {
+        error = "Mod payloads, Datapacks and shared assets must be separate";
+    } else if (fc::state::validate_state_dir_not_protected(
+        r.moddata_root, {packs, r.mods_dir, r.shared_assets_root}, error) &&
+        (backup.empty() || fc::state::validate_state_dir_not_protected(
+          backup, {packs, r.mods_dir, r.default_mods_dir, r.shared_assets_root, r.install_root / L"shared_assets"}, error))) {
+        return true;
+    }
+    if (json) std::cout << "{\"ok\":false,\"error\":" << fc::json::quote(error) << "}\n";
+    else std::cerr << "[ERROR] " << error << "\n";
+    return false;
+}
+
+fc::conflict::ResolutionResult resolve_mods_prelaunch(
+    const ResolvedStorageRoots& roots,
+    const std::string&          host_build,
+    const std::string&          host_profile,
+    const std::string&          runtime_profile,
+    bool                        force_launch) {
     fc::conflict::SolveOptions opts{};
     opts.force_launch = force_launch;
     opts.host_build = host_build.empty() ? fc::conflict::kDefaultHostBuild : host_build;
     opts.host_profile = host_profile.empty() ? fc::conflict::kDefaultHostProfile : host_profile;
     opts.runtime_profile = runtime_profile.empty() ? fc::conflict::kDefaultRuntimeProfile : runtime_profile;
-    std::filesystem::path assets_root;
-    if (!shared_assets_override.empty()) {
-        assets_root = std::filesystem::path(shared_assets_override);
-    } else {
-        std::string err;
-        fc::assets::default_shared_assets_root(assets_root, err);
-    }
     opts.check_external_assets = true;
-    opts.shared_assets_root = assets_root;
-    return fc::audit::resolve_installed_mods(mods_dir, opts).resolution;
+    opts.shared_assets_root = roots.shared_assets_root;
+    opts.moddata_root = roots.moddata_root;
+    opts.default_mods_dir = roots.default_mods_dir;
+    opts.verification_cache_root = roots.verification_cache_root;
+    return fc::audit::resolve_installed_mods(roots.mods_dir, opts).resolution;
 }
 
 #pragma pack(push, 1)
@@ -503,6 +537,34 @@ struct LaunchOptions {
     bool         dev_mode = false;
 };
 
+// These BF1 options initialize process-wide tables before the first map.
+// The manifest selects one audited profile. Never append raw manifest strings.
+bool resolve_startup_args(const std::string& slots, const std::wstring& extra, std::wstring& out) {
+    out.clear();
+    if (slots.empty()) return true;
+    if (slots != "70" && slots != "256") return false;
+    const auto expected = utf8_to_wide(slots);
+    int argc = 0;
+    auto argv = CommandLineToArgvW((L"bf1 " + extra).c_str(), &argc);
+    if (!argv) return false;
+    for (const wchar_t* key : {L"-Game.MaxPlayerCount", L"-Network.MaxClientCount",
+                               L"-Online.DirtySockMaxConnectionCount"}) {
+        bool present = false;
+        for (int i = 1; i < argc; ++i) {
+            const size_t length = wcslen(key);
+            if (_wcsnicmp(argv[i], key, length) != 0) continue;
+            if (argv[i][length] != 0 || i + 1 == argc || argv[i + 1] != expected) {
+                LocalFree(argv);
+                return false;
+            }
+            present = true;
+        }
+        if (!present) out += std::wstring(L" ") + key + L" " + expected;
+    }
+    LocalFree(argv);
+    return true;
+}
+
 int cmd_launch(const LaunchOptions& opt) {
     std::error_code ec;
     fc::datapack::Snapshot pack;
@@ -513,72 +575,73 @@ int cmd_launch(const LaunchOptions& opt) {
         else std::cerr << "[ERROR] [Stage=PreLaunch] " << reason << "\n";
         return 4;
     }
-    if (opt.check_only) {
-        const auto plan = resolve_mods_prelaunch(
-            opt.dll_path, opt.mods_dir_override, opt.shared_assets_dir_override,
-            pack.build, pack.profile, opt.profile, opt.force_launch);
-        if (plan.has_fatal_errors()) {
-            if (opt.json) {
-                std::cout << "{\"ok\":false,\"stage\":\"PreLaunch\",\"error\":\"mod_fatal\",\"diagnostics\":"
-                          << fc::conflict::format_diagnostics_json(plan, "preflight") << "}\n";
-            } else {
-                for (const auto& d : plan.diagnostics) {
-                    if (d.severity == fc::conflict::Severity::Fatal) {
-                        std::cerr << "[ERROR] Fatal mod error (" << d.kind << "): " << d.message << "\n";
-                    }
-                }
-            }
-            return 2;
-        }
-        if (plan.has_semantic_conflicts() && !opt.force_launch) {
-            if (opt.json) {
-                std::cout << "{\"ok\":false,\"stage\":\"PreLaunch\",\"error\":\"mod_conflict\",\"diagnostics\":"
-                          << fc::conflict::format_diagnostics_json(plan, "preflight") << "}\n";
-            } else {
-                for (const auto& d : plan.diagnostics) {
-                    if (d.severity == fc::conflict::Severity::Conflict) {
-                        std::cerr << "[ERROR] Mod exclusive conflict (" << d.kind << "): " << d.message << "\n";
-                    }
-                }
-            }
-            return 3;
-        }
-        if (opt.json) std::cout << "{\"ok\":true,\"stage\":\"PreLaunch\",\"host_profile\":" << fc::json::quote(pack.profile)
-            << ",\"target_game_build\":" << fc::json::quote(pack.build) << ",\"version\":" << fc::json::quote(pack.version)
-            << ",\"profile\":" << fc::json::quote(opt.profile)
-            << ",\"mods_active\":" << plan.load_order.size() << "}\n";
-        else std::cout << "[OK] Verified " << pack.profile << " build=" << pack.build
-                       << " profile=" << opt.profile << " active_mods=" << plan.load_order.size() << "\n";
-        return 0;
-    }
     std::filesystem::path dll_p = std::filesystem::weakly_canonical(std::filesystem::path(opt.dll_path), ec);
     if (ec) dll_p = std::filesystem::path(opt.dll_path);
-    if (!std::filesystem::exists(dll_p, ec)) {
-        std::cerr << "[ERROR] Runtime DLL not found: " << wide_to_utf8(opt.dll_path) << "\n";
-        return 1;
+    const auto roots = resolve_storage_roots(
+        bin,
+        opt.mods_dir_override, opt.shared_assets_dir_override);
+    {
+        std::string prot_err;
+        if (!fc::state::validate_state_dir_not_protected(
+                roots.moddata_root,
+                {std::filesystem::path(opt.datapack_dir), std::filesystem::path(opt.game_assets_dir),
+                 roots.mods_dir, roots.shared_assets_root},
+                prot_err)) {
+            if (opt.json) std::cout << "{\"ok\":false,\"stage\":\"PreLaunch\",\"error\":" << fc::json::quote(prot_err) << "}\n";
+            else std::cerr << "[ERROR] [Stage=PreLaunch] " << prot_err << "\n";
+            return 4;
+        }
     }
-
-    // Pre-launch deterministic conflict & dependency verification (SSOT with WPF and fc_runtime)
+    if (!validate_storage_roots(roots, opt.json)) return 4;
     const auto plan = resolve_mods_prelaunch(
-        dll_p.wstring(), opt.mods_dir_override, opt.shared_assets_dir_override,
-        pack.build, pack.profile, opt.profile, opt.force_launch);
+        roots, pack.build, pack.profile, opt.profile, opt.force_launch);
     if (plan.has_fatal_errors()) {
-        for (const auto& d : plan.diagnostics) {
-            if (d.severity == fc::conflict::Severity::Fatal) {
-                std::cerr << "[ERROR] Fatal mod dependency/order error (" << d.kind << "): " << d.message << "\n";
+        if (opt.json) {
+            std::cout << "{\"ok\":false,\"stage\":\"PreLaunch\",\"error\":\"mod_fatal\",\"diagnostics\":"
+                      << fc::conflict::format_diagnostics_json(plan, "preflight") << "}\n";
+        } else {
+            for (const auto& d : plan.diagnostics) {
+                if (d.severity == fc::conflict::Severity::Fatal) {
+                    std::cerr << "[ERROR] Fatal mod error (" << d.kind << "): " << d.message << "\n";
+                }
             }
         }
         return 2;
     }
     if (plan.has_semantic_conflicts() && !opt.force_launch) {
-        for (const auto& d : plan.diagnostics) {
-            if (d.severity == fc::conflict::Severity::Conflict) {
-                std::cerr << "[ERROR] Mod exclusive conflict (" << d.kind << " on " << d.resource << "): " << d.message << "\n";
+        if (opt.json) {
+            std::cout << "{\"ok\":false,\"stage\":\"PreLaunch\",\"error\":\"mod_conflict\",\"diagnostics\":"
+                      << fc::conflict::format_diagnostics_json(plan, "preflight") << "}\n";
+        } else {
+            for (const auto& d : plan.diagnostics) {
+                if (d.severity == fc::conflict::Severity::Conflict) {
+                    std::cerr << "[ERROR] Mod exclusive conflict (" << d.kind << "): " << d.message << "\n";
+                }
             }
         }
-        std::cerr << "[ERROR] Launch blocked due to unwaived semantic conflicts. Pass --force-launch to override.\n";
         return 3;
     }
+    std::wstring requested_args;
+    if (!resolve_startup_args(plan.network_slots, opt.extra_args, requested_args)) {
+        if (opt.json) std::cout << "{\"ok\":false,\"stage\":\"PreLaunch\",\"error\":\"startup_setting_conflict\"}\n";
+        else std::cerr << "[ERROR] BF1 network capacity conflicts with an active mod's startup_settings.\n";
+        return 2;
+    }
+    if (opt.check_only) {
+        if (opt.json) std::cout << "{\"ok\":true,\"stage\":\"PreLaunch\",\"host_profile\":" << fc::json::quote(pack.profile)
+            << ",\"target_game_build\":" << fc::json::quote(pack.build) << ",\"version\":" << fc::json::quote(pack.version)
+            << ",\"profile\":" << fc::json::quote(opt.profile)
+            << ",\"network_slots\":" << fc::json::quote(plan.network_slots)
+            << ",\"mods_active\":" << plan.load_order.size() << "}\n";
+        else std::cout << "[OK] Verified " << pack.profile << " build=" << pack.build
+                       << " profile=" << opt.profile << " active_mods=" << plan.load_order.size() << "\n";
+        return 0;
+    }
+    if (!std::filesystem::exists(dll_p, ec)) {
+        std::cerr << "[ERROR] Runtime DLL not found: " << wide_to_utf8(opt.dll_path) << "\n";
+        return 1;
+    }
+
     if (plan.has_semantic_conflicts() && opt.force_launch) {
         std::cout << "[WARN] Force-launching despite unwaived semantic mod conflicts (--force-launch).\n";
     }
@@ -778,8 +841,9 @@ int cmd_launch(const LaunchOptions& opt) {
     if (!persona.empty()) env_ov.emplace_back(L"FC_LSX_PERSONA_ID", persona);
     if (!opt.user_id.empty())            env_ov.emplace_back(L"FC_LSX_USER_ID", opt.user_id);
     if (!opt.language.empty())           env_ov.emplace_back(L"FC_LSX_LANGUAGE", opt.language);
-    env_ov.emplace_back(L"FC_MODS_DIR", opt.mods_dir_override.empty() ? L"" : std::filesystem::absolute(opt.mods_dir_override).wstring());
-    env_ov.emplace_back(L"FC_SHARED_ASSETS_DIR", opt.shared_assets_dir_override.empty() ? L"" : std::filesystem::absolute(opt.shared_assets_dir_override).wstring());
+    env_ov.emplace_back(L"FC_MODS_DIR", roots.mods_dir.wstring());
+    env_ov.emplace_back(L"FC_MOD_DATA_DIR", roots.moddata_root.wstring());
+    env_ov.emplace_back(L"FC_SHARED_ASSETS_DIR", roots.shared_assets_root.wstring());
 
     // Non-system helper DLLs belong in the verified manifest, not in a search path.
     wchar_t system_dir[MAX_PATH]{}, windows_dir[MAX_PATH]{};
@@ -801,6 +865,7 @@ int cmd_launch(const LaunchOptions& opt) {
     std::wstring env_block = build_child_env_block(env_ov);
 
     std::wstring cmdline = L"\"" + exe_p.wstring() + L"\"";
+    cmdline += requested_args;
     if (!opt.extra_args.empty()) {
         cmdline += L" " + opt.extra_args;
     }
@@ -1131,7 +1196,7 @@ int cmd_asset(const std::vector<std::string>& args) {
     const std::string sub = args[1];
     bool json_out = false;
     std::wstring shared_root_override;
-    std::wstring mods_dir_override;
+    std::vector<std::filesystem::path> mods_dir_overrides;
     std::wstring file_path;
     std::string asset_id;
     std::string sha256;
@@ -1148,7 +1213,7 @@ int cmd_asset(const std::vector<std::string>& args) {
         else if (a == "--force-rehash") force_rehash = true;
         else if (a == "--dry-run") dry_run = true;
         else if (a == "--shared-assets-dir" && i + 1 < args.size()) shared_root_override = utf8_to_wide(args[++i]);
-        else if (a == "--mods-dir" && i + 1 < args.size()) mods_dir_override = utf8_to_wide(args[++i]);
+        else if (a == "--mods-dir" && i + 1 < args.size()) mods_dir_overrides.push_back(std::filesystem::path(utf8_to_wide(args[++i])));
         else if (a == "--file" && i + 1 < args.size()) file_path = utf8_to_wide(args[++i]);
         else if ((a == "--asset-id" || a == "--expected-id") && i + 1 < args.size()) asset_id = args[++i];
         else if ((a == "--sha256" || a == "--expected-sha256") && i + 1 < args.size()) sha256 = args[++i];
@@ -1161,17 +1226,14 @@ int cmd_asset(const std::vector<std::string>& args) {
         }
     }
 
-    std::filesystem::path shared_root;
-    if (!shared_root_override.empty()) {
-        shared_root = std::filesystem::path(shared_root_override);
-    } else {
-        std::string err;
-        if (!fc::assets::default_shared_assets_root(shared_root, err)) {
-            if (json_out) std::cout << "{\"ok\":false,\"error\":" << fc::json::quote(err) << "}\n";
-            else std::cerr << "[ERROR] " << err << "\n";
-            return 1;
-        }
-    }
+    const auto bin_dir = std::filesystem::path(default_runtime_dll_path()).parent_path();
+    const auto roots = resolve_storage_roots(
+        bin_dir,
+        mods_dir_overrides.empty() ? L"" : mods_dir_overrides.front().wstring(),
+        shared_root_override);
+    const std::filesystem::path& shared_root = roots.shared_assets_root;
+    if (!validate_storage_roots(roots, json_out)) return 1;
+    const std::filesystem::path& verify_cache = roots.verification_cache_root;
 
     if (sub == "import") {
         if (file_path.empty()) {
@@ -1183,6 +1245,8 @@ int cmd_asset(const std::vector<std::string>& args) {
         iopt.expected_sha256 = sha256;
         iopt.expected_size = expected_size;
         iopt.expected_host_build = expected_host_build;
+        iopt.verification_cache_root = verify_cache;
+        iopt.consumer_mods_dir = roots.mods_dir;
         const auto r = fc::assets::import_fcasset_archive(file_path, shared_root, iopt);
         if (json_out) {
             std::cout << "{\"ok\":" << (r.ok ? "true" : "false")
@@ -1205,9 +1269,10 @@ int cmd_asset(const std::vector<std::string>& args) {
     }
 
     if (sub == "list") {
-        const auto items = fc::assets::list_installed_assets(shared_root);
+        const auto items = fc::assets::list_installed_assets(shared_root, verify_cache);
         if (json_out) {
-            std::cout << "{\"ok\":true,\"assets\":[";
+            std::cout << "{\"ok\":true,\"shared_assets_dir\":" << fc::json::quote(wide_to_utf8(shared_root.wstring()))
+                      << ",\"assets\":[";
             for (size_t i = 0; i < items.size(); ++i) {
                 const auto& it = items[i];
                 std::cout << (i == 0 ? "" : ",")
@@ -1231,14 +1296,14 @@ int cmd_asset(const std::vector<std::string>& args) {
 
     if (sub == "verify") {
         if (verify_all) {
-            const auto items = fc::assets::list_installed_assets(shared_root);
+            const auto items = fc::assets::list_installed_assets(shared_root, verify_cache);
             bool all_ok = true;
             std::ostringstream arr;
             arr << "[";
             for (size_t i = 0; i < items.size(); ++i) {
                 const auto vr = fc::assets::verify_installed_asset(
                     shared_root, items[i].manifest.asset_id, items[i].manifest.sha256,
-                    items[i].manifest.size, expected_host_build, force_rehash);
+                    items[i].manifest.size, expected_host_build, force_rehash, verify_cache);
                 const bool ok = vr.status == fc::assets::AssetVerifyStatus::Ok;
                 if (!ok) all_ok = false;
                 arr << (i == 0 ? "" : ",")
@@ -1261,7 +1326,7 @@ int cmd_asset(const std::vector<std::string>& args) {
             return 1;
         }
         const auto vr = fc::assets::verify_installed_asset(
-            shared_root, asset_id, sha256, expected_size, expected_host_build, force_rehash);
+            shared_root, asset_id, sha256, expected_size, expected_host_build, force_rehash, verify_cache);
         const bool ok = vr.status == fc::assets::AssetVerifyStatus::Ok;
         if (json_out) {
             std::cout << "{\"ok\":" << (ok ? "true" : "false")
@@ -1281,49 +1346,42 @@ int cmd_asset(const std::vector<std::string>& args) {
     }
 
     if (sub == "gc") {
+        std::vector<std::filesystem::path> scan_dirs = mods_dir_overrides;
+        if (scan_dirs.empty()) {
+            scan_dirs.push_back(roots.mods_dir);
+        }
         std::set<std::pair<std::string, std::string>> refs;
-        std::error_code ec;
-        std::filesystem::path mods_dir;
-        if (!mods_dir_override.empty()) {
-            mods_dir = std::filesystem::path(mods_dir_override);
-        } else {
-            const auto rt_dir = std::filesystem::path(default_runtime_dll_path()).parent_path();
-            mods_dir = rt_dir / L"mods";
-            if (!std::filesystem::exists(mods_dir, ec)) mods_dir = rt_dir / L".." / L"mods";
-        }
-        if (!std::filesystem::is_directory(mods_dir, ec)) {
-            std::cerr << "[ERROR] Cannot establish asset references: mods directory unavailable\n";
+        std::vector<std::string> unproven;
+        std::string ref_err;
+        if (!fc::assets::collect_store_referenced_assets(shared_root, scan_dirs, refs, unproven, ref_err)) {
+            if (json_out) std::cout << "{\"ok\":false,\"error\":" << fc::json::quote(ref_err) << "}\n";
+            else std::cerr << "[ERROR] " << ref_err << "\n";
             return 1;
         }
-        try {
-            for (const auto& ent : std::filesystem::directory_iterator(mods_dir)) {
-                if (!ent.is_directory() || !std::filesystem::exists(ent.path() / L"mod.json")) continue;
-                std::ifstream ifs(ent.path() / L"mod.json", std::ios::binary);
-                if (!ifs.is_open()) throw std::runtime_error("Cannot read mod manifest");
-                std::ostringstream ss;
-                ss << ifs.rdbuf();
-                fc::conflict::ModManifest m{};
-                if (!fc::conflict::parse_mod_manifest_json(ss.str(), m) || !fc::audit::audit_mod_manifest(m).ok)
-                    throw std::runtime_error("Invalid mod manifest; asset cleanup cancelled");
-                for (const auto& ea : m.external_assets) {
-                    refs.insert({fc::conflict::to_lower_ascii(ea.asset_id), fc::conflict::to_lower_ascii(ea.sha256)});
-                }
-            }
-        } catch (const std::exception& ex) {
-            std::cerr << "[ERROR] " << ex.what() << "\n";
-            return 1;
-        }
-        const auto gr = fc::assets::gc_unreferenced_assets(shared_root, refs, dry_run);
+        const bool retain_unproven = !unproven.empty();
+        const auto gr = fc::assets::gc_unreferenced_assets(shared_root, refs, dry_run, retain_unproven, scan_dirs);
         if (json_out) {
             std::cout << "{\"ok\":" << (gr.ok ? "true" : "false")
                       << ",\"dry_run\":" << (dry_run ? "true" : "false")
                       << ",\"removed_versions\":" << gr.removed_versions
                       << ",\"removed_staging_dirs\":" << gr.removed_staging_dirs
+                      << ",\"retained_unproven_versions\":" << gr.retained_unproven_versions
                       << ",\"reclaimed_bytes\":" << gr.reclaimed_bytes
-                      << ",\"error\":" << fc::json::quote(gr.error) << "}\n";
+                      << ",\"unproven_consumers\":[";
+            for (size_t i = 0; i < unproven.size(); ++i) {
+                std::cout << (i == 0 ? "" : ",") << fc::json::quote(unproven[i]);
+            }
+            std::cout << "],\"error\":" << fc::json::quote(gr.error) << "}\n";
         } else if (gr.ok) {
             std::cout << "[OK] Asset GC removed " << gr.removed_versions << " versions, "
-                      << gr.removed_staging_dirs << " staging dirs (" << gr.reclaimed_bytes << " bytes)\n";
+                      << gr.removed_staging_dirs << " staging dirs (" << gr.reclaimed_bytes << " bytes)";
+            if (gr.retained_unproven_versions > 0) {
+                std::cout << "; retained " << gr.retained_unproven_versions << " unproven versions";
+            }
+            std::cout << "\n";
+            for (const auto& u : unproven) {
+                std::cout << "  [WARN] Unproven consumer: " << u << "\n";
+            }
         } else {
             std::cerr << "[ERROR] Asset GC failed: " << gr.error << "\n";
         }
@@ -1334,20 +1392,157 @@ int cmd_asset(const std::vector<std::string>& args) {
     return 1;
 }
 
-std::filesystem::path resolve_default_mods_dir(const std::wstring& mods_dir_override) {
-    if (!mods_dir_override.empty()) {
-        return std::filesystem::path(mods_dir_override);
+int cmd_state(const std::vector<std::string>& args) {
+    if (args.size() < 2) {
+        std::cerr << "[ERROR] Specify state subcommand: inspect | migrate | reset | backup\n";
+        return 1;
     }
-    std::error_code ec;
-    const auto rt_dir = std::filesystem::path(default_runtime_dll_path()).parent_path();
-    auto p = rt_dir / L"mods";
-    if (!std::filesystem::exists(p, ec)) {
-        auto parent_mods = rt_dir / L".." / L"mods";
-        if (std::filesystem::exists(parent_mods, ec)) {
-            p = parent_mods;
+    const std::string sub = args[1];
+    bool json_out = false;
+    bool import_assets = false;
+    std::wstring mods_dir_override;
+    std::wstring shared_assets_override;
+    std::wstring source_config_dir;
+    std::wstring legacy_assets_dir;
+    std::wstring out_dir;
+    std::string mod_id;
+
+    for (size_t i = 2; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--json") json_out = true;
+        else if (a == "--import-assets") import_assets = true;
+        else if (a == "--mods-dir" && i + 1 < args.size()) mods_dir_override = utf8_to_wide(args[++i]);
+        else if (a == "--shared-assets-dir" && i + 1 < args.size()) shared_assets_override = utf8_to_wide(args[++i]);
+        else if (a == "--source-config-dir" && i + 1 < args.size()) source_config_dir = utf8_to_wide(args[++i]);
+        else if (a == "--legacy-assets-dir" && i + 1 < args.size()) legacy_assets_dir = utf8_to_wide(args[++i]);
+        else if (a == "--out" && i + 1 < args.size()) out_dir = utf8_to_wide(args[++i]);
+        else if (!a.empty() && a[0] != '-' && mod_id.empty() && sub == "reset") mod_id = a;
+        else {
+            std::cerr << "[ERROR] Unsupported state argument: " << a << "\n";
+            return 1;
         }
     }
-    return p;
+
+    const auto bin_dir = std::filesystem::path(default_runtime_dll_path()).parent_path();
+    const auto roots = resolve_storage_roots(bin_dir, mods_dir_override, shared_assets_override);
+
+    if (!validate_storage_roots(roots, json_out, out_dir)) return 1;
+    if (sub == "inspect") {
+        fc::state::LegacyInspectOptions opt{};
+        opt.install_root = roots.install_root;
+        opt.moddata_root = roots.moddata_root;
+        opt.mods_dir = roots.mods_dir;
+        opt.shared_assets_root = roots.shared_assets_root;
+        if (!source_config_dir.empty()) opt.source_config_dir = std::filesystem::path(source_config_dir);
+        if (!legacy_assets_dir.empty()) opt.legacy_assets_dir = std::filesystem::path(legacy_assets_dir);
+        const auto rep = fc::state::inspect_legacy_state(opt);
+        if (json_out) {
+            std::cout << "{\"ok\":" << (rep.ok ? "true" : "false")
+                      << ",\"target_moddata_root\":" << fc::json::quote(wide_to_utf8(rep.target_moddata_root.wstring()))
+                      << ",\"target_shared_assets_root\":" << fc::json::quote(wide_to_utf8(rep.target_shared_assets_root.wstring()))
+                      << ",\"source_config_dir\":" << fc::json::quote(wide_to_utf8(rep.source_config_dir.wstring()))
+                      << ",\"legacy_assets_dir\":" << fc::json::quote(wide_to_utf8(rep.legacy_assets_dir.wstring()))
+                      << ",\"ready_count\":" << rep.ready_count
+                      << ",\"identical_count\":" << rep.identical_count
+                      << ",\"conflict_count\":" << rep.conflict_count
+                      << ",\"skipped_runtime_entries\":" << rep.skipped_runtime_entries
+                      << ",\"legacy_assets_count\":" << rep.legacy_assets.size()
+                      << ",\"legacy_assets_total_bytes\":" << rep.legacy_assets_total_bytes
+                      << ",\"source_enabled_file\":" << fc::json::quote(wide_to_utf8(rep.source_enabled_file.wstring()))
+                      << ",\"conflicts\":[";
+            bool first = true;
+            for (const auto& f : rep.files) {
+                if (f.status != fc::state::MigrationItemStatus::Conflict) continue;
+                std::cout << (first ? "" : ",") << fc::json::quote(wide_to_utf8(f.target_path.wstring()));
+                first = false;
+            }
+            std::cout << "],\"error\":" << fc::json::quote(rep.error) << "}\n";
+        } else if (rep.ok) {
+            std::cout << "[OK] State inspection | target=" << wide_to_utf8(rep.target_moddata_root.wstring())
+                      << " ready=" << rep.ready_count
+                      << " identical=" << rep.identical_count
+                      << " conflicts=" << rep.conflict_count
+                      << " legacy_assets=" << rep.legacy_assets.size() << "\n";
+            for (const auto& f : rep.files) {
+                if (f.status == fc::state::MigrationItemStatus::Conflict)
+                    std::cout << "Conflict: " << wide_to_utf8(f.target_path.wstring()) << "\n";
+            }
+        } else {
+            std::cerr << "[ERROR] " << rep.error << "\n";
+        }
+        return rep.ok ? 0 : 1;
+    }
+
+    if (sub == "migrate") {
+        fc::state::LegacyMigrateOptions opt{};
+        opt.inspect.install_root = roots.install_root;
+        opt.inspect.moddata_root = roots.moddata_root;
+        opt.inspect.mods_dir = roots.mods_dir;
+        opt.inspect.shared_assets_root = roots.shared_assets_root;
+        if (!source_config_dir.empty()) opt.inspect.source_config_dir = std::filesystem::path(source_config_dir);
+        if (!legacy_assets_dir.empty()) opt.inspect.legacy_assets_dir = std::filesystem::path(legacy_assets_dir);
+        opt.import_legacy_assets = import_assets;
+        const auto r = fc::state::migrate_legacy_state(opt);
+        if (json_out) {
+            std::cout << "{\"ok\":" << (r.ok ? "true" : "false")
+                      << ",\"has_conflicts\":" << (r.has_conflicts ? "true" : "false")
+                      << ",\"migrated_files\":" << r.migrated_files
+                      << ",\"skipped_identical\":" << r.skipped_identical
+                      << ",\"imported_assets\":" << r.imported_assets
+                      << ",\"already_installed_assets\":" << r.already_installed_assets
+                      << ",\"error\":" << fc::json::quote(r.error) << "}\n";
+        } else if (r.ok) {
+            std::cout << "[OK] Migrated " << r.migrated_files << " files (" << r.skipped_identical
+                      << " identical skipped, " << r.imported_assets << " assets imported); source preserved\n";
+        } else {
+            std::cerr << "[ERROR] Migration failed: " << r.error << "\n";
+        }
+        return r.ok ? 0 : (r.has_conflicts ? 2 : 1);
+    }
+
+    if (sub == "reset") {
+        if (mod_id.empty()) {
+            std::cerr << "[ERROR] state reset requires <mod_id>\n";
+            return 1;
+        }
+        std::string err;
+        const bool ok = fc::state::reset_mod_user_state(roots.moddata_root, mod_id, err);
+        if (json_out) {
+            std::cout << "{\"ok\":" << (ok ? "true" : "false")
+                      << ",\"mod_id\":" << fc::json::quote(mod_id)
+                      << ",\"error\":" << fc::json::quote(err) << "}\n";
+        } else if (ok) {
+            std::cout << "[OK] Reset user state for " << mod_id << " (installed mod payload preserved)\n";
+        } else {
+            std::cerr << "[ERROR] State reset failed: " << err << "\n";
+        }
+        return ok ? 0 : 1;
+    }
+
+    if (sub == "backup") {
+        if (out_dir.empty()) {
+            std::cerr << "[ERROR] state backup requires --out <dir>\n";
+            return 1;
+        }
+        const auto r = fc::state::backup_user_state(roots.moddata_root, std::filesystem::path(out_dir));
+        if (json_out) {
+            std::cout << "{\"ok\":" << (r.ok ? "true" : "false")
+                      << ",\"copied_files\":" << r.copied_files
+                      << ",\"copied_bytes\":" << r.copied_bytes
+                      << ",\"skipped_runtime_entries\":" << r.skipped_runtime_entries
+                      << ",\"backup_dir\":" << fc::json::quote(wide_to_utf8(r.backup_dir.wstring()))
+                      << ",\"error\":" << fc::json::quote(r.error) << "}\n";
+        } else if (r.ok) {
+            std::cout << "[OK] Backed up " << r.copied_files << " persistent files ("
+                      << r.copied_bytes << " bytes) to " << wide_to_utf8(r.backup_dir.wstring()) << "\n";
+        } else {
+            std::cerr << "[ERROR] State backup failed: " << r.error << "\n";
+        }
+        return r.ok ? 0 : 1;
+    }
+
+    std::cerr << "[ERROR] Unknown state subcommand: " << sub << "\n";
+    return 1;
 }
 
 int cmd_mod(const std::vector<std::string>& args) {
@@ -1401,14 +1596,17 @@ int cmd_mod(const std::vector<std::string>& args) {
         return 1;
     }
 
-    const std::filesystem::path mods_dir = resolve_default_mods_dir(mods_dir_override);
-    std::filesystem::path shared_root;
-    if (!shared_assets_override.empty()) {
-        shared_root = std::filesystem::path(shared_assets_override);
-    } else {
-        std::string err;
-        fc::assets::default_shared_assets_root(shared_root, err);
+    const auto bin_dir = std::filesystem::path(default_runtime_dll_path()).parent_path();
+    const auto roots = resolve_storage_roots(bin_dir, mods_dir_override, shared_assets_override);
+    if (!validate_storage_roots(roots, json_out)) return 1;
+    fc::state::StateLease writer;
+    std::string lease_error;
+    if (sub != "list" && sub != "verify" && !writer.acquire(roots.moddata_root, false, lease_error)) {
+        std::cerr << "[ERROR] " << lease_error << "\n";
+        return 1;
     }
+    const std::filesystem::path& mods_dir = roots.mods_dir;
+    const std::filesystem::path& shared_root = roots.shared_assets_root;
 
     if (sub == "list" || sub == "verify") {
         fc::conflict::SolveOptions opts{};
@@ -1418,6 +1616,9 @@ int cmd_mod(const std::vector<std::string>& args) {
         opts.runtime_profile = profile;
         opts.check_external_assets = true;
         opts.shared_assets_root = shared_root;
+        opts.moddata_root = roots.moddata_root;
+        opts.default_mods_dir = roots.default_mods_dir;
+        opts.verification_cache_root = roots.verification_cache_root;
 
         const auto plan = fc::audit::resolve_installed_mods(mods_dir, opts);
         const auto& res = plan.resolution;
@@ -1513,7 +1714,8 @@ int cmd_mod(const std::vector<std::string>& args) {
         const bool enable = (sub == "enable");
         bool changed = false;
         std::string err;
-        const bool ok = fc::modmgr::set_mod_enabled(mods_dir, target_id, enable, changed, err);
+        const bool ok = fc::modmgr::set_mod_enabled(
+            mods_dir, target_id, enable, changed, err, roots.moddata_root, roots.default_mods_dir);
         if (json_out) {
             std::cout << "{\"ok\":" << (ok ? "true" : "false")
                       << ",\"id\":" << fc::json::quote(target_id)
@@ -1533,7 +1735,8 @@ int cmd_mod(const std::vector<std::string>& args) {
             std::cerr << "[ERROR] mod install requires --file <path.fcmod|dir>\n";
             return 1;
         }
-        const auto r = fc::modmgr::install_mod_from_archive(file_path, mods_dir, enable_override);
+        const auto r = fc::modmgr::install_mod_from_archive(
+            file_path, mods_dir, enable_override, roots.moddata_root, roots.default_mods_dir);
         if (json_out) {
             std::cout << "{\"ok\":" << (r.ok ? "true" : "false")
                       << ",\"updated_existing\":" << (r.updated_existing ? "true" : "false")
@@ -1560,7 +1763,8 @@ int cmd_mod(const std::vector<std::string>& args) {
             return 1;
         }
         std::string err;
-        const bool ok = fc::modmgr::remove_installed_mod(mods_dir, target_id, err);
+        const bool ok = fc::modmgr::remove_installed_mod(
+            mods_dir, target_id, err, roots.moddata_root, roots.default_mods_dir);
         if (json_out) {
             std::cout << "{\"ok\":" << (ok ? "true" : "false")
                       << ",\"id\":" << fc::json::quote(target_id)
@@ -1594,7 +1798,11 @@ void print_usage() {
               << "  fc_launcher asset import --file <path.fcasset> [--shared-assets-dir <path>] [--expected-id <id>] [--expected-sha256 <hex>] [--json]\n"
               << "  fc_launcher asset verify (--asset-id <id> --sha256 <hex> | --all) [--shared-assets-dir <path>] [--force-rehash] [--json]\n"
               << "  fc_launcher asset list [--shared-assets-dir <path>] [--json]\n"
-              << "  fc_launcher asset gc [--mods-dir <path>] [--shared-assets-dir <path>] [--dry-run] [--json]\n"
+              << "  fc_launcher asset gc [--mods-dir <path>]... [--shared-assets-dir <path>] [--dry-run] [--json]\n"
+              << "  fc_launcher state inspect [--source-config-dir <path>] [--legacy-assets-dir <path>] [--json]\n"
+              << "  fc_launcher state migrate [--source-config-dir <path>] [--legacy-assets-dir <path>] [--import-assets] [--json]\n"
+              << "  fc_launcher state reset <mod_id> [--json]\n"
+              << "  fc_launcher state backup --out <dir> [--json]\n"
               << "  fc_launcher status|stop --pipe <instance-pipe>\n"
               << "  fc_launcher eject  (--pid <pid> | --process <name.exe>) [--dll-name <fc_runtime.dll>] [--pipe <name>]\n"
               << "  fc_launcher ipc <method> [--params <json>] [--pipe <name>]\n"
@@ -1739,6 +1947,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "mod") {
         return cmd_mod(args_vec);
+    }
+
+    if (cmd == "state") {
+        return cmd_state(args_vec);
     }
 
     if (cmd == "eject") {

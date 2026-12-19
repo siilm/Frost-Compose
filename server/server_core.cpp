@@ -1,6 +1,7 @@
 #include "server_core.hpp"
 
 #include "core/json_mini.hpp"
+#include "core/install_root.hpp"
 
 #include <windows.h>
 
@@ -221,7 +222,8 @@ bool is_path_same_or_inside(const fs::path& root, const fs::path& candidate) {
 bool parse_server_config_json(std::string_view json_text,
                               const fs::path&  base_dir,
                               ServerConfig&    out_cfg,
-                              std::string&     out_error) {
+                              std::string&     out_error,
+                              const fs::path&  default_install_root) {
     out_cfg = ServerConfig{};
     out_error.clear();
 
@@ -264,10 +266,16 @@ bool parse_server_config_json(std::string_view json_text,
     }
     out_cfg.game_assets_dir = resolve_path_u8(base_dir, s);
 
+    if (fc::json::extract_string_param(json_text, "launcher_exe", s) && !trim_ascii(s).empty()) {
+        out_cfg.launcher_exe = resolve_path_u8(base_dir, s);
+    }
+    const auto root = out_cfg.launcher_exe.empty()
+        ? (default_install_root.empty() ? base_dir : default_install_root)
+        : fc::install_root(fs::path(utf8_to_wide(out_cfg.launcher_exe)).parent_path());
     if (fc::json::extract_string_param(json_text, "mods_dir", s) && !trim_ascii(s).empty()) {
         out_cfg.mods_dir = resolve_path_u8(base_dir, s);
     } else {
-        out_cfg.mods_dir = resolve_path_u8(base_dir, "mods");
+        out_cfg.mods_dir = resolve_path_u8(root, "mods");
     }
 
     if (fc::json::extract_string_param(json_text, "shared_assets_dir", s) && !trim_ascii(s).empty()) {
@@ -275,9 +283,6 @@ bool parse_server_config_json(std::string_view json_text,
     }
     if (fc::json::extract_string_param(json_text, "runtime_dll", s) && !trim_ascii(s).empty()) {
         out_cfg.runtime_dll = resolve_path_u8(base_dir, s);
-    }
-    if (fc::json::extract_string_param(json_text, "launcher_exe", s) && !trim_ascii(s).empty()) {
-        out_cfg.launcher_exe = resolve_path_u8(base_dir, s);
     }
     if (fc::json::extract_string_param(json_text, "extra_args", s)) {
         out_cfg.extra_args = trim_ascii(s);
@@ -373,10 +378,14 @@ bool parse_server_config_json(std::string_view json_text,
 
     // Storage boundary guard: logs must NEVER reside inside protected trees.
     const fs::path log_dir_p(utf8_to_wide(out_cfg.log.dir));
+    const fs::path eff_shared_p = out_cfg.shared_assets_dir.empty()
+        ? fs::path(utf8_to_wide(resolve_path_u8(root, "shared_assets")))
+        : fs::path(utf8_to_wide(out_cfg.shared_assets_dir));
     if (is_path_same_or_inside(fs::path(utf8_to_wide(out_cfg.game_assets_dir)), log_dir_p) ||
         is_path_same_or_inside(fs::path(utf8_to_wide(out_cfg.datapack_dir)), log_dir_p) ||
-        is_path_same_or_inside(fs::path(utf8_to_wide(out_cfg.mods_dir)), log_dir_p)) {
-        out_error = "log.dir must not reside inside game_assets_dir, datapack_dir, or mods_dir";
+        is_path_same_or_inside(fs::path(utf8_to_wide(out_cfg.mods_dir)), log_dir_p) ||
+        is_path_same_or_inside(eff_shared_p, log_dir_p)) {
+        out_error = "log.dir must not reside inside game_assets_dir, datapack_dir, mods_dir, or shared_assets_dir";
         return false;
     }
 

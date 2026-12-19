@@ -411,8 +411,11 @@ public sealed class DedicatedInstanceViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            var store = StateMigrationService.ResolveStore(_launcher.RepoRoot, _envService.LoadSettings());
+            StateMigrationService.ValidateRoots(_modRegistry, store, gameDir, _envService.DatapackDir);
             var (_, resolution) = await Task.Run(() =>
-                _modRegistry.DiscoverAllModsWithResolution([], forceLaunch: false, runtimeProfile: "server"));
+                _modRegistry.DiscoverAllModsWithResolution([], forceLaunch: false, runtimeProfile: "server",
+                    modDataRoot: _modRegistry.ModDataRoot, sharedAssetsRoot: store));
 
             if (resolution.HasFatalErrors)
             {
@@ -450,7 +453,7 @@ public sealed class DedicatedInstanceViewModel : ObservableObject, IDisposable
                 instanceId,
                 pipeName,
                 forceLaunch,
-                _devMode);
+                _devMode, modsDir: _modRegistry.ModsDirectory, sharedAssetsDir: store);
 
             bool parsed = TryParseLaunchResult(res.Output, out int pid, out string actualPipe, out string actualId, out long stage0Ms, out string parsedErr);
             if (!res.Ok || !parsed)

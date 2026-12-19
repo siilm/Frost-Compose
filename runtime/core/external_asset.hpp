@@ -39,6 +39,10 @@ struct ImportAssetOptions {
     std::string expected_host_build;
     /* Optional deterministic fault-injection limit for recovery tests (0 = disabled). */
     uint64_t    abort_after_bytes = 0;
+    /* Optional out-of-tree verification cache root (default: <mods-data>/@fc/asset-verification). */
+    std::filesystem::path verification_cache_root;
+    /* Optional consumer mods_dir to register in store maintenance metadata for cross-install GC safety. */
+    std::filesystem::path consumer_mods_dir;
 };
 
 struct ImportAssetResult {
@@ -59,11 +63,25 @@ enum class AssetVerifyStatus : uint32_t {
     IoError         = 4
 };
 
+class AssetStoreReadLease;
+
+struct VerifyAssetOptions {
+    uint64_t              expected_size = 0;
+    std::string           expected_host_build;
+    bool                  force_rehash = false;
+    /* Optional out-of-tree verification cache root (default: <mods-data>/@fc/asset-verification). */
+    std::filesystem::path verification_cache_root;
+    /* Test hook: simulate non-USN volume (disables USN fast path and forces full streaming SHA-256). */
+    bool                  disable_usn_fast_path = false;
+    AssetStoreReadLease*  lease = nullptr;
+};
+
 struct VerifyAssetResult {
     AssetVerifyStatus     status = AssetVerifyStatus::Missing;
     bool                  reused_trust_record = false;
     bool                  rehashed = false;
     bool                  tampered = false;
+    bool                  trust_cache_written = false;
     uint64_t              payload_bytes_read = 0;
     std::filesystem::path installed_dir;
     std::filesystem::path payload_path;
@@ -82,9 +100,38 @@ struct GcAssetsResult {
     bool                     ok = false;
     size_t                   removed_versions = 0;
     size_t                   removed_staging_dirs = 0;
+    size_t                   retained_unproven_versions = 0;
     uint64_t                 reclaimed_bytes = 0;
     std::vector<std::string> removed_entries;
+    std::vector<std::string> warnings;
     std::string              error;
+};
+
+/*
+ * Read-only runtime lease on a shared_assets store (never creates or modifies files in shared_assets).
+ * Holds a shared-read handle on existing .maintenance.lock (if present) and pins active asset files
+ * so concurrent maintenance (import/gc) from this or another installation cannot delete or mutate them.
+ */
+class AssetStoreReadLease {
+public:
+    AssetStoreReadLease() = default;
+    ~AssetStoreReadLease();
+    AssetStoreReadLease(const AssetStoreReadLease&) = delete;
+    AssetStoreReadLease& operator=(const AssetStoreReadLease&) = delete;
+    AssetStoreReadLease(AssetStoreReadLease&& other) noexcept;
+    AssetStoreReadLease& operator=(AssetStoreReadLease&& other) noexcept;
+
+    bool acquire(const std::filesystem::path& shared_assets_root, std::string& out_error);
+    bool pin_asset_files(const std::filesystem::path& installed_dir,
+                         const std::filesystem::path& payload_path,
+                         std::string&                 out_error);
+    void release() noexcept;
+    bool active() const noexcept { return active_; }
+
+private:
+    bool               active_ = false;
+    void*              lock_handle_ = nullptr;
+    std::vector<void*> pinned_handles_;
 };
 
 bool is_valid_asset_token(std::string_view token);
@@ -93,8 +140,21 @@ bool is_valid_semver(std::string_view ver);
 bool is_valid_required_scope(std::string_view scope);
 bool is_valid_sync_policy(std::string_view policy);
 
-/* Default per-user external asset store: %LOCALAPPDATA%/FrostCompose/shared_assets */
+/* Default portable external asset store: <launcher>/shared_assets */
 bool default_shared_assets_root(std::filesystem::path& out_root, std::string& out_error);
+std::filesystem::path default_shared_assets_root_for(const std::filesystem::path& install_root);
+
+/* Legacy %LOCALAPPDATA%/FrostCompose/shared_assets path (explicit migration inspection only). */
+bool legacy_localappdata_shared_assets_root(std::filesystem::path& out_root, std::string& out_error);
+
+/* Deterministic store identity key (32-char lowercase hex SHA-256 of canonical store path). */
+std::string compute_store_identity_key(const std::filesystem::path& shared_assets_root);
+
+/* Resolve out-of-tree verification cache record path for a store + asset version. */
+std::filesystem::path resolve_verification_record_path(const std::filesystem::path& verification_cache_root,
+                                                       const std::filesystem::path& shared_assets_root,
+                                                       std::string_view             asset_id,
+                                                       std::string_view             sha256);
 
 /*
  * Streaming ZIP/ZIP64 Store import into shared_assets/<asset_id>/<sha256>/.
@@ -107,28 +167,52 @@ ImportAssetResult import_fcasset_archive(const std::filesystem::path& archive_pa
                                          const ImportAssetOptions&    opts = {});
 
 /*
- * Verify an installed asset at shared_assets/<asset_id>/<sha256>/.
- * Reuses trust record with zero payload disk reads ONLY when trust record self-check,
+ * Verify an installed asset at shared_assets/<asset_id>/<sha256>/ without mutating shared_assets/.
+ * Reads/writes verification cache records ONLY under verification_cache_root (<mods-data>/@fc/asset-verification/).
+ * Reuses trust record with zero payload disk reads ONLY when store identity, trust record self-check,
  * reparse-point check, VolumeSerial/FileId/Size/LastWriteTime, and NTFS USN all match.
- * Falls back to full streaming SHA-256 rehash whenever uncertain or changed.
+ * Falls back to full streaming SHA-256 rehash whenever uncertain, non-USN, moved, or changed.
+ * If the verification cache is unwritable, full SHA-256 verification still succeeds without caching.
  */
+VerifyAssetResult verify_installed_asset(const std::filesystem::path& shared_assets_root,
+                                         std::string_view             asset_id,
+                                         std::string_view             expected_sha256,
+                                         const VerifyAssetOptions&    opts);
+
 VerifyAssetResult verify_installed_asset(const std::filesystem::path& shared_assets_root,
                                          std::string_view             asset_id,
                                          std::string_view             expected_sha256,
                                          uint64_t                     expected_size = 0,
                                          std::string_view             expected_host_build = "",
-                                         bool                         force_rehash = false);
+                                         bool                         force_rehash = false,
+                                         const std::filesystem::path& verification_cache_root = {});
 
 /* List installed asset versions under shared_assets/. */
-std::vector<InstalledAssetSummary> list_installed_assets(const std::filesystem::path& shared_assets_root);
+std::vector<InstalledAssetSummary> list_installed_assets(
+    const std::filesystem::path& shared_assets_root,
+    const std::filesystem::path& verification_cache_root = {});
 
 /*
- * Safely garbage-collect unreferenced <asset_id>/<sha256>/ directories and stale .staging/ entries.
- * referenced_pairs contains lowercase (asset_id, sha256) pairs still required by installed mods.
+ * Collect all referenced (asset_id, sha256) pairs across caller's mods_dir(s) and any
+ * store-registered consumer installations (.store_consumers.json). Any consumer whose manifests
+ * cannot be verified is reported in out_unproven_consumers so GC retains versions conservatively.
  */
-GcAssetsResult gc_unreferenced_assets(const std::filesystem::path&                  shared_assets_root,
+bool collect_store_referenced_assets(const std::filesystem::path&                        shared_assets_root,
+                                     const std::vector<std::filesystem::path>&           mods_dirs,
+                                     std::set<std::pair<std::string, std::string>>&      out_referenced_pairs,
+                                     std::vector<std::string>&                           out_unproven_consumers,
+                                     std::string&                                        out_error);
+
+/*
+ * Safely garbage-collect unreferenced <asset_id>/<sha256>/ versions and stale .staging/ entries.
+ * referenced_pairs contains lowercase (asset_id, sha256) pairs still required by installed mods.
+ * If retain_all_due_to_unproven is true, only cleans abandoned .staging/ and retains all versions.
+ */
+GcAssetsResult gc_unreferenced_assets(const std::filesystem::path&                        shared_assets_root,
                                       const std::set<std::pair<std::string, std::string>>& referenced_pairs,
-                                      bool                                          dry_run = false);
+                                      bool                                                dry_run = false,
+                                      bool                                                retain_all_due_to_unproven = false,
+                                      const std::vector<std::filesystem::path>&            consumers = {});
 
 /*
  * Deterministic shared external asset consistency snapshot hash for a mod.

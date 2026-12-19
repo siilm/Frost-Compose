@@ -53,7 +53,7 @@ Frost Compose **不使用** `.fbmod` 差分格式或 `dinput8.dll` 代理劫持�
 ```text
 <mod-id>.fcmod  （标准 Zip 归档，解压至只读的 mods/<mod-id>/）
 ├── mod.json                    # [必需] 唯一清单与冲突契约（schema_version = 4）
-├── defaults/config.json        # [可选] 只读默认配置（用户覆盖写入 <launcher>/config/<id>/）
+├── defaults/config.json        # [可选] 只读默认配置（用户覆盖写入 <launcher>/mods-data/<id>/）
 ├── runtime/<my_mod>.dll        # [载荷 1: Code]   原生 x64 C-ABI v4 动态库
 ├── rules/*.json                # [载荷 2: Rules]  零代码世界/资产规则
 ├── assets/...                  # [载荷 3: Assets] 原生资产覆盖载荷（与 mod.json assets[] 绑定）
@@ -77,3 +77,5 @@ Frost Compose **不使用** `.fbmod` 差分格式或 `dinput8.dll` 代理劫持�
 2. **禁止硬编码其他模组 ID 在框架内核中**：模组间协作、互斥或退让必须声明在各自的 `mod.json`（`depends` / `conflicts` / `compatible_with` / `load_after`）或运行期通过 `FcHostApi` 探测与仲裁。
 3. **零外部运行时 DLL 泄漏**：MinGW-w64 UCRT64 编译出的原生 DLL 必须静态链接运行库（`-static-libgcc -static-libstdc++ -Wl,-Bstatic -lstdc++ -lwinpthread` 或 `-mcrtdll=ucrtbase`），使用 `objdump -p` 确认导入表不含 `libstdc++-6.dll`、`libgcc_s_*.dll`、`libwinpthread-1.dll`。
 4. **启动期最晚暴露冲突**：逻辑资源与 Hook 键必须在 `fc_mod_init_v4()` 同步占领（`claim_resource` / `hook_inline`）；发生未豁免独占冲突应返回 `FC_ERR_CONFLICT`，由宿主自动回滚并展示给用户。
+
+参阅[便携数据管理](../portable-state.md)了解显式迁移、共享仓与只读边界。

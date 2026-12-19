@@ -45,8 +45,54 @@ struct SaveConfigResult {
 /* Validate safe mod / instance token (no path traversal, no reserved DOS names). */
 bool is_valid_token(std::string_view token);
 
-/* Writable root: <launcher>/config */
+/* Writable root: <launcher>/mods-data */
+// Shared for a running instance or a writer, exclusive for offline maintenance.
+class StateLease {
+public:
+    StateLease() = default;
+    StateLease(const StateLease&) = delete;
+    StateLease& operator=(const StateLease&) = delete;
+    ~StateLease() { release(); }
+    bool acquire(const std::filesystem::path& root, bool exclusive, std::string& error);
+    void release() noexcept;
+private:
+    void* handle_ = nullptr;
+};
+
 bool default_moddata_root(std::filesystem::path& out_root, std::string& out_error);
+std::filesystem::path default_moddata_root_for(const std::filesystem::path& install_root);
+
+/* Framework-reserved state directory: <moddata_root>/@fc */
+std::filesystem::path fc_state_dir(const std::filesystem::path& moddata_root);
+
+/* Discardable machine-local asset verification cache: <moddata_root>/@fc/asset-verification */
+std::filesystem::path default_verification_cache_root(const std::filesystem::path& moddata_root);
+
+/*
+ * Resolve enabled_mods selection file path outside mods/.
+ * - For default mods_dir (<install_root>/mods): <moddata_root>/@fc/enabled_mods.json
+ * - For explicit other --mods-dir: <moddata_root>/@fc/selections/<sha256>.json
+ * Rejects reparse points along the @fc path.
+ */
+bool resolve_enabled_mods_path(const std::filesystem::path& mods_dir,
+                               const std::filesystem::path& moddata_root,
+                               const std::filesystem::path& default_mods_dir,
+                               std::filesystem::path&       out_path,
+                               std::string&                 out_error,
+                               bool                         create_parent = false);
+
+/*
+ * Ensure candidate writable state path does not overlap any protected read-only tree
+ * (game directory, Datapack, mods payloads, installed shared_assets), resolving links first.
+ */
+bool validate_state_dir_not_protected(const std::filesystem::path&              candidate_dir,
+                                      const std::vector<std::filesystem::path>& protected_dirs,
+                                      std::string&                              out_error);
+
+/* Reset ONLY a single mod's user state (<moddata_root>/<mod_id>/), never touching mods/ or @fc/. */
+bool reset_mod_user_state(const std::filesystem::path& moddata_root,
+                          std::string_view             mod_id,
+                          std::string&                 out_error);
 
 /*
  * Resolve (and optionally create) an externalized per-mod state directory.
@@ -87,7 +133,7 @@ bool canonicalize_sync_config_json(std::string_view                effective_jso
 
 /*
  * Compute GameplayConfigHash over effective (defaults + override) synchronized fields.
- * Never mutates mods/<id>/; reads defaults read-only and override from config/<id>/config.json.
+ * Never mutates mods/<id>/; reads defaults read-only and override from mods-data/<id>/config.json.
  */
 bool compute_effective_gameplay_config_hash(const std::filesystem::path&    mod_dir,
                                             const std::filesystem::path&    moddata_root,
@@ -99,7 +145,7 @@ bool compute_effective_gameplay_config_hash(const std::filesystem::path&    mod_
                                             std::string&                    out_hex,
                                             std::string&                    out_error);
 
-/* Load defaults + override + current revision metadata from config/<id>/. */
+/* Load defaults + override + current revision metadata from mods-data/<id>/. */
 LoadedConfigState load_mod_config_state(const std::filesystem::path& mod_dir,
                                         const std::filesystem::path& moddata_root,
                                         std::string_view             mod_id,

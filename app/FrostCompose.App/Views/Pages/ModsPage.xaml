@@ -26,10 +26,18 @@
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button Content="打开目录"
-                            Style="{StaticResource SubtleButton}"
-                            Margin="0,0,6,0"
-                            Command="{Binding OpenModsFolderCommand}"/>
+                    <Button Content="数据管理 ▾" Style="{StaticResource SubtleButton}" Margin="0,0,6,0" Click="DataMenu_Click">
+                        <Button.ContextMenu>
+                            <ContextMenu>
+                                <MenuItem Header="打开模组目录" Tag="open" Click="DataAction_Click"/>
+                                <MenuItem Header="备份模组数据" Tag="backup" Click="DataAction_Click"/>
+                                <MenuItem Header="检查并导入旧数据…" Tag="migrate" Click="DataAction_Click"/>
+                                <Separator/>
+                                <MenuItem Header="沿用旧资产仓…" Tag="legacy" Click="DataAction_Click"/>
+                                <MenuItem Header="使用便携资产仓…" Tag="portable" Click="DataAction_Click"/>
+                            </ContextMenu>
+                        </Button.ContextMenu>
+                    </Button>
                     <Button Content="校验/清理资产"
                             Style="{StaticResource SubtleButton}"
                             Margin="0,0,6,0"
@@ -191,6 +199,8 @@
                                                 Margin="0,0,6,0"
                                                 Visibility="{Binding HasConfigUi, Converter={StaticResource BoolToVis}}"
                                                 Click="OpenModConfig_Click"/>
+                                        <Button Content="重置…" Click="ResetData_Click" Margin="0,0,6,0"
+                                                Style="{StaticResource SubtleButton}"/>
                                         <Button Content="移除"
                                                 Style="{StaticResource DangerSubtleButton}"
                                                 IsEnabled="{Binding IsLoaded, Converter={StaticResource InvBool}}"

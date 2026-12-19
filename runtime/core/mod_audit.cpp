@@ -1,5 +1,6 @@
 #include "core/mod_audit.hpp"
 #include "core/external_asset.hpp"
+#include "core/mod_manager.hpp"
 #include "core/mod_state.hpp"
 #include "core/json_mini.hpp"
 
@@ -280,6 +281,19 @@ ModAuditResult audit_mod_manifest(const fc::conflict::ModManifest& mod) {
         out.diagnostic_kind = "manifest_audit_violation";
         out.reason = "mod.json v4 requires a valid network object (side: both|client_only|server_only, "
                      "scope: visual_only|gameplay_shared|server_logic|client_tool)";
+        return out;
+    }
+
+    // Expose an atomic BF1 allocation profile, never a mod-provided command line.
+    const auto& settings = mod.startup_settings;
+    if (!settings.empty() &&
+        (!has_code || side != "both" || scope != "gameplay_shared" || settings.size() != 1 ||
+         (settings.front() != "network_slots=70" && settings.front() != "network_slots=256"))) {
+        out.ok = false;
+        out.audit_violation = true;
+        out.network_tier = fc::conflict::NetworkTier::GameplayShared;
+        out.diagnostic_kind = "manifest_audit_violation";
+        out.reason = "Invalid startup_settings or incompatible network declaration";
         return out;
     }
 
@@ -608,35 +622,27 @@ ModPlan resolve_installed_mods(const std::filesystem::path& mods_dir, const conf
     };
     try {
         std::string error;
-        if (!state::default_moddata_root(plan.data_root, error)) {
+        if (!options.moddata_root.empty()) {
+            plan.data_root = options.moddata_root;
+        } else if (!state::default_moddata_root(plan.data_root, error)) {
             fail("", error);
             return plan;
         }
-        std::set<std::string> enabled;
-        const auto list = mods_dir / L"enabled_mods.json";
-        const bool explicit_list = fs::exists(list);
-        if (explicit_list) {
-            std::string raw;
-            size_t i = 0;
-            if (!read(list, raw)) { fail("", "Cannot read enabled_mods.json"); return plan; }
-            json::detail::skip_ws(raw, i);
-            if (i == raw.size() || raw[i++] != '[') { fail("", "Invalid enabled_mods.json"); return plan; }
-            json::detail::skip_ws(raw, i);
-            while (i < raw.size() && raw[i] != ']') {
-                std::string id;
-                if (!json::detail::parse_string(raw, i, id)) { fail("", "Invalid enabled mod ID"); return plan; }
-                enabled.insert(conflict::to_lower_ascii(trim_ascii(id)));
-                json::detail::skip_ws(raw, i);
-                if (i == raw.size() || raw[i] != ',') break;
-                ++i;
-                json::detail::skip_ws(raw, i);
-            }
-            if (i == raw.size() || raw[i++] != ']') { fail("", "Invalid enabled_mods.json"); return plan; }
-            json::detail::skip_ws(raw, i);
-            if (i != raw.size()) { fail("", "Invalid enabled_mods.json"); return plan; }
+        std::vector<std::string> enabled_vec;
+        bool explicit_list = false;
+        if (!fc::modmgr::read_enabled_mods(mods_dir, enabled_vec, explicit_list, error,
+                                           plan.data_root, options.default_mods_dir)) {
+            fail("", error.empty() ? "Invalid enabled_mods.json" : error);
+            return plan;
+        }
+        std::set<std::string> enabled(enabled_vec.begin(), enabled_vec.end());
+        conflict::SolveOptions effective_options = options;
+        effective_options.moddata_root = plan.data_root;
+        if (effective_options.verification_cache_root.empty()) {
+            effective_options.verification_cache_root = state::default_verification_cache_root(plan.data_root);
         }
         if (!fs::exists(mods_dir)) {
-            plan.resolution = conflict::solve_mod_graph({}, options);
+            plan.resolution = conflict::solve_mod_graph({}, effective_options);
             return plan;
         }
         for (const auto& entry : fs::directory_iterator(mods_dir)) {
@@ -660,7 +666,7 @@ ModPlan resolve_installed_mods(const std::filesystem::path& mods_dir, const conf
             }
             plan.manifests.push_back(std::move(m));
         }
-        plan.resolution = conflict::solve_mod_graph(plan.manifests, options);
+        plan.resolution = conflict::solve_mod_graph(plan.manifests, effective_options);
         for (auto& st : plan.resolution.mods) {
             if (st.state != conflict::LifecycleState::Active) continue;
             const auto key = conflict::to_lower_ascii(st.id);

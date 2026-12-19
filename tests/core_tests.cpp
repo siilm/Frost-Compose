@@ -25,6 +25,8 @@
 #include "core/mod_audit.hpp"
 #include "core/mod_manager.hpp"
 #include "core/mod_state.hpp"
+#include "core/install_root.hpp"
+#include "core/state_migration.hpp"
 #include "core/pattern_scanner.hpp"
 #include "core/pe_info.hpp"
 #include "core/resource_registry.hpp"
@@ -569,7 +571,7 @@ void test_conflict_solver_shared_vectors() {
     };
 
     const auto vec_objs = split_array(vectors_arr);
-    EXPECT_TRUE(vec_objs.size() == 25u);
+    EXPECT_TRUE(vec_objs.size() == 32u);
 
     for (const auto& vobj : vec_objs) {
         std::string vname;
@@ -604,6 +606,10 @@ void test_conflict_solver_shared_vectors() {
         std::string exp_obj;
         EXPECT_TRUE(fc::json::extract_raw_param(vobj, "expect", exp_obj));
 
+        std::string exp_slots;
+        if (fc::json::extract_string_param(exp_obj, "network_slots", exp_slots)) {
+            EXPECT_TRUE(res.network_slots == exp_slots);
+        }
         bool exp_fatal = false, exp_sem = false, exp_norm = false, exp_force = false;
         EXPECT_TRUE(fc::json::extract_bool_param(exp_obj, "has_fatal_errors", exp_fatal));
         EXPECT_TRUE(fc::json::extract_bool_param(exp_obj, "has_semantic_conflicts", exp_sem));
@@ -1065,6 +1071,77 @@ void test_mod_audit_and_fingerprint() {
     fs::remove_all(tmp_root, ec);
 }
 
+void test_portable_state() {
+    namespace fs = std::filesystem;
+    using namespace fc::state;
+    const auto root = fs::temp_directory_path() / (L"fc \u4e2d\u6587 " + std::to_wstring(GetCurrentProcessId()));
+    const auto mods = root / "mods", data = root / "mods-data", other = root / "other";
+    const auto old = root / "config" / "portable", dst = data / "portable";
+    const auto enabled = data / "@fc" / "enabled_mods.json";
+    fs::create_directories(mods);
+    fs::create_directories(other);
+    EXPECT_TRUE(fc::install_root(root) == root && fc::install_root(root / "bin") == root);
+    EXPECT_TRUE(fc::install_root(root / "build" / "") == root);
+    EXPECT_TRUE(default_moddata_root_for(root) == data);
+    EXPECT_TRUE(fc::assets::default_shared_assets_root_for(root) == root / "shared_assets");
+    std::string why;
+    EXPECT_TRUE(!validate_state_dir_not_protected(mods / "nested", {mods}, why));
+    std::vector<std::string> ids;
+    bool present = true;
+    EXPECT_TRUE(fc::modmgr::read_enabled_mods(mods, ids, present, why, data) && !present);
+    EXPECT_TRUE(fc::modmgr::write_enabled_mods_atomic(mods, {}, why, data));
+    EXPECT_TRUE(fc::modmgr::read_enabled_mods(mods, ids, present, why, data) && present && ids.empty());
+    EXPECT_TRUE(fs::is_empty(mods));
+    std::ofstream(enabled) << R"(["portable",])";
+    EXPECT_TRUE(!fc::modmgr::read_enabled_mods(mods, ids, present, why, data));
+    EXPECT_TRUE(fc::modmgr::read_enabled_mods(other, ids, present, why, data) && !present);
+    fs::remove(enabled);
+    fs::create_directories(old / "weapon_profiles");
+    for (auto dir : {"logs", "cache", "workspaces"}) {
+        fs::create_directories(old / dir);
+        std::ofstream(old / dir / "skip") << "junk";
+    }
+    std::ofstream(old / "weapon_profiles" / "a.json") << "{}";
+    std::ofstream(old / "config.json") << "{}";
+    std::ofstream(old / "config.meta.json") << R"({"revision":1})";
+    std::ofstream(other / "enabled_mods.json") << R"(["portable"])";
+    LegacyMigrateOptions opt{};
+    opt.inspect.install_root = root;
+    opt.inspect.mods_dir = other;
+    opt.inspect.inspect_legacy_assets = false;
+    fs::rename(old / "config.json", old / "config.tmp");
+    EXPECT_TRUE(!inspect_legacy_state(opt.inspect).ok);
+    fs::rename(old / "config.tmp", old / "config.json");
+    auto preview = inspect_legacy_state(opt.inspect);
+    EXPECT_TRUE(preview.ok && preview.ready_count == 4 && !fs::exists(dst));
+    StateLease run, second;
+    EXPECT_TRUE(run.acquire(data, false, why) && second.acquire(data, false, why));
+    EXPECT_TRUE(!migrate_legacy_state(opt).ok);
+    run.release();
+    second.release();
+    opt.abort_after_files = 1;
+    EXPECT_TRUE(!migrate_legacy_state(opt).ok && !fs::exists(dst));
+    opt.abort_after_files = 0;
+    fs::create_directory(data / "@fc" / "migration.json");
+    EXPECT_TRUE(!migrate_legacy_state(opt).ok && !fs::exists(dst / "config.json"));
+    fs::remove(data / "@fc" / "migration.json");
+    auto result = migrate_legacy_state(opt);
+    EXPECT_TRUE(result.ok && result.migrated_files == 4 && fs::exists(old / "config.json"));
+    EXPECT_TRUE(fs::exists(dst / "config.meta.json") && !fs::exists(dst / "logs"));
+    EXPECT_TRUE(!fs::exists(enabled) && fc::modmgr::read_enabled_mods(other, ids, present, why, data) && present && ids.size() == 1);
+    EXPECT_TRUE(migrate_legacy_state(opt).skipped_identical == 4);
+    std::ofstream(old / "config.json") << R"({"changed":true})";
+    EXPECT_TRUE(migrate_legacy_state(opt).has_conflicts && fs::file_size(dst / "config.json") == 2);
+    fs::create_directory(dst / "cache");
+    std::ofstream(dst / "cache" / "skip") << "junk";
+    const auto backup = backup_user_state(data, root / "backup");
+    EXPECT_TRUE(backup.ok && backup.copied_files == 4);
+    EXPECT_TRUE(!backup_user_state(data, root / "backup").ok);
+    EXPECT_TRUE(!reset_mod_user_state(data, "@fc", why));
+    EXPECT_TRUE(reset_mod_user_state(data, "portable", why) && !fs::exists(dst) && fs::exists(data / "@fc" / "migration.json"));
+    fs::remove_all(root);
+}
+
 void test_mod_state_concurrency_and_readonly_failure() {
     namespace fs = std::filesystem;
     const fs::path tmp_root = fs::temp_directory_path() / L"fc_test_mod_state_v03";
@@ -1084,7 +1161,7 @@ void test_mod_state_concurrency_and_readonly_failure() {
     EXPECT_TRUE(fc::state::canonicalize_sync_config_json(R"({"scale":0.00001})", {}, normalized, err));
     EXPECT_TRUE(normalized == R"({"scale":1.0000000000000001e-05})");
     fs::path actual, workspace;
-    EXPECT_TRUE(fc::state::default_moddata_root(actual, err) && actual.filename() == L"config");
+    EXPECT_TRUE(fc::state::default_moddata_root(actual, err) && actual.filename() == L"mods-data");
     EXPECT_TRUE(fc::state::resolve_mod_data_dir(moddata_root, "State-Mod", fc::state::ModDataKind::Config, "", actual, err));
     EXPECT_TRUE(actual == moddata_root / L"state-mod");
     EXPECT_TRUE(fc::state::resolve_mod_data_dir(moddata_root, "state-mod", fc::state::ModDataKind::Workspace, "A", workspace, err));
@@ -1161,21 +1238,63 @@ void test_external_asset_pipeline_large_tamper_recovery_and_gc() {
     EXPECT_TRUE(fs::exists(shared_root / L".staging", ec));
 
     // Retry clean import succeeds and publishes atomically
-    const auto imp = import_fcasset_archive(small_arc, shared_root);
+    ImportAssetOptions test_import{};
+    test_import.verification_cache_root = tmp_root / "import-cache";
+    const auto imp = import_fcasset_archive(small_arc, shared_root, test_import);
     EXPECT_TRUE(imp.ok && !imp.already_installed);
     EXPECT_TRUE(imp.payload_bytes_read == 65536u);
     const std::string valid_sha = imp.manifest.sha256;
 
     // Re-importing same version preserves active version without overwriting in place
-    const auto imp_dup = import_fcasset_archive(small_arc, shared_root);
+    const auto imp_dup = import_fcasset_archive(small_arc, shared_root, test_import);
     EXPECT_TRUE(imp_dup.ok && imp_dup.already_installed);
 
     // Cold-start verify reuses trust record with 0 bytes payload read (on NTFS with USN)
-    const auto vr_cold = verify_installed_asset(shared_root, "synth-nav-small", valid_sha, 65536u, "5161504", false);
+    const auto vr_cold = verify_installed_asset(shared_root, "synth-nav-small", valid_sha, 65536u, "5161504", false, test_import.verification_cache_root);
     EXPECT_TRUE(vr_cold.status == AssetVerifyStatus::Ok);
     if (vr_cold.reused_trust_record) {
         EXPECT_TRUE(vr_cold.payload_bytes_read == 0u);
     }
+
+    const auto cache = tmp_root / "verify-cache";
+    VerifyAssetOptions vopts{};
+    vopts.verification_cache_root = cache;
+    auto cold = verify_installed_asset(shared_root, "synth-nav-small", valid_sha, vopts);
+    EXPECT_TRUE(cold.rehashed && cold.payload_bytes_read == 65536u && cold.trust_cache_written);
+    EXPECT_TRUE(!fs::exists(cold.installed_dir / ".fcasset_trust.json"));
+    auto warm = verify_installed_asset(shared_root, "synth-nav-small", valid_sha, vopts);
+    EXPECT_TRUE(warm.payload_bytes_read == (warm.reused_trust_record ? 0u : 65536u));
+    vopts.disable_usn_fast_path = true;
+    EXPECT_TRUE(verify_installed_asset(shared_root, "synth-nav-small", valid_sha, vopts).payload_bytes_read == 65536u);
+    vopts.disable_usn_fast_path = false;
+    vopts.verification_cache_root = small_arc;
+    auto readonly = verify_installed_asset(shared_root, "synth-nav-small", valid_sha, vopts);
+    EXPECT_TRUE(readonly.status == AssetVerifyStatus::Ok && readonly.rehashed && !readonly.trust_cache_written);
+    const auto other = tmp_root / "store-b";
+    const auto consumer = tmp_root / "installation-b" / "mods";
+    fs::create_directories(consumer);
+    ImportAssetOptions io{};
+    io.consumer_mods_dir = consumer;
+    io.verification_cache_root = cache;
+    EXPECT_TRUE(import_fcasset_archive(small_arc, other, io).ok);
+    EXPECT_TRUE(resolve_verification_record_path(cache, other, "synth-nav-small", valid_sha) !=
+                resolve_verification_record_path(cache, shared_root, "synth-nav-small", valid_sha));
+    fs::remove(consumer);
+    EXPECT_TRUE(gc_unreferenced_assets(other, {}, false, false, {tmp_root}).retained_unproven_versions == 1);
+    AssetStoreReadLease reader;
+    std::string why;
+    EXPECT_TRUE(reader.acquire(other, why));
+    EXPECT_TRUE(!gc_unreferenced_assets(other, {}).ok && !import_fcasset_archive(small_arc, other, io).ok);
+    reader.release();
+    fs::remove(other / ".maintenance.lock");
+    EXPECT_TRUE(reader.acquire(other, why));
+    vopts.lease = &reader;
+    auto pinned = verify_installed_asset(other, "synth-nav-small", valid_sha, vopts);
+    EXPECT_TRUE(pinned.status == AssetVerifyStatus::Ok && !fs::exists(other / ".maintenance.lock"));
+    EXPECT_TRUE(!DeleteFileW(pinned.payload_path.c_str()));
+    reader.release();
+    std::cout << "[IO] import=" << imp.payload_bytes_read << " cold=" << cold.payload_bytes_read
+              << " warm=" << warm.payload_bytes_read << " no-cache=" << readonly.payload_bytes_read << "\n";
 
     // Strict solver passes when external asset is installed and valid
     ModManifest m_asset{};
@@ -1190,6 +1309,7 @@ void test_external_asset_pipeline_large_tamper_recovery_and_gc() {
     SolveOptions sopts{};
     sopts.check_external_assets = true;
     sopts.shared_assets_root = shared_root;
+    sopts.verification_cache_root = test_import.verification_cache_root;
     const auto solve_ok = solve_mod_graph({m_asset}, sopts);
     EXPECT_TRUE(solve_ok.can_launch_normally());
 
@@ -1211,7 +1331,7 @@ void test_external_asset_pipeline_large_tamper_recovery_and_gc() {
     }
 
     // Verification MUST detect the same-size 1-byte tamper (USN changed -> forced rehash -> IntegrityFailed)
-    const auto vr_tamper = verify_installed_asset(shared_root, "synth-nav-small", valid_sha, 65536u, "5161504", false);
+    const auto vr_tamper = verify_installed_asset(shared_root, "synth-nav-small", valid_sha, 65536u, "5161504", false, test_import.verification_cache_root);
     EXPECT_TRUE(vr_tamper.status == AssetVerifyStatus::IntegrityFailed && vr_tamper.tampered);
     EXPECT_TRUE(!import_fcasset_archive(small_arc, shared_root, abort_opt).ok);
     EXPECT_TRUE(fs::exists(imp.payload_path));
@@ -1219,7 +1339,7 @@ void test_external_asset_pipeline_large_tamper_recovery_and_gc() {
                                 FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     EXPECT_TRUE(lease != INVALID_HANDLE_VALUE);
     EXPECT_TRUE(!gc_unreferenced_assets(shared_root, {}, false).ok);
-    EXPECT_TRUE(!import_fcasset_archive(small_arc, shared_root).ok);
+    EXPECT_TRUE(!import_fcasset_archive(small_arc, shared_root, test_import).ok);
     CloseHandle(lease);
 
     // Strict solver MUST block tampered external asset even with force_launch=true
@@ -1263,13 +1383,13 @@ void test_external_asset_pipeline_large_tamper_recovery_and_gc() {
     lm.payload_file = "big_2gib.bin";
     const fs::path large_arc = tmp_root / L"synth-large-2gib.fcasset";
     EXPECT_TRUE(create_fcasset_archive(large_src, lm, large_arc, err));
-    const auto imp_large = import_fcasset_archive(large_arc, shared_root);
+    const auto imp_large = import_fcasset_archive(large_arc, shared_root, test_import);
     EXPECT_TRUE(imp_large.ok && imp_large.manifest.size == kLargeSize);
     EXPECT_TRUE(imp_large.payload_bytes_read == kLargeSize);
 
     // Cold-start verify of >2 GiB asset reuses trust record with 0 bytes payload read!
     const auto vr_large = verify_installed_asset(
-        shared_root, "synth-large-2gib", imp_large.manifest.sha256, kLargeSize, "5161504", false);
+        shared_root, "synth-large-2gib", imp_large.manifest.sha256, kLargeSize, "5161504", false, test_import.verification_cache_root);
     EXPECT_TRUE(vr_large.status == AssetVerifyStatus::Ok);
     if (vr_large.reused_trust_record) {
         EXPECT_TRUE(vr_large.payload_bytes_read == 0u);
@@ -1826,6 +1946,7 @@ void test_mod_manager_cli_lifecycle_and_server_profile_filtering() {
         ("fc_modmgr_test_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()));
     const fs::path src_root = base / "src";
     const fs::path mods_dir = base / "mods";
+    const fs::path data = base / "mods-data";
     std::error_code ec;
     fs::remove_all(base, ec);
     fs::create_directories(src_root, ec);
@@ -1883,19 +2004,20 @@ void test_mod_manager_cli_lifecycle_and_server_profile_filtering() {
         "version": "0.1.0"
     })");
 
-    const auto r_bad = fc::modmgr::install_mod_from_directory(src_root / "bad_v3_pkg", mods_dir);
+    const auto r_bad = fc::modmgr::install_mod_from_directory(src_root / "bad_v3_pkg", mods_dir, -1, data);
     EXPECT_TRUE(!r_bad.ok);
     EXPECT_TRUE(!fs::exists(mods_dir / "test-bad-v3"));
 
-    const auto r_cli = fc::modmgr::install_mod_from_directory(src_root / "client_pkg", mods_dir);
-    const auto r_srv = fc::modmgr::install_mod_from_directory(src_root / "server_pkg", mods_dir);
-    const auto r_shr = fc::modmgr::install_mod_from_directory(src_root / "shared_pkg", mods_dir);
+    const auto r_cli = fc::modmgr::install_mod_from_directory(src_root / "client_pkg", mods_dir, -1, data);
+    const auto r_srv = fc::modmgr::install_mod_from_directory(src_root / "server_pkg", mods_dir, -1, data);
+    const auto r_shr = fc::modmgr::install_mod_from_directory(src_root / "shared_pkg", mods_dir, -1, data);
     EXPECT_TRUE(r_cli.ok && r_cli.enabled && r_cli.package_sha256.size() == 64);
     EXPECT_TRUE(r_srv.ok && r_srv.enabled && r_srv.package_sha256.size() == 64);
     EXPECT_TRUE(r_shr.ok && r_shr.enabled && r_shr.package_sha256.size() == 64);
 
     // Server profile resolution: client-only skipped, server-only & shared active
     fc::conflict::SolveOptions srv_opts{};
+    srv_opts.moddata_root = data;
     srv_opts.runtime_profile = "server";
     srv_opts.check_external_assets = false;
     const auto srv_plan = fc::audit::resolve_installed_mods(mods_dir, srv_opts);
@@ -1920,6 +2042,7 @@ void test_mod_manager_cli_lifecycle_and_server_profile_filtering() {
 
     // Standard profile resolution: server-only skipped, client-only & shared active
     fc::conflict::SolveOptions std_opts{};
+    std_opts.moddata_root = data;
     std_opts.runtime_profile = "standard";
     std_opts.check_external_assets = false;
     const auto std_plan = fc::audit::resolve_installed_mods(mods_dir, std_opts);
@@ -1931,7 +2054,7 @@ void test_mod_manager_cli_lifecycle_and_server_profile_filtering() {
     // Disable -> verify preserved across update -> re-enable -> remove
     bool changed = false;
     std::string err;
-    EXPECT_TRUE(fc::modmgr::set_mod_enabled(mods_dir, "test-shared-rules", false, changed, err));
+    EXPECT_TRUE(fc::modmgr::set_mod_enabled(mods_dir, "test-shared-rules", false, changed, err, data));
     EXPECT_TRUE(changed);
 
     write_text(src_root / "shared_pkg" / "mod.json", R"({
@@ -1945,11 +2068,11 @@ void test_mod_manager_cli_lifecycle_and_server_profile_filtering() {
         "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
         "capabilities": []
     })");
-    const auto list = mods_dir / "enabled_mods.json";
+    const auto list = data / "@fc" / "enabled_mods.json";
     HANDLE lease = CreateFileW(list.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     EXPECT_TRUE(lease != INVALID_HANDLE_VALUE);
-    auto failed_update = fc::modmgr::install_mod_from_directory(src_root / "shared_pkg", mods_dir, 1);
-    const bool removed = fc::modmgr::remove_installed_mod(mods_dir, "test-server-admin", err);
+    auto failed_update = fc::modmgr::install_mod_from_directory(src_root / "shared_pkg", mods_dir, 1, data);
+    const bool removed = fc::modmgr::remove_installed_mod(mods_dir, "test-server-admin", err, data);
     CloseHandle(lease);
     EXPECT_TRUE(!failed_update.ok && failed_update.error.find("enabled_mods.json") != std::string::npos);
     std::ifstream original(mods_dir / "test-shared-rules" / "mod.json");
@@ -1958,17 +2081,17 @@ void test_mod_manager_cli_lifecycle_and_server_profile_filtering() {
     EXPECT_TRUE(old_manifest.find("1.0.0") != std::string::npos);
     EXPECT_TRUE(!removed && fs::is_regular_file(mods_dir / "test-server-admin" / "mod.json"));
 
-    const auto r_upd = fc::modmgr::install_mod_from_directory(src_root / "shared_pkg", mods_dir, -1);
+    const auto r_upd = fc::modmgr::install_mod_from_directory(src_root / "shared_pkg", mods_dir, -1, data);
     EXPECT_TRUE(r_upd.ok && r_upd.updated_existing && r_upd.version == "1.1.0" && !r_upd.enabled);
 
-    EXPECT_TRUE(fc::modmgr::set_mod_enabled(mods_dir, "test-shared-rules", true, changed, err));
+    EXPECT_TRUE(fc::modmgr::set_mod_enabled(mods_dir, "test-shared-rules", true, changed, err, data));
     EXPECT_TRUE(changed);
-    EXPECT_TRUE(fc::modmgr::remove_installed_mod(mods_dir, "test-shared-rules", err));
+    EXPECT_TRUE(fc::modmgr::remove_installed_mod(mods_dir, "test-shared-rules", err, data));
     EXPECT_TRUE(!fs::exists(mods_dir / "test-shared-rules"));
 
     std::vector<std::string> enabled_after;
     bool explicit_flag = false;
-    EXPECT_TRUE(fc::modmgr::read_enabled_mods(mods_dir, enabled_after, explicit_flag, err));
+    EXPECT_TRUE(fc::modmgr::read_enabled_mods(mods_dir, enabled_after, explicit_flag, err, data));
     EXPECT_TRUE(explicit_flag && enabled_after.size() == 2);
 
     fs::remove_all(base, ec);
@@ -2067,6 +2190,14 @@ void test_server_config_security_and_storage_boundaries() {
     })";
     EXPECT_TRUE(!fc::server::parse_server_config_json(bad_log_mods, base, cfg, err));
 
+    const std::string external = R"({"schema_version":1,"instance_id":"external",
+        "datapack_dir":"dp","game_assets_dir":"D:/Games/BF1",
+        "log":{"dir":"../portable/shared_assets/logs"}})";
+    EXPECT_TRUE(!fc::server::parse_server_config_json(external, base / "cfg", cfg, err, base / "portable"));
+    EXPECT_TRUE(err.find("log.dir") != std::string::npos);
+    EXPECT_TRUE(fc::server::parse_server_config_json(external, base / "cfg", cfg, err, base / "other"));
+    EXPECT_TRUE(fs::path(cfg.mods_dir).lexically_normal() == (base / "other" / "mods").lexically_normal());
+
     // 5. Bearer token extraction and constant-time equality
     std::string tok;
     EXPECT_TRUE(fc::server::extract_bearer_token("Bearer my-token-12345678", tok) && tok == "my-token-12345678");
@@ -2150,6 +2281,7 @@ int main() {
         {"resource_registry_arbitration_and_rollback", test_resource_registry_arbitration_and_rollback},
         {"declarative_rules_extraction_and_conflict", test_declarative_rules_extraction_and_conflict},
         {"mod_audit_and_fingerprint", test_mod_audit_and_fingerprint},
+        {"portable_state", test_portable_state},
         {"mod_state_concurrency_and_readonly_failure", test_mod_state_concurrency_and_readonly_failure},
         {"external_asset_pipeline_large_tamper_recovery_and_gc", test_external_asset_pipeline_large_tamper_recovery_and_gc},
         {"mod_ipc_routing", test_mod_ipc_routing},

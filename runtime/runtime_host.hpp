@@ -104,7 +104,10 @@ private:
 
     std::wstring resolve_runtime_dir() const;
 
-    HANDLE                           asset_read_lease_ = INVALID_HANDLE_VALUE;
+    fc::state::StateLease state_lease_;
+    std::mutex asset_mu_;
+    fc::assets::AssetStoreReadLease  asset_read_lease_;
+    std::unordered_map<std::string, std::string> verified_asset_paths_;
     HANDLE                           init_thread_ = nullptr;
     HMODULE                          self_module_ = nullptr;
     std::wstring                     runtime_dir_;
