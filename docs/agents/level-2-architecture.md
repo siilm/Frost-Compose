@@ -23,6 +23,7 @@ Look up values in the checkout instead of copying them into Agent instructions:
 | Manifest compatibility and lifecycle | [`conflict_solver.hpp`](../../runtime/core/conflict_solver.hpp) (`kRequiredManifestSchemaVersion`, `LifecycleState`), [`ModManifest.cs`](../../app/FrostCompose.ModUI.Contracts/ModManifest.cs) (`RequiredSchemaVersion`) and [shared test vectors](../../tests/conflict_solver_vectors.json) |
 | Payload identity and network classification | [Native audit](../../runtime/core/mod_audit.cpp) and [desktop audit](../../app/FrostCompose.App/Services/ModAuditService.cs) |
 | Externalized mod state and config hashing | [Native state](../../runtime/core/mod_state.cpp) and [desktop state](../../app/FrostCompose.App/Services/ModStateService.cs) |
+| Installation root and enabled mod selection | [Native root](../../runtime/core/install_root.hpp), [desktop launcher](../../app/FrostCompose.App/Services/LauncherService.cs), [native manager](../../runtime/core/mod_manager.cpp), [preflight](../../runtime/core/mod_audit.cpp) and [desktop registry](../../app/FrostCompose.App/Services/ModRegistryService.cs) |
 | Independent `.fcasset` external assets | [Native assets](../../runtime/core/external_asset.cpp), [desktop assets](../../app/FrostCompose.App/Services/ExternalAssetService.cs) and [launcher](../../launcher/main.cpp) |
 | Datapack contract and host acceptance | [Desktop import](../../app/FrostCompose.App/Services/DatapackV3.cs), [catalog sources](../../app/FrostCompose.App/Services/OfflineEnvironmentService.cs), [native verification](../../runtime/core/datapack.cpp) and [launcher](../../launcher/main.cpp) |
 | IPC framing, limits and errors | [Native server](../../runtime/core/ipc_server.hpp), [wire implementation](../../runtime/core/ipc_server.cpp) and [desktop client](../../app/FrostCompose.App/Services/FrostIpcClient.cs) |
@@ -49,6 +50,7 @@ If consumers disagree, reproduce the mismatch with a shared positive or negative
 
 ### 2.2 Memory, hooks and rollback
 
+- Audit each changed entry for other readers as well as writers. An entry can also be an initialization check, a call target or a reference used to resolve another function. Verify ownership and the downstream behavior through startup, transitions and teardown. A deterministic load order alone cannot establish compatibility.
 - Use checked, SEH-protected reads for untrusted memory. Validate bounds, alignment, type, ownership and lifetime. Never let exceptions escape across callbacks, hook boundaries or the C ABI.
 - Require unique matches in the intended module and region. A match is a candidate, not proof of calling convention, object layout or thread safety. Verify the expected bytes and target against the actual fingerprint. Report zero or ambiguous matches; disable only genuinely optional dependents. Block startup when a required capability cannot be safely established.
 - Use central hook ownership (`HookHub`, `InlineHookManager`, typed hook primitives) and `ResourceRegistry`. Claim resources before installation, honor exclusive ownership and deterministic chain order, publish callable state before enabling entry, and count in-flight calls. Audit managed bytes after each loading wave. External modifications are physical conflicts, not semantic waivers.
@@ -56,6 +58,8 @@ If consumers disagree, reproduce the mismatch with a shared positive or negative
 
 ### 2.3 Payloads, state and diagnostics
 
+- Resolve the installation root consistently in desktop, CLI, supervisor and runtime flows. Test packaged and development layouts from a different working directory. Propagate explicit overrides to preflight and the child. Exercise relocation, write denial and concurrent instances without silently switching stores.
+- Keep mod activation choices and writable verification records separate from package contents. Coordinate maintenance across all instances using the same external store, including separate installations. A cache miss or unavailable change journal requires content verification before use. Test cold and warm reads with synthetic assets.
 - Keep installed manifests, defaults, code, rules, assets and UI immutable during use. Resolve writable state separately per mod and isolate temporary work per instance. A mount or junction is not a write barrier. Never recursively traverse a mounted game tree during cleanup. No logging override may write into protected trees.
 - Keep installed payload identity separate from explicitly synchronized effective configuration. UI, CLI and runtime must agree on defaults, overrides and hashing. Preserve user state on update; do not silently relocate it or change hash semantics without migration and regression coverage.
 - If content is external, verify its identity before use and include required shared content in consistency decisions. Never trust file size or a format marker alone. Bound I/O and memory; prefer verified snapshots over repeating full-file work on every join or frame. Invalidate or revalidate when the backing identity is uncertain.
@@ -100,6 +104,7 @@ Verify target assets and skeleton compatibility in the active bundle. Use revers
 
 ## 4. SDK and mod lifecycle
 
+- Distinguish installation, activation, network compatibility and permission to act in a session. Keep role-specific behavior in the owning mod. Exercise an absent or disabled optional extension, initialization failure, session changes and provider shutdown. A consumer must release its registrations and outstanding work before its provider goes away.
 - Follow the exact public header for structure sizes, ABI markers, return types, callback signatures, buffer capacities and ownership. Do not assume every function returns a status code. Use C-compatible values, opaque handles and explicit lifetimes; never transfer compiler-specific ownership.
 - Validate manifest, dependencies and compatibility before loading code wherever possible. Load deterministically in dependency order. During the SDK's versioned initialization entry point, synchronously declare logical claims even when a physical resource appears later. Probe before claiming shared resources. Report partial activation explicitly; do not execute yielded or blocked code.
 - Track the owner of each claim, callback and handler. Reverse initialization on failure and shut down dependents before providers. Ensure callbacks cannot re-enter unloaded code. Use the lifecycle enum and its actual mappings, not a fixed count or inferred numeric order.
