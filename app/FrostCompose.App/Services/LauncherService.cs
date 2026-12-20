@@ -7,6 +7,16 @@ namespace FrostCompose.App.Services;
 
 public sealed record GameProcessInfo(bool IsRunning, int Pid, string ProcessName, string ExecutablePath);
 public sealed record LauncherExecResult(bool Ok, int ExitCode, string Output);
+public sealed record GameInstance(int Pid, DateTime StartedUtc, string ExecutablePath, string OfflinePath = "")
+{
+    public string Title => $"{Path.GetFileName(ExecutablePath)}  ·  PID {Pid}  ·  {StartedUtc.ToLocalTime():HH:mm:ss}";
+
+    public bool Matches(GameInstance current) => IsGame && Pid == current.Pid && StartedUtc == current.StartedUtc &&
+        string.Equals(ExecutablePath, current.ExecutablePath, StringComparison.OrdinalIgnoreCase);
+    public bool IsGame => Pid > 0 && Path.IsPathFullyQualified(ExecutablePath) &&
+        (string.Equals(Path.GetFileName(ExecutablePath), "bf1.exe", StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(ExecutablePath, OfflinePath, StringComparison.OrdinalIgnoreCase));
+}
 public sealed record RuntimeLogTailSnapshot(
     IReadOnlyList<string> Lines,
     long FileSizeBytes,
@@ -48,6 +58,10 @@ public sealed class LauncherService
 
     public static string DiscoverRepoRoot(string startDir)
     {
+        var start = new DirectoryInfo(startDir);
+        if (start.Parent != null && (start.Name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+            start.Name.Equals("build", StringComparison.OrdinalIgnoreCase)) && File.Exists(Path.Combine(startDir, "fc_launcher.exe")))
+            return start.Parent.FullName;
         if (File.Exists(Path.Combine(startDir, "bin", "fc_launcher.exe")) ||
             File.Exists(Path.Combine(startDir, "fc_launcher.exe")))
         {
@@ -59,7 +73,7 @@ public sealed class LauncherService
         {
             if (File.Exists(Path.Combine(cur.FullName, "bin", "fc_launcher.exe")) ||
                 File.Exists(Path.Combine(cur.FullName, "build", "fc_launcher.exe")) ||
-                File.Exists(Path.Combine(cur.FullName, "scripts", "build.ps1")))
+                File.Exists(Path.Combine(cur.FullName, "scripts", "build.py")))
             {
                 return cur.FullName;
             }
@@ -68,7 +82,59 @@ public sealed class LauncherService
         return startDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
     }
 
-    public static GameProcessInfo ProbeGameProcess(string processName = "BF1OFFLINE")
+    public static bool IsWorkspaceHost(string path, string installedHost, string stateDir)
+    {
+        if (string.IsNullOrEmpty(stateDir) || string.IsNullOrEmpty(installedHost) || !Path.IsPathFullyQualified(path)) return false;
+        var run = Path.GetDirectoryName(path);
+        var gen = Path.GetFileName(run);
+        if (run is null || string.IsNullOrEmpty(gen)) return false;
+        return string.Equals(Path.GetDirectoryName(run), Path.Combine(stateDir, "runtime"), StringComparison.OrdinalIgnoreCase) &&
+            gen.Length == 32 && gen.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f') &&
+            string.Equals(Path.GetFileName(path), Path.GetFileName(installedHost), StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static List<GameInstance> FindGameInstances(string offlinePath = "", string stateDir = "")
+    {
+        var result = new List<GameInstance>();
+        using var self = Process.GetCurrentProcess();
+        foreach (var name in new[] { Path.GetFileNameWithoutExtension(offlinePath), "bf1" }.Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            foreach (var process in Process.GetProcessesByName(name))
+            {
+                using (process)
+                {
+                    try
+                    {
+                        if (process.SessionId != self.SessionId) continue;
+                        var game = ReadGameInstance(process);
+                        if (IsWorkspaceHost(game.ExecutablePath, offlinePath, stateDir))
+                            game = game with { OfflinePath = game.ExecutablePath };
+                        if (game.IsGame && !process.HasExited) result.Add(game);
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+                }
+            }
+        }
+        return result.OrderByDescending(p => p.StartedUtc).ToList();
+    }
+
+    private static GameInstance ReadGameInstance(Process p) =>
+        new(p.Id, p.StartTime.ToUniversalTime(), p.MainModule?.FileName ?? "");
+
+    public static async Task StopGameAsync(GameInstance target)
+    {
+        using var process = Process.GetProcessById(target.Pid);
+        using var self = Process.GetCurrentProcess();
+        // Keep the same process handle open from identity validation through termination.
+        _ = process.SafeHandle;
+        if (process.SessionId != self.SessionId || !target.Matches(ReadGameInstance(process)))
+            throw new InvalidOperationException("实例已变化，请刷新后重新选择。");
+        process.Kill(entireProcessTree: false);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+    }
+
+    public static GameProcessInfo ProbeGameProcess(string processName, int excludePid = 0)
     {
         string bare = processName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
             ? processName[..^4]
@@ -82,12 +148,24 @@ public sealed class LauncherService
                 return new GameProcessInfo(false, 0, bare + ".exe", "");
             }
 
-            var p = procs[0];
-            string path = "";
-            try { path = p.MainModule?.FileName ?? ""; } catch { /* access denied or exited */ }
-            int pid = p.Id;
-            foreach (var proc in procs) proc.Dispose();
-            return new GameProcessInfo(true, pid, bare + ".exe", path);
+            try
+            {
+                foreach (var p in procs)
+                {
+                    if (excludePid > 0 && p.Id == excludePid) continue;
+                    string path = "";
+                    try
+                    {
+                        if (p.HasExited) continue;
+                        path = p.MainModule?.FileName ?? "";
+                    }
+                    catch (InvalidOperationException) { continue; }
+                    catch (System.ComponentModel.Win32Exception) { /* visible but inaccessible */ }
+                    return new GameProcessInfo(true, p.Id, bare + ".exe", path);
+                }
+                return new GameProcessInfo(false, 0, bare + ".exe", "");
+            }
+            finally { foreach (var proc in procs) proc.Dispose(); }
         }
         catch
         {
@@ -120,11 +198,11 @@ public sealed class LauncherService
         return found;
     }
 
-    public Task<LauncherExecResult> AttachAsync(string processName = "BF1OFFLINE.exe", CancellationToken ct = default)
-        => RunLauncherAsync($"attach --process \"{processName}\" --dll \"{RuntimeDllPath}\"", ct);
+    public Task<LauncherExecResult> AttachAsync(string processName, CancellationToken ct = default)
+        => RunLauncherAsync(["attach", "--process", processName, "--dll", RuntimeDllPath], ct);
 
-    public Task<LauncherExecResult> EjectAsync(string processName = "BF1OFFLINE.exe", CancellationToken ct = default)
-        => RunLauncherAsync($"eject --process \"{processName}\"", ct);
+    public Task<LauncherExecResult> EjectAsync(int pid, string pipeName, CancellationToken ct = default)
+        => RunLauncherAsync(["eject", "--pid", pid.ToString(), "--pipe", @"\\.\pipe\" + pipeName], ct);
 
     public static string DetectGameDirectory(string currentGameExePath = "")
     {
@@ -134,7 +212,7 @@ public sealed class LauncherService
             if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) return dir;
         }
 
-        var proc = ProbeGameProcess("BF1OFFLINE");
+        var proc = ProbeGameProcess("bf1");
         if (proc.IsRunning && !string.IsNullOrWhiteSpace(proc.ExecutablePath))
         {
             string? dir = Path.GetDirectoryName(proc.ExecutablePath);
@@ -177,48 +255,50 @@ public sealed class LauncherService
         return "";
     }
 
-    public static string BuildLaunchArguments(
-        string exePath,
-        string runtimeDllPath,
-        string args = "",
-        bool forceLaunch = false,
-        string gameAssetsDir = "",
-        string playerName = "",
-        bool devMode = false,
-        string expectExeSha256 = "",
-        string expectDbdataSha256 = "",
-        string eaAuthFile = "")
+    public static IReadOnlyList<string> BuildLaunchArguments(string datapackDir, string runtimeDllPath,
+        string gameAssetsDir, string playerName, string args, bool forceLaunch, bool devMode)
+        => BuildLaunchArguments(datapackDir, runtimeDllPath, gameAssetsDir, playerName, args, forceLaunch, devMode,
+            profile: "standard", instanceId: null, pipeName: null, jsonOutput: false, modsDir: null, sharedAssetsDir: null);
+
+    public static IReadOnlyList<string> BuildLaunchArguments(string datapackDir, string runtimeDllPath,
+        string gameAssetsDir, string playerName, string args, bool forceLaunch, bool devMode,
+        string profile, string? instanceId = null, string? pipeName = null, bool jsonOutput = false,
+        string? modsDir = null, string? sharedAssetsDir = null)
     {
-        string assetsArg = string.IsNullOrWhiteSpace(gameAssetsDir) ? "" : $" --game-assets-dir \"{gameAssetsDir}\"";
-        string extra = string.IsNullOrWhiteSpace(args) ? "" : $" --args \"{args}\"";
-        string playerArg = string.IsNullOrWhiteSpace(playerName) ? "" : $" --player-name \"{playerName}\"";
-        string expectExeArg = string.IsNullOrWhiteSpace(expectExeSha256) ? "" : $" --expect-exe-sha256 {expectExeSha256.Trim()}";
-        string expectDbArg = string.IsNullOrWhiteSpace(expectDbdataSha256) ? "" : $" --expect-dbdata-sha256 {expectDbdataSha256.Trim()}";
-        string eaAuthArg = string.IsNullOrWhiteSpace(eaAuthFile) ? "" : $" --ea-auth-file \"{eaAuthFile}\"";
-        string forceFlag = forceLaunch ? " --force-launch" : "";
-        string devFlag = devMode ? " --dev-mode" : "";
-        return $"launch --exe \"{exePath}\"{assetsArg}{extra}{playerArg}{eaAuthArg} --dll \"{runtimeDllPath}\"{expectExeArg}{expectDbArg}{forceFlag}{devFlag}";
+        string normalizedProfile = string.IsNullOrWhiteSpace(profile) ? "standard" : profile.Trim().ToLowerInvariant();
+        List<string> result = ["launch", "--datapack-dir", datapackDir, "--profile", normalizedProfile,
+            "--game-assets-dir", gameAssetsDir, "--dll", runtimeDllPath, "--observe-ms", "2500"];
+        if (!string.IsNullOrWhiteSpace(instanceId)) result.AddRange(["--instance-id", instanceId]);
+        if (!string.IsNullOrWhiteSpace(pipeName)) result.AddRange(["--pipe", pipeName]);
+        if (playerName.Length > 0) result.AddRange(["--player-name", playerName]);
+        if (args.Length > 0) result.AddRange(["--args", args]);
+        if (!string.IsNullOrWhiteSpace(modsDir)) result.AddRange(["--mods-dir", modsDir]);
+        if (!string.IsNullOrWhiteSpace(sharedAssetsDir)) result.AddRange(["--shared-assets-dir", sharedAssetsDir]);
+        if (forceLaunch) result.Add("--force-launch");
+        if (devMode) result.Add("--dev-mode");
+        if (jsonOutput) result.Add("--json");
+        return result;
     }
 
-    public Task<LauncherExecResult> LaunchAndInjectAsync(
-        string exePath,
-        string args = "",
-        int delayMs = 0,
-        bool earlyInject = true,
-        bool forceLaunch = false,
-        string gameAssetsDir = "",
-        string playerName = "",
-        bool devMode = false,
-        string expectExeSha256 = "",
-        string expectDbdataSha256 = "",
-        string eaAuthFile = "",
-        CancellationToken ct = default)
+    public Task<LauncherExecResult> LaunchAndInjectAsync(string datapackDir, string gameAssetsDir, string playerName,
+        string args, bool forceLaunch, bool devMode, CancellationToken ct = default,
+        string? modsDir = null, string? sharedAssetsDir = null)
+        => RunLauncherAsync(BuildLaunchArguments(datapackDir, RuntimeDllPath, gameAssetsDir, playerName,
+            args, forceLaunch, devMode, profile: "standard", modsDir: modsDir, sharedAssetsDir: sharedAssetsDir), ct);
+
+    public Task<LauncherExecResult> LaunchDedicatedAsync(string datapackDir, string gameAssetsDir, string playerName,
+        string args, string instanceId, string pipeName, bool forceLaunch, bool devMode, CancellationToken ct = default,
+        string? modsDir = null, string? sharedAssetsDir = null)
+        => RunLauncherAsync(BuildLaunchArguments(datapackDir, RuntimeDllPath, gameAssetsDir, playerName,
+            args, forceLaunch, devMode, profile: "server", instanceId: instanceId, pipeName: pipeName, jsonOutput: true,
+            modsDir: modsDir, sharedAssetsDir: sharedAssetsDir), ct);
+
+    public Task<LauncherExecResult> StopPipeAsync(string pipeName, CancellationToken ct = default)
     {
-        _ = delayMs;
-        _ = earlyInject;
-        return RunLauncherAsync(
-            BuildLaunchArguments(exePath, RuntimeDllPath, args, forceLaunch, gameAssetsDir, playerName, devMode, expectExeSha256, expectDbdataSha256, eaAuthFile),
-            ct);
+        string fullPipe = pipeName.StartsWith(@"\\.\pipe\", StringComparison.OrdinalIgnoreCase)
+            ? pipeName
+            : @"\\.\pipe\" + pipeName;
+        return RunLauncherAsync(["stop", "--pipe", fullPipe], ct);
     }
 
     public string ResolveLatestRuntimeLogPath()
@@ -349,24 +429,26 @@ public sealed class LauncherService
         return string.Join(Environment.NewLine, snap.Lines);
     }
 
-    private async Task<LauncherExecResult> RunLauncherAsync(string arguments, CancellationToken ct)
+    internal async Task<LauncherExecResult> RunLauncherAsync(IReadOnlyList<string> arguments, CancellationToken ct)
     {
         if (!File.Exists(LauncherExePath))
         {
-            return new LauncherExecResult(false, -1, $"未找到引导器: {LauncherExePath}（请先运行 scripts/build.ps1）");
+            return new LauncherExecResult(false, -1, $"未找到引导器: {LauncherExePath}（请先运行 scripts/build.py）");
         }
 
         var psi = new ProcessStartInfo
         {
             FileName = LauncherExePath,
-            Arguments = arguments,
             WorkingDirectory = RepoRoot,
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = System.Text.Encoding.UTF8,
+            StandardErrorEncoding = System.Text.Encoding.UTF8,
             CreateNoWindow = true
         };
 
+        foreach (var arg in arguments) psi.ArgumentList.Add(arg);
         using var proc = new Process { StartInfo = psi };
         proc.Start();
         var stdOutTask = proc.StandardOutput.ReadToEndAsync(ct);

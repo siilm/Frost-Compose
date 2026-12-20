@@ -25,6 +25,7 @@ public partial class MainWindow : Window
         _vm.PropertyChanged += OnViewModelPropertyChanged;
         PreviewMouseWheel += (_, e) => Services.WheelScrollRouter.HandlePreviewMouseWheel(e);
         SourceInitialized += (_, _) => Services.ThemeService.SyncWindowChrome(this);
+        ContentRendered += async (_, _) => await _vm.InitializeAsync();
 
         Closed += (_, _) =>
         {
@@ -50,8 +51,10 @@ public partial class MainWindow : Window
         UIElement target = page switch
         {
             AppPage.Home => HomePageView,
+            AppPage.Dedicated => DedicatedPageView,
             AppPage.Mods => ModsPageView,
             AppPage.Logs => LogsPageView,
+            AppPage.Tools => ToolsPageView,
             AppPage.Theme => ThemePageView,
             AppPage.Advanced => AdvancedPageView,
             _ => HomePageView

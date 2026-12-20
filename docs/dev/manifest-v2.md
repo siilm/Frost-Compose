@@ -1,6 +1,6 @@
-# `mod.json` v3 清单、客观载荷审计与冲突仲裁规范
+# `mod.json` v4 清单、外置状态、独立资产与冲突仲裁规范
 
-> 对应数据模型：[`ModManifest.cs`](./api/dotnet/FrostCompose.ModUI.Contracts/ModManifest.cs)  
+> 对应数据模型：[`ModManifest.cs`](./api/dotnet/FrostCompose.ModUI.Contracts/ModManifest.cs) · [`conflict_solver.hpp`](../../runtime/core/conflict_solver.hpp)
 > 开发者快速总览见：[mod-authoring-guide.md](../mod-authoring-guide.md) · [`docs/dev/README.md`](./README.md)
 
 ---
@@ -9,96 +9,107 @@
 
 | 字段 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `schema_version` | `int` | **是（必须为 `3`）** | `1` | Frost Compose `v0.2` 强契约版本；小于 `3` 的旧模组将被标记为 `OutdatedMod` 阻断加载并提示升级。 |
-| `network` | `NetworkManifestDto` | **是** | `null` | v3 必填联机语义声明：`{ "side": "both"\|"client_only"\|"server_only", "scope": "visual_only"\|"gameplay_shared"\|"server_logic"\|"client_tool", "sync_config": false }`；框架会对其与实际载荷执行 Fail-Fast 交叉审计。 |
-| `id` | `string` | **是** | `""` | 模组全局唯一 ID（推荐小写 `a-z0-9-_`，严禁 `..`、`/`、`\`），需与 `mods/<id>/` 目录名一致。 |
+| `schema_version` | `int` | **是（必须为 `4`）** | `1` | Frost Compose `0.3.0` 强契约版本；非 `4` 的清单将标记为 `OutdatedMod`（Fatal，不可强启）。 |
+| `target_host_build` | `string` | **是** | `""` | 目标 BF1 构建号（如 `"5161504"`）；与当前宿主不匹配时标记为 `IncompatibleHost`（Fatal，不可强启）。 |
+| `target_host_profiles` | `string[]` | **原生模组必填** | `null` | 含 `runtime_dll` 的模组必须列明兼容宿主标识（如 `["bf1_no_drm_5161504"]`）；不匹配则 Fatal 阻断。 |
+| `startup_settings` | `string[]` | 否 | `[]` | 原生 `both/gameplay_shared` 模组可声明一项 `network_slots=70` 或 `network_slots=256`。进程启动时同时设置 BF1 的 `Game.MaxPlayerCount`、`Network.MaxClientCount`、`Online.DirtySockMaxConnectionCount`，与每局可用人数分开。仅生效模组参与求解，同值合并，异值或与 `--args` 冲突时禁止强启。未声明时保留默认行为。更改需重启进程。 |
+| `runtime_profiles` | `string[]` | 否 | `["standard"]` | 声明支持的运行形态（`"standard"`、`"server"`）。求解时**先按当前运行形态过滤再解析硬依赖**，被过滤的模组记为 `ProfileSkipped`。 |
+| `network` | `NetworkManifestDto` | **是** | `null` | 必填联机语义声明：`{ "side": "both"\|"client_only"\|"server_only", "scope": "visual_only"\|"gameplay_shared"\|"server_logic"\|"client_tool", "sync_config": false, "sync_fields": [] }`。 |
+| `id` | `string` | **是** | `""` | 模组全局唯一 ID（最长 63 字节，合法 token，禁止 `..`、`/`、`\`），需与 `mods/<id>/` 目录名一致。 |
 | `name` | `string` | **是** | `""` | 控制台展示名称。 |
-| `version` | `string` | **是** | `"1.0.0"` | SemVer 版本号（如 `"0.1.0"`、`"1.2.0-beta.1"`）。 |
+| `version` | `string` | **是** | `"1.0.0"` | SemVer 版本号（最长 31 字节，如 `"0.3.0"`、`"1.2.0-beta.1"`）。 |
 | `author` | `string` | 否 | `""` | 作者名称。 |
 | `description` | `string` | 否 | `""` | 模组简介与兼容说明。 |
-| `runtime_dll` | `string` | 否 | `""` | 原生 C-ABI DLL 相对路径（纯规则/资产模组留空）。 |
-| `load_stage` | `string` | 否 | `"runtime"` | `"early"`（解包后、Frostbite 初始化前加载）或 `"runtime"`（`GameRenderer` 帧钩子就绪后加载）。 |
+| `runtime_dll` | `string` | 否 | `""` | 原生 C-ABI v4 DLL 相对路径（纯规则/资产模组留空）。 |
+| `load_stage` | `string` | 否 | `"runtime"` | `"early"`（平台就绪后、引擎主循环前）或 `"runtime"`（`EngineReady` 后，不依赖相机就绪）。 |
 | `priority` | `int` | 否 | `0` | 同一拓扑层内的加载顺序权重，**数值越小越早初始化**，同时决定链式 `FC_ACCESS_LAYER` Hook 顺序。 |
-| `enabled_by_default` | `bool` | 否 | `false` | 尚未生成 `mods/enabled_mods.json` 时的默认启用状态。 |
+| `enabled_by_default` | `bool` | 否 | `false` | 尚未生成 `mods-data/@fc/enabled_mods.json` 时的默认启用状态。 |
 | `rules` | `string[]` | 否 | `null` | 声明式规则 JSON 相对路径列表，随拓扑加载顺序自动注册到引擎。 |
-| `assets` | `AssetEntryDto[]` | 否 | `null` | 原生资产覆写声明，v3 要求填写正交资产域 `domain`（如 `asset.material.1p`、`asset.audio.weapon`、`ui.locale`、`gameplay.data`），自动映射为 `vfs:<domain>/<target>` 资源键。 |
+| `assets` | `AssetEntryDto[]` | 否 | `null` | 包内原生资产覆写声明，必填正交资产域 `domain`（如 `asset.material.1p`、`ui.locale`、`gameplay.data`），映射为 `vfs:<domain>/<target>`。 |
+| `external_assets` | `ExternalAssetDeclarationDto[]` | 否 | `null` | 独立 `.fcasset` 外部资产声明（存放于 `<launcher>/shared_assets/<asset_id>/<sha256>/`）。 |
 | `capabilities` | `CapabilityClaimDto[]` | 否 | `null` | 语义能力声明，自动映射为 `cap:<name>` 资源键。 |
-| `depends` | `ModConstraintDto[]` | 否 | `null` | 硬依赖清单；目标未安装/未启用或版本不满足时判定为 **Fatal**。 |
-| `conflicts` | `ModConstraintDto[]` | 否 | `null` | 显式声明硬互斥模组。 |
-| `compatible_with` | `CompatWaiverDto[]` | 否 | `null` | 单边兼容豁免（`cooperate` 或 `yield`），无需修改对方模组包。 |
-| `load_after` | `string[]` | 否 | `null` | 软加载顺序约束（仅当目标同时启用时生效，不构成硬依赖）。 |
-| `config_file` | `string` | 否 | `"config.json"` | 配置文件相对路径；升级覆盖 `.fcmod` 时若本地已存在该文件则保留用户配置。 |
-| `config_schema` | `ConfigSchemaSectionDto[]` | 否 | `null` | Tier-1 声明式桌面配置表单（详见 [ui-plugins.md](./ui-plugins.md)）。 |
+| `depends` | `ModConstraintDto[]` | 否 | `null` | 硬依赖清单；`early` 不可依赖 `runtime`；目标未安装/未启用/被运行形态过滤或版本不满足时判定为 **Fatal**。 |
+| `conflicts` | `ModConstraintDto[]` | 否 | `null` | 显式声明互斥模组。 |
+| `compatible_with` | `CompatWaiverDto[]` | 否 | `null` | 单边兼容豁免（`cooperate` 或 `yield`）。 |
+| `load_after` | `string[]` | 否 | `null` | 软加载顺序约束（仅当目标同时活跃时生效）。 |
+| `config_file` | `string` | 否 | `""` | 仅用于定位 `mods/<id>/` 下的**只读默认配置文件**（如 `"defaults/config.json"`），**永不写入此路径**。 |
+| `config_schema` | `ConfigSchemaSectionDto[]` | 否 | `null` | Tier-1 声明式桌面配置表单（自动读写 `<launcher>/mods-data/<id>/config.json`）。 |
 | `ui_assembly` | `string` | 否 | `""` | Tier-2 自定义 WPF 配置界面 DLL 相对路径。 |
 | `ui_type` | `string` | 否 | `""` | Tier-2 实现 `IModConfigProvider` 的完整类名；留空则自动扫描导出类型。 |
 
 ---
 
-## 2. 子对象结构参考
+## 2. 不可变载荷、外置状态与指纹规则
 
-### 2.1 `CapabilityClaimDto` (`capabilities[]`)
-```json
-{ "name": "bf1.camera", "mode": "lease", "note": "仅在开启自由镜头时按需租借相机覆写权" }
-```
-自动转换的资源键为 `cap:<name>`。
-
-| `mode` | 访问语义 | 多模组冲突判定规则 |
-|---|---|---|
-| `"observe"` | 只读观测（遥测/状态读取） | **永不冲突**，与任意模式共存。 |
-| `"layer"` | 优先级叠加层（规则/链式 Hook） | `layer + layer` 自动共存，按 `priority` 排序调度；与 `replace` 冲突除非有豁免。 |
-| `"lease"` | 运行时动态租约（按需短暂接管） | 允许多个 `lease` / `observe` 共存，运行时动态争抢或移交。 |
-| `"replace"` | 全局常驻独占替换 | 未豁免时与其他 `replace`/`layer`/`lease` 冲突：仅由 `cap:*` / `rule:*` / `vfs:*` 产生的语义 `replace` 冲突在启动器允许用户显式 **强制启动**；物理 Hook / 缺失硬依赖为硬阻断。 |
-
-### 2.2 `ModConstraintDto` (`depends[]` / `conflicts[]`)
-```json
-{ "mod": "target-mod-id", "version": ">=1.0.0 <2.0.0", "reason": "需要底座 v1.x 提供的能力" }
-```
-支持 SemVer 版本表达式：`*`、`>=X.Y.Z`、`<=X.Y.Z`、`>X.Y.Z`、`<X.Y.Z`、`=X.Y.Z`、`~X.Y.Z`、`^X.Y.Z` 以及空格分隔的交集条件。
-
-### 2.3 `CompatWaiverDto` (`compatible_with[]`)
-```json
-{
-  "mod": "other-mod-id",
-  "version": ">=0.1.0",
-  "on": ["cap:bf1.offline_host"],
-  "load_after": true,
-  "mode": "cooperate",
-  "note": "允许对方优先接管并在其之后协同"
-}
-```
-- `on`：声明豁免的资源键列表（支持 `"*"` 通配或精确键如 `"cap:bf1.camera"`）。
-- `load_after`：`true` 时自动添加软拓扑边，保证当前模组在目标之后加载。
-- `mode`：
-  - `"cooperate"`：双方协同共存。
-  - `"yield"`：启动前求解阶段主动让位，当前模组状态记为 `Yielded` 并跳过加载其 `runtime_dll`（若存在），不产生报错弹窗。
-
-### 2.4 `AssetEntryDto` (`assets[]`)
-```json
-{ "path": "assets/ui_override.json", "kind": "overlay", "target": "sparta/zh_cn" }
-```
-自动映射为 `vfs:<target>` 资源键参与静态冲突分析。
+- `mods/<id>/` 全树（含 `defaults/`、`mod.json`、`runtime/`、`rules/`、`assets/`、`ui/`）为不可变发行载荷，任何运行期组件与配置界面均禁止写入。
+- 用户持久覆盖配置、日志、缓存和实例隔离工作区统一位于 `<launcher>/mods-data/<id>/`：
+  - `config.json` + `config.meta.json`（原子替换，带 `revision` 多实例并发修改冲突检测）
+  - `logs/`
+  - `cache/`
+  - `workspaces/<instance_id>/`
+- **双指纹分离**：
+  - `PackageHash`：仅覆盖 `mods/<id>/` 内的不可变发行载荷（含 `defaults/`、声明的 `config_file` 默认值与 `mod.json` 中的 `external_assets` 声明）。修改用户覆盖配置不会改变 `PackageHash`。
+  - 默认配置与用户覆盖各限 4 MiB。对象键按 UTF-8 字节序排列，浮点数按 17 位有效数字、小写指数、非本地化格式输出。保存时比较 revision 与覆盖内容摘要；快照刷新不重算已加载载荷。
+  - `GameplayConfigHash`：仅当 `network.sync_config = true` 时，按相同规范合并只读默认值与 `mods-data/<id>/config.json`，提取 `network.sync_fields`（未显式列出时自动剔除个人偏好、日志、路径与运行时人数等非同步字段），对确定性规范化 JSON 计算 SHA-256。
+  - `SharedAssetsHash`：汇总 `external_assets[]` 中 `sync_policy = "shared"` 的已验证内容身份摘要。
 
 ---
 
-## 3. 完整 `mod.json` 示例
+## 3. 子对象结构参考
+
+### 3.1 `ExternalAssetDeclarationDto` (`external_assets[]`)
+```json
+{
+  "asset_id": "nav-mesh-pack",
+  "version": "1.0.0",
+  "size": 2200000000,
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "target_host_build": "5161504",
+  "required_scope": "both",
+  "sync_policy": "shared",
+  "host_only_justification": ""
+}
+```
+- `size` 为 64 位无符号整数（支持 `> 2 GiB` 大文件）。
+- `required_scope`：`both` | `server_only` | `client_only` | `optional`。
+- `sync_policy`：`shared` | `host_only` | `local_only`。`shared` 仅允许 `required_scope = "both"`，通过校验后才进入有效快照；`optional` 仅可使用 `local_only`。当 `sync_policy = "host_only"` 时，必须同时声明 `required_scope = "server_only"` 且填写非空 `host_only_justification` 说明客机不消费该资产的依据。
+
+### 3.2 `CapabilityClaimDto` (`capabilities[]`)
+| `mode` | 访问语义 | 多模组冲突判定规则 |
+|---|---|---|
+| `"observe"` | 只读观测 | **永不冲突**，与任意模式共存。 |
+| `"layer"` | 优先级叠加层 | `layer + layer` 自动共存，按 `priority` 排序调度。 |
+| `"lease"` | 运行时动态租约 | 允许多个 `lease` / `observe` 共存，运行时动态协调。 |
+| `"replace"` | 全局常驻独占替换 | 未豁免时与其他 `replace` 冲突：仅纯语义冲突允许用户显式 **强制启动**；缺失依赖、旧清单、宿主不兼容、外置资产缺失/篡改或物理 Hook 碰撞一律阻断。 |
+
+---
+
+## 4. 完整 `mod.json` v4 示例
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 4,
   "id": "example-tactical-hud",
   "name": "Example Tactical HUD",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "author": "Author",
-  "description": "演示纯原生模组声明、规则与 UI 契约",
-  "runtime_dll": "fc_mod_tactical_hud.dll",
+  "description": "演示 Frost Compose v4 契约、只读默认值与外置状态",
+  "target_host_build": "5161504",
+  "target_host_profiles": ["bf1_no_drm_5161504"],
+  "runtime_profiles": ["standard"],
+  "runtime_dll": "runtime/fc_mod_tactical_hud.dll",
   "load_stage": "runtime",
   "priority": 20,
   "enabled_by_default": false,
-  "rules": ["rules/clean_props.json"],
+  "network": {
+    "side": "client_only",
+    "scope": "client_tool",
+    "sync_config": false
+  },
   "capabilities": [
     { "name": "bf1.world.telemetry", "mode": "observe", "note": "只读实体与相机坐标" }
   ],
-  "config_file": "config.json",
+  "config_file": "defaults/config.json",
   "config_schema": [
     {
       "id": "display",

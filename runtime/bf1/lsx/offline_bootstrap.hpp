@@ -2,6 +2,7 @@
 
 #include "bf1/lsx/native_lsx_server.hpp"
 #include "core/inline_hook.hpp"
+#include "core/pe_info.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -14,13 +15,12 @@ struct OfflineBootstrapTelemetry {
     uint16_t lsx_port              = 0;
     bool     ws2_hooked            = false;
     bool     reg_virtualizer_ready = false;
+    bool     platform_check_hooked = false;
     int64_t  stage0_ready_qpc      = 0;
     int64_t  first_reg_query_qpc   = 0;
     int64_t  first_lsx_connect_qpc = 0;
     uint32_t lsx_connections       = 0;
     uint32_t lsx_requests          = 0;
-    bool     license_served        = false;
-    bool     license_missing       = false;
     uint64_t persona_id            = 0;
     uint64_t user_id               = 0;
     std::string player_name;
@@ -32,7 +32,7 @@ struct OfflineBootstrapTelemetry {
  * - Starts white-box NativeLsxServer on 127.0.0.1:0 (exclusive per-instance port).
  * - Redirects loopback Origin LSX ports (3215 / 3216 / EALsxPort) to NativeLsxServer via InlineHookManager.
  * - Virtualizes HKLM\SOFTWARE\Wow6432Node\Origin\ClientPath in-process (zero HKLM writes).
- * - Does NOT intercept LoadLibraryExW("dbdata.dll") (M1 proved same-dir paired dbdata.dll wins natively).
+ * - Satisfies BF1 5161504 parent-process distribution-platform check via reversible unique-AOB hook.
  */
 class OfflineBootstrap {
 public:
@@ -52,7 +52,8 @@ public:
     bool start_stage0(fc::core::InlineHookManager& hook_mgr,
                       const NativeLsxConfig& cfg,
                       const std::string& instance_id,
-                      std::string& out_error);
+                      std::string& out_error,
+                      const fc::pe::ModuleFingerprint* host_fp = nullptr);
 
     void shutdown(fc::core::InlineHookManager& hook_mgr);
 
@@ -65,10 +66,12 @@ private:
     std::atomic<bool> active_{false};
     std::string       instance_id_;
     uint64_t          hook_connect_   = 0;
+    uint64_t          hook_local_tcp_ = 0;
     uint64_t          hook_reg_open_  = 0;
     uint64_t          hook_reg_query_ = 0;
-    uint64_t          hook_reg_close_ = 0;
-    uint64_t          hook_mutex_ex_  = 0;
+    uint64_t          hook_reg_close_      = 0;
+    uint64_t          hook_mutex_ex_       = 0;
+    uint64_t          hook_platform_check_ = 0;
     int64_t           stage0_ready_qpc_ = 0;
 };
 

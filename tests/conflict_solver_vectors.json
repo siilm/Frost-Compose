@@ -1,13 +1,78 @@
 {
   "vectors": [
     {
+      "name": "v4_startup_invalid_scope", "force_launch": true,
+      "mods": [{"schema_version":4,"id":"alpha","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"server_logic"},"startup_settings":["network_slots=256"]}],
+      "expect": {"has_fatal_errors":true,"has_semantic_conflicts":false,"can_launch_normally":false,"can_force_launch":false,"load_order":[],"states":{"alpha":"audit_blocked"},"diagnostic_kinds":["manifest_audit_violation"],"network_slots":""}
+    },
+    {
+      "name": "v4_startup_profile_skipped", "force_launch": true,
+      "mods": [{"schema_version":4,"id":"alpha","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=256"],"runtime_profiles":["server"]}],
+      "expect": {"has_fatal_errors":false,"has_semantic_conflicts":false,"can_launch_normally":true,"can_force_launch":true,"load_order":[],"states":{"alpha":"profile_skipped"},"diagnostic_kinds":["profile_skipped"],"network_slots":""}
+    },
+    {
+      "name": "v4_startup_conflict", "force_launch": true,
+      "mods": [{"schema_version":4,"id":"alpha","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=256"]},
+               {"schema_version":4,"id":"beta","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=70"]}],
+      "expect": {"has_fatal_errors":true,"has_semantic_conflicts":false,"can_launch_normally":false,"can_force_launch":false,"load_order":["alpha","beta"],"states":{"alpha":"active","beta":"active"},"diagnostic_kinds":["startup_setting_conflict"],"network_slots":"256"}
+    },
+    {
+      "name": "v4_startup_coalesce", "force_launch": true,
+      "mods": [{"schema_version":4,"id":"alpha","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=256"]},
+               {"schema_version":4,"id":"beta","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=256"]},
+               {"schema_version":4,"id":"gamma","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":false,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=70"]}],
+      "expect": {"has_fatal_errors":false,"has_semantic_conflicts":false,"can_launch_normally":true,"can_force_launch":true,"load_order":["alpha","beta"],"states":{"alpha":"active","beta":"active","gamma":"disabled"},"diagnostic_kinds":[],"network_slots":"256"}
+    },
+    {
+      "name": "v4_startup_disabled", "force_launch": true,
+      "mods": [{"schema_version":4,"id":"alpha","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":false,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=70"]}],
+      "expect": {"has_fatal_errors":false,"has_semantic_conflicts":false,"can_launch_normally":true,"can_force_launch":true,"load_order":[],"states":{"alpha":"disabled"},"diagnostic_kinds":[],"network_slots":""}
+    },
+    {
+      "name": "v4_startup_reject_raw", "force_launch": true,
+      "mods": [{"schema_version":4,"id":"alpha","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=256 -foo"]}],
+      "expect": {"has_fatal_errors":true,"has_semantic_conflicts":false,"can_launch_normally":false,"can_force_launch":false,"load_order":[],"states":{"alpha":"audit_blocked"},"diagnostic_kinds":["manifest_audit_violation"],"network_slots":""}
+    },
+    {
+      "name": "v4_startup_reject_duplicate", "force_launch": true,
+      "mods": [{"schema_version":4,"id":"alpha","version":"1.0.0","runtime_dll":"runtime/test.dll","target_host_build":"5161504","target_host_profiles":["bf1_no_drm_5161504"],"enabled":true,"network":{"side":"both","scope":"gameplay_shared"},"startup_settings":["network_slots=70","network_slots=70"]}],
+      "expect": {"has_fatal_errors":true,"has_semantic_conflicts":false,"can_launch_normally":false,"can_force_launch":false,"load_order":[],"states":{"alpha":"audit_blocked"},"diagnostic_kinds":["manifest_audit_violation"],"network_slots":""}
+    },
+    {
+      "name": "v4_shared_must_be_required_on_both_sides",
+      "force_launch": true,
+      "mods": [{"schema_version":4,"id":"optional-asset","version":"1.0.0","target_host_build":"5161504","enabled":true,
+        "network":{"side":"both","scope":"gameplay_shared"},
+        "external_assets":[{"asset_id":"sample","version":"1.0.0","target_host_build":"5161504","size":10,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","required_scope":"optional","sync_policy":"shared"}]}],
+      "expect": {"has_fatal_errors":true,"has_semantic_conflicts":false,"can_launch_normally":false,"can_force_launch":false,
+        "load_order":[],"states":{"optional-asset":"audit_blocked"},"network_tiers":{},"diagnostic_kinds":["manifest_audit_violation"]}
+    },
+    {
+      "name": "v4_unknown_stage_is_fatal",
+      "force_launch": false,
+      "mods": [{"schema_version":4,"id":"unknown-stage","version":"1.0.0","target_host_build":"5161504","enabled":true,"load_stage":"later","network":{"side":"both","scope":"gameplay_shared"}}],
+      "expect": {"has_fatal_errors":true,"has_semantic_conflicts":false,"can_launch_normally":false,"can_force_launch":false,
+        "load_order":[],"states":{"unknown-stage":"audit_blocked"},"network_tiers":{},"diagnostic_kinds":["manifest_audit_violation"]}
+    },
+    {
+      "name": "v4_early_cannot_depend_on_runtime",
+      "force_launch": false,
+      "mods": [
+        {"schema_version":4,"id":"a","version":"1.0.0","target_host_build":"5161504","enabled":true,"load_stage":"early","network":{"side":"both","scope":"gameplay_shared"},"depends":[{"mod":"b"}]},
+        {"schema_version":4,"id":"b","version":"1.0.0","target_host_build":"5161504","enabled":true,"network":{"side":"both","scope":"gameplay_shared"}}],
+      "expect": {"has_fatal_errors":true,"has_semantic_conflicts":false,"can_launch_normally":false,"can_force_launch":false,
+        "load_order":["b"],"states":{"a":"conflict_blocked","b":"active"},"network_tiers":{},"diagnostic_kinds":["dependency_stage_mismatch"]}
+    },
+    {
       "name": "freecam_camrecord_observe_lease_no_false_positive",
       "force_launch": false,
       "mods": [
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "example-freecam",
           "version": "1.0.0",
+          "target_host_build": "5161504",
+          "target_host_profiles": ["bf1_no_drm_5161504"],
           "priority": 10,
           "enabled": true,
           "runtime_dll": "runtime/freecam.dll",
@@ -18,9 +83,11 @@
           ]
         },
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "example-camrecord",
           "version": "1.0.0",
+          "target_host_build": "5161504",
+          "target_host_profiles": ["bf1_no_drm_5161504"],
           "priority": 20,
           "enabled": true,
           "runtime_dll": "runtime/camrecord.dll",
@@ -53,18 +120,20 @@
       "force_launch": false,
       "mods": [
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "host-alpha",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "priority": 0,
           "enabled": true,
           "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
           "capabilities": [{ "name": "bf1.offline_host", "mode": "replace" }]
         },
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "host-beta",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "priority": 0,
           "enabled": true,
           "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
@@ -89,9 +158,10 @@
       "force_launch": false,
       "mods": [
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "mod-a",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "priority": 0,
           "enabled": true,
           "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
@@ -107,9 +177,10 @@
           ]
         },
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "mod-b",
           "version": "1.4.2",
+          "target_host_build": "5161504",
           "priority": 10,
           "enabled": true,
           "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
@@ -134,9 +205,10 @@
       "force_launch": false,
       "mods": [
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "mod-a",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
           "capabilities": [{ "name": "bf1.offline_host", "mode": "replace" }],
@@ -150,9 +222,10 @@
           ]
         },
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "mod-b",
           "version": "2.0.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
           "capabilities": [{ "name": "bf1.offline_host", "mode": "replace" }]
@@ -176,9 +249,10 @@
       "force_launch": false,
       "mods": [
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "base-offline",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
           "capabilities": [
@@ -196,9 +270,10 @@
           ]
         },
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "director-host",
           "version": "1.2.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
           "capabilities": [{ "name": "bf1.offline_host", "mode": "replace" }]
@@ -222,9 +297,10 @@
       "force_launch": false,
       "mods": [
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "alpha",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "priority": 10,
           "enabled": true,
           "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
@@ -232,9 +308,10 @@
           "compatible_with": [{ "mod": "beta", "on": ["*"], "mode": "yield" }]
         },
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "beta",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "priority": 5,
           "enabled": true,
           "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
@@ -260,25 +337,28 @@
       "force_launch": true,
       "mods": [
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "addon-mid",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
           "depends": [{ "mod": "missing-core", "version": ">=1.0.0" }]
         },
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "addon-top",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
           "depends": [{ "mod": "addon-mid", "version": ">=1.0.0" }]
         },
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "independent-ok",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "client_only", "scope": "visual_only", "sync_config": false }
         }
@@ -302,25 +382,28 @@
       "force_launch": false,
       "mods": [
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "cycle-a",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
           "load_after": ["cycle-b"]
         },
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "cycle-b",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
           "load_after": ["cycle-a"]
         },
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "clean-c",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "client_only", "scope": "visual_only", "sync_config": false }
         }
@@ -344,9 +427,10 @@
       "force_launch": false,
       "mods": [
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "locale-pack-1",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "client_only", "scope": "visual_only", "sync_config": false },
           "assets": [
@@ -354,9 +438,10 @@
           ]
         },
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "locale-pack-2",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "client_only", "scope": "visual_only", "sync_config": false },
           "assets": [
@@ -386,17 +471,19 @@
       "force_launch": true,
       "mods": [
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "z-first",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "priority": -10,
           "enabled": true,
           "network": { "side": "client_only", "scope": "visual_only", "sync_config": false }
         },
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "a-after-z",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "priority": -50,
           "enabled": true,
           "network": { "side": "client_only", "scope": "visual_only", "sync_config": false },
@@ -404,9 +491,10 @@
           "conflicts": [{ "mod": "m-middle", "version": "*", "reason": "incompatible ui patch" }]
         },
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "m-middle",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "priority": 0,
           "enabled": true,
           "network": { "side": "client_only", "scope": "visual_only", "sync_config": false }
@@ -437,9 +525,10 @@
           "enabled": true
         },
         {
-          "schema_version": 3,
-          "id": "modern-v3-mod",
+          "schema_version": 4,
+          "id": "modern-v4-mod",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "client_only", "scope": "visual_only", "sync_config": false }
         }
@@ -449,10 +538,10 @@
         "has_semantic_conflicts": false,
         "can_launch_normally": false,
         "can_force_launch": false,
-        "load_order": ["modern-v3-mod"],
+        "load_order": ["modern-v4-mod"],
         "states": {
           "legacy-v2-mod": "outdated_mod",
-          "modern-v3-mod": "active"
+          "modern-v4-mod": "active"
         },
         "diagnostic_kinds": ["outdated_mod"]
       }
@@ -462,9 +551,11 @@
       "force_launch": true,
       "mods": [
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "fake-skin-with-dll",
           "version": "1.0.0",
+          "target_host_build": "5161504",
+          "target_host_profiles": ["bf1_no_drm_5161504"],
           "enabled": true,
           "runtime_dll": "runtime/suspicious.dll",
           "network": { "side": "client_only", "scope": "visual_only", "sync_config": false }
@@ -487,9 +578,10 @@
       "force_launch": false,
       "mods": [
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "shotgun-printstream-skin",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "client_only", "scope": "visual_only", "sync_config": false },
           "assets": [
@@ -497,9 +589,10 @@
           ]
         },
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "shotgun-crisp-audio",
           "version": "1.0.0",
+          "target_host_build": "5161504",
           "enabled": true,
           "network": { "side": "client_only", "scope": "visual_only", "sync_config": false },
           "assets": [
@@ -529,9 +622,12 @@
       "force_launch": false,
       "mods": [
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "host-balancer",
           "version": "1.0.0",
+          "target_host_build": "5161504",
+          "target_host_profiles": ["bf1_no_drm_5161504"],
+          "runtime_profiles": ["standard", "server"],
           "enabled": true,
           "runtime_dll": "runtime/host_balancer.dll",
           "network": { "side": "server_only", "scope": "server_logic", "sync_config": false },
@@ -551,6 +647,244 @@
           "host-balancer": "server_only"
         },
         "diagnostic_kinds": []
+      }
+    },
+    {
+      "name": "outdated_schema_v3_blocked_cannot_force_launch",
+      "force_launch": true,
+      "mods": [
+        {
+          "schema_version": 3,
+          "id": "legacy-v3-mod",
+          "version": "1.0.0",
+          "enabled": true,
+          "network": { "side": "client_only", "scope": "visual_only", "sync_config": false }
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": true,
+        "has_semantic_conflicts": false,
+        "can_launch_normally": false,
+        "can_force_launch": false,
+        "load_order": [],
+        "states": {
+          "legacy-v3-mod": "outdated_mod"
+        },
+        "diagnostic_kinds": ["outdated_mod"]
+      }
+    },
+    {
+      "name": "incompatible_host_build_blocked_no_force_launch",
+      "force_launch": true,
+      "mods": [
+        {
+          "schema_version": 4,
+          "id": "wrong-build-mod",
+          "version": "1.0.0",
+          "target_host_build": "3779779",
+          "enabled": true,
+          "network": { "side": "client_only", "scope": "visual_only", "sync_config": false }
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": true,
+        "has_semantic_conflicts": false,
+        "can_launch_normally": false,
+        "can_force_launch": false,
+        "load_order": [],
+        "states": {
+          "wrong-build-mod": "incompatible_host"
+        },
+        "diagnostic_kinds": ["incompatible_host"]
+      }
+    },
+    {
+      "name": "native_missing_target_host_profiles_audit_blocked",
+      "force_launch": true,
+      "mods": [
+        {
+          "schema_version": 4,
+          "id": "native-no-profiles",
+          "version": "1.0.0",
+          "target_host_build": "5161504",
+          "enabled": true,
+          "runtime_dll": "runtime/mod.dll",
+          "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false }
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": true,
+        "has_semantic_conflicts": false,
+        "can_launch_normally": false,
+        "can_force_launch": false,
+        "load_order": [],
+        "states": {
+          "native-no-profiles": "audit_blocked"
+        },
+        "diagnostic_kinds": ["manifest_audit_violation"]
+      }
+    },
+    {
+      "name": "native_wrong_host_profile_incompatible_host",
+      "force_launch": true,
+      "mods": [
+        {
+          "schema_version": 4,
+          "id": "native-wrong-profile",
+          "version": "1.0.0",
+          "target_host_build": "5161504",
+          "target_host_profiles": ["other_host_profile"],
+          "enabled": true,
+          "runtime_dll": "runtime/mod.dll",
+          "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false }
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": true,
+        "has_semantic_conflicts": false,
+        "can_launch_normally": false,
+        "can_force_launch": false,
+        "load_order": [],
+        "states": {
+          "native-wrong-profile": "incompatible_host"
+        },
+        "diagnostic_kinds": ["incompatible_host"]
+      }
+    },
+    {
+      "name": "runtime_profile_server_skips_default_standard_mod",
+      "runtime_profile": "server",
+      "force_launch": false,
+      "mods": [
+        {
+          "schema_version": 4,
+          "id": "client-hud-default",
+          "version": "1.0.0",
+          "target_host_build": "5161504",
+          "enabled": true,
+          "network": { "side": "client_only", "scope": "visual_only", "sync_config": false }
+        },
+        {
+          "schema_version": 4,
+          "id": "hosted-server-mod",
+          "version": "1.0.0",
+          "target_host_build": "5161504",
+          "target_host_profiles": ["bf1_no_drm_5161504"],
+          "runtime_profiles": ["standard", "server"],
+          "enabled": true,
+          "runtime_dll": "runtime/srv.dll",
+          "network": { "side": "server_only", "scope": "server_logic", "sync_config": false }
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": false,
+        "has_semantic_conflicts": false,
+        "can_launch_normally": true,
+        "can_force_launch": true,
+        "load_order": ["hosted-server-mod"],
+        "states": {
+          "client-hud-default": "profile_skipped",
+          "hosted-server-mod": "active"
+        },
+        "diagnostic_kinds": ["profile_skipped"]
+      }
+    },
+    {
+      "name": "runtime_profile_filter_before_depends_blocks_dependent",
+      "runtime_profile": "server",
+      "force_launch": true,
+      "mods": [
+        {
+          "schema_version": 4,
+          "id": "standard-only-provider",
+          "version": "1.0.0",
+          "target_host_build": "5161504",
+          "enabled": true,
+          "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false }
+        },
+        {
+          "schema_version": 4,
+          "id": "server-consumer",
+          "version": "1.0.0",
+          "target_host_build": "5161504",
+          "runtime_profiles": ["server"],
+          "enabled": true,
+          "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
+          "depends": [{ "mod": "standard-only-provider", "version": ">=1.0.0" }]
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": true,
+        "has_semantic_conflicts": false,
+        "can_launch_normally": false,
+        "can_force_launch": false,
+        "load_order": [],
+        "states": {
+          "standard-only-provider": "profile_skipped",
+          "server-consumer": "conflict_blocked"
+        },
+        "diagnostic_kinds": ["profile_skipped", "missing_dependency"]
+      }
+    },
+    {
+      "name": "unsupported_runtime_profile_is_fatal",
+      "runtime_profile": "invalid_profile",
+      "force_launch": true,
+      "mods": [
+        {
+          "schema_version": 4,
+          "id": "any-mod",
+          "version": "1.0.0",
+          "target_host_build": "5161504",
+          "enabled": true,
+          "network": { "side": "client_only", "scope": "visual_only", "sync_config": false }
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": true,
+        "has_semantic_conflicts": false,
+        "can_launch_normally": false,
+        "can_force_launch": false,
+        "load_order": [],
+        "states": {},
+        "diagnostic_kinds": ["unsupported_runtime_profile"]
+      }
+    },
+    {
+      "name": "external_asset_host_only_missing_justification_blocked",
+      "force_launch": true,
+      "mods": [
+        {
+          "schema_version": 4,
+          "id": "host-asset-bad",
+          "version": "1.0.0",
+          "target_host_build": "5161504",
+          "enabled": true,
+          "network": { "side": "server_only", "scope": "server_logic", "sync_config": false },
+          "external_assets": [
+            {
+              "asset_id": "server-nav-data",
+              "version": "1.0.0",
+              "size": 2200000000,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "target_host_build": "5161504",
+              "required_scope": "server_only",
+              "sync_policy": "host_only",
+              "host_only_justification": ""
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "has_fatal_errors": true,
+        "has_semantic_conflicts": false,
+        "can_launch_normally": false,
+        "can_force_launch": false,
+        "load_order": [],
+        "states": {
+          "host-asset-bad": "audit_blocked"
+        },
+        "diagnostic_kinds": ["manifest_audit_violation"]
       }
     }
   ]

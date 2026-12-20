@@ -1,57 +1,32 @@
-# AGENTS.md — Frost Compose (Level 1)
+# Frost Compose — Level 1: engineering rules
 
-> **Project**: **Frost Compose** — a generic, composable modding framework dedicated to **Battlefield 1 (BF1, Windows x64, Frostbite 3)**.  
-> **Stack**: C++20 (in-game runtime & launcher) + `.NET 10 (LTS, net10.0-windows)` WPF (desktop console).
+Frost Compose is a composable modding framework for **Battlefield 1 on Windows x64**. Keep the native launcher, runtime, Dedicated supervisor, WPF desktop app and public mod contracts focused on that game. Do not generalize to other games or build a particular mod into the framework.
 
----
+These instructions describe engineering constraints, not a release plan. Read the checked-out implementation and tests for current behavior. A roadmap describes intent, and a troubleshooting note records an observation; neither proves support. If they disagree, report the discrepancy and change contracts deliberately, not by silently choosing the most convenient interpretation.
 
-## 1. Non-Negotiable Disciplines
+## Boundaries that must hold
 
-1. **BF1-Only, Zero Historical Baggage**
-   - Scope strictly to **Battlefield 1**. Do not over-abstract for other Frostbite titles.
-   - Never couple to, import from, or assume the presence of `Battlefield-Director`, `bf1bot.dll`, or any third-party mod.
-   - Do not hijack `dinput8.dll` as the default injection entry; keep bootstrap/injection independent so Frost Compose coexists cleanly with vanilla BF1 and existing proxy chains.
+- **Core is mod-agnostic.** Never commit `mods/`, import a mod's implementation, assume a particular payload is installed, or special-case a mod ID. Core builds and tests must work with no installed mods. Use manifest dependencies, capabilities, compatibility declarations and resource claims for cooperation.
+- **Protect the installation.** Never write original BF1 files or `HKLM`. Treat the game directory and mounted game assets as read-only, including through links. Keep offline launches isolated from vanilla. Do not make a proxy DLL, third-party patch, mod-driven relaunch or external bootstrap a prerequisite.
+- **Keep installed content immutable at runtime.** Only explicit installation, update and removal operations may change managed payloads. Keep user state, activation choices, logs, verification caches and per-instance work outside game, Datapack, mod payload and installed asset trees. Never fall back to those trees on a write error. Check both native and desktop path resolution before describing a storage boundary as implemented.
+- **Core owns launch and isolation.** Verify trusted offline content before launch, enforce the deterministic startup barrier and isolate process identity, platform services and IPC per instance. Do not infer trust from a filename, build label or environment variable. Never log secrets or put credentials in the game directory.
+- **Separate host profiles from gameplay roles.** `standard` and `server` select how BF1 runs. Keep native Dedicated startup independent of a local player, window or render callback. The desktop or the standalone supervisor manages an instance. Mods own gameplay roles, role transitions and rules. Network compatibility alone does not authorize a mod to act in the current session.
+- **Fail closed without removing user choice.** Enforce the declared ABI and manifest requirements strictly. Report conflicts before launch or at the latest during startup initialization. Fatal dependency, integrity, ABI and physical conflicts block activation and require rollback. Warn prominently about unwaived semantic `replace` conflicts and always allow explicit user-initiated Force Launch for those alone.
+- **Make runtime changes reversible.** Prefer verified unique patterns over fixed addresses. Validate expected bytes before writing, protect memory access with bounds checks and SEH, track ownership, and restore original state on rollback or controlled unload. Do not disable checks to make a combination work.
 
-2. **Framework vs. Mods Separation (Zero Mod Pollution in Core Repo)**
-   - The core framework repository (`launcher/`, `runtime/`, `app/`, `scripts/`, `tests/`, `docs/`) must remain 100% mod-agnostic.
-   - **`mods/` is strictly `.gitignore`d and must NEVER be committed to the core repository.** Core builds (`scripts/build.ps1`, `app/FrostCompose.App.sln`) and test suites must compile and pass with an empty or absent `mods/` directory.
-   - Never hardcode third-party or first-party mod IDs inside core conflict-resolution or loading logic; model all mod relationships generically through `mod.json` contracts (`capabilities`, `depends`, `conflicts`, `compatible_with`, `load_after`) and runtime `ResourceClaim` APIs.
+## Evidence and verification
 
-3. **100% Reversibility, Read-Only Game Directory, Deterministic Launch & User Autonomy**
-   - **Never modify original BF1 game files on disk and never write `HKLM` registry.** Treat the vanilla BF1 directory as a read-only `GameAssetsDir`; offline launches run from an integrity-verified offline **Datapack** (`BF1OFFLINE.exe` + paired EA/DICE `dbdata.dll`) using NTFS junctions (`Core`/`Data`/`Patch`) and in-process `OriginRegistryVirtualizer`.
-   - **White-Box Offline Platform & Deterministic `CREATE_SUSPENDED` Barrier**: Process lifecycle, local Origin LSX v3 (`NativeLsxServer` on dynamic `127.0.0.1:0` with configurable `PersonaId`/`PlayerName`), and per-instance IPC isolation (`FC_IPC_PIPE`) are owned strictly by Frost Compose core (`launcher/` + `runtime/bf1/lsx/`). Never reintroduce `2042LSX.dll`, `cap:bf1.bootstrap.relaunch`, or plaintext credentials in the game directory.
-   - Prefer **AOB pattern scanning** over hardcoded RVAs. Every detour or inline patch must verify expected prologue/bytes before writing and restore original bytes on detach.
-   - Guard all raw game-memory traversals with address sanity checks and SEH protection so a stale pointer logs an error rather than crashing `bf1.exe`.
-   - **Strict Major Contracts & Startup-Latest Conflict Detection**: `FC_SDK_ABI_VERSION = 3` and `mod.json` `schema_version = 3` are strictly enforced without unbounded legacy fallback. Mod conflicts must be surfaced pre-launch (manifest/rules/assets) or at the latest during startup initialization (`fc_mod_init()` / startup barrier). Physical/fatal conflicts fail closed with automatic rollback; unwaived semantic `replace` conflicts warn prominently pre-launch while **always allowing explicit user-initiated Force Launch**.
+- Never guess an offset, signature, virtual slot or layout. Before relying on one, record the actual host SHA-256 and PE `TimeDateStamp`, the observation and the verification method in a tracked test or technical note alongside the affected subsystem. Label hypotheses `[TBD]`; never use them in production. Revalidate when the binary changes.
+- Keep expensive checks away from frame, simulation and network hot paths. Measure cost before adding caches or relaxing work; a cached result must still identify the content in use.
+- Build and test the affected components using the repository scripts. For documentation changes, check references, contracts and the relevant documentation gates. Record what ran, exact failures and what remains unverified. Distinguish source review, static analysis, automated tests, local runs and cross-machine tests.
+- Use the shell and toolchain expected by the checked-in scripts and CI. Do not assume Bash syntax works in Windows PowerShell. Do not require untracked local archives, private paths or an installed game for core unit tests.
 
-4. **Strict Verification & Honesty**
-   - **Never invent or guess** memory offsets, vtable indices, AOB signatures, or struct layouts. Mark unverified hypotheses `[TBD]` in `docs/reverse-engineering-notes.md`.
-   - Every signature or offset promoted into `runtime/bf1/` must be verified against a fingerprinted `bf1.exe` (SHA-256 + `TimeDateStamp`) and documented first.
-   - Always build and run verification checks before reporting completion; report exact results and failures verbatim.
+## Read on demand
 
-5. **Shell & Environment**
-   - Host OS is Windows (PowerShell 5.1 unless specified otherwise; do not use POSIX-only flags or `&&`/`||` in PowerShell 5.1).
-
----
-
-## 2. Three-Level Agent Knowledge System
-
-Follow strict progressive disclosure to keep context lean:
-
-- **Level 1 (`AGENTS.md`, this file)**: Always read first. Core rules, scope guards, and document index.
-- **Level 2 (`docs/agents/level-2-architecture.md`)**: Load **on demand** before creating a new module, changing directory boundaries, modifying the C ABI (`fc_sdk.h`), touching IPC framing, or refactoring engine/core layers.
-- **Level 3 (`docs/agents/level-3-pitfalls.md`)**: Load **on demand** when debugging subtle crashes, ABI/toolchain mismatches, Frostbite threading/Havok traps, or VFS/bundle failures.
-  - **Recording rule**: Log **only** deep, hard-to-diagnose pitfalls that cost significant debugging time. Do **not** record trivial typos, one-off syntax mistakes, or chronological journals. Keep every entry terse: `Symptom -> Root Cause -> Fix / Rule`.
-
----
-
-## 3. Document Index
-
-| Document | Audience / Language | Purpose & When to Read |
-|---|---|---|
-| [AGENTS.md](./AGENTS.md) | Agents (EN, Level 1) | Mandatory rules, scope boundaries, and index. |
-| [docs/agents/level-2-architecture.md](./docs/agents/level-2-architecture.md) | Agents (EN, Level 2) | Module dependency DAG, C ABI contract, Hook/SEH/IPC contracts, and toolchain rules. Read when creating/refactoring modules. |
-| [docs/agents/level-3-pitfalls.md](./docs/agents/level-3-pitfalls.md) | Agents (EN, Level 3) | High-signal index of deep runtime/RE/build pitfalls. Read when troubleshooting; append sparingly. |
-| [docs/architecture.md](./docs/architecture.md) | Humans & Agents (ZH) | Overall framework architecture, dual-plane design (Runtime + Asset), unified mod morphology, and `.NET 10` / `C++20` stack rationale. |
-| [docs/mod-authoring-guide.md](./docs/mod-authoring-guide.md) | Humans & Agents (ZH) | Practical developer guide for creating `.fcmod` packages, `mod.json` manifests, `fc_sdk.h` C-ABI DLLs, declarative `rules/*.json`, and Tier-1 / Tier-2 UI plugins. |
-| [docs/dev/README.md](./docs/dev/README.md) | Mod Developers (ZH) | Mod developer documentation hub & companion APIs (`docs/dev/api/native/fc_sdk.h`, `docs/dev/api/dotnet/FrostCompose.ModUI.Contracts/`). |
+| Document | When to use it |
+|---|---|
+| [Level 2: architecture contracts](./docs/agents/level-2-architecture.md) | Before changing modules, dependencies, host lifecycle, storage, SDK, hooks, IPC, threading or conflict rules. Includes the source-of-truth index. |
+| [Level 3: diagnostic notes](./docs/agents/level-3-pitfalls.md) | When investigating subtle runtime, ABI, threading, asset or build failures. Record only confirmed, reusable lessons. |
+| [Architecture](./docs/architecture.md) | Framework design and rationale. |
+| [Mod authoring guide](./docs/mod-authoring-guide.md) | Package structure, manifests, native code, assets, rules and UI. |
+| [Developer documentation](./docs/dev/README.md) | Public APIs and examples. Mirrors are not independent contract definitions. |

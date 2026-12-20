@@ -5,7 +5,7 @@ namespace FrostCompose.ModUI.Contracts;
 
 public sealed class ModManifestDto
 {
-    public const int RequiredSchemaVersion = 3;
+    public const int RequiredSchemaVersion = 4;
 
     [JsonPropertyName("schema_version")] public int SchemaVersion { get; set; } = 1;
     [JsonPropertyName("id")] public string Id { get; set; } = "";
@@ -13,12 +13,25 @@ public sealed class ModManifestDto
     [JsonPropertyName("version")] public string Version { get; set; } = "1.0.0";
     [JsonPropertyName("author")] public string Author { get; set; } = "";
     [JsonPropertyName("description")] public string Description { get; set; } = "";
+
+    /// <summary>v4 Required host game build identifier (e.g. "5161504").</summary>
+    [JsonPropertyName("target_host_build")] public string TargetHostBuild { get; set; } = "";
+
+    /// <summary>v4 Required for native mods with runtime_dll: compatible host profiles (e.g. ["bf1_no_drm_5161504"]).</summary>
+    [JsonPropertyName("target_host_profiles")] public List<string>? TargetHostProfiles { get; set; }
+
+    /// <summary>v4 Supported runtime profiles ("standard", "server"). Defaults to ["standard"] when omitted.</summary>
+    [JsonPropertyName("runtime_profiles")] public List<string>? RuntimeProfiles { get; set; }
+
+    /// <summary>Audited BF1 process requirements shared by all participating peers.</summary>
+    [JsonPropertyName("startup_settings")] public List<string> StartupSettings { get; set; } = [];
+
     [JsonPropertyName("runtime_dll")] public string RuntimeDll { get; set; } = "";
     [JsonPropertyName("load_stage")] public string LoadStage { get; set; } = "runtime";
     [JsonPropertyName("priority")] public int Priority { get; set; }
     [JsonPropertyName("enabled_by_default")] public bool EnabledByDefault { get; set; }
 
-    /// <summary>v3 Contract: Required multiplayer consistency metadata audited against actual payloads.</summary>
+    /// <summary>Required multiplayer consistency metadata audited against actual payloads.</summary>
     [JsonPropertyName("network")] public NetworkManifestDto? Network { get; set; }
 
     /// <summary>Unified Package Payload 2: Optional relative paths to declarative World/Asset rule JSON files.</summary>
@@ -27,19 +40,22 @@ public sealed class ModManifestDto
     /// <summary>Unified Package Payload 3: Optional Frost Compose native asset overlay entries.</summary>
     [JsonPropertyName("assets")] public List<AssetEntryDto>? Assets { get; set; }
 
-    /// <summary>v2 Conflict Contract: Semantic capability claims (observe / layer / lease / replace).</summary>
+    /// <summary>v4 Independent external asset (.fcasset) declarations installed in the configured read-only store (default &lt;launcher&gt;/shared_assets/).</summary>
+    [JsonPropertyName("external_assets")] public List<ExternalAssetDeclarationDto>? ExternalAssets { get; set; }
+
+    /// <summary>Conflict Contract: Semantic capability claims (observe / layer / lease / replace).</summary>
     [JsonPropertyName("capabilities")] public List<CapabilityClaimDto>? Capabilities { get; set; }
 
-    /// <summary>v2 Conflict Contract: Hard dependencies (missing or version mismatch is Fatal).</summary>
+    /// <summary>Conflict Contract: Hard dependencies (missing or version mismatch is Fatal).</summary>
     [JsonPropertyName("depends")] public List<ModConstraintDto>? Depends { get; set; }
 
-    /// <summary>v2 Conflict Contract: Explicit declared conflicts.</summary>
+    /// <summary>Conflict Contract: Explicit declared conflicts.</summary>
     [JsonPropertyName("conflicts")] public List<ModConstraintDto>? Conflicts { get; set; }
 
-    /// <summary>v2 Conflict Contract: Single-sided compatibility waivers (cooperate / yield).</summary>
+    /// <summary>Conflict Contract: Single-sided compatibility waivers (cooperate / yield).</summary>
     [JsonPropertyName("compatible_with")] public List<CompatWaiverDto>? CompatibleWith { get; set; }
 
-    /// <summary>v2 Conflict Contract: Soft ordering edges (load after target mod when both are active).</summary>
+    /// <summary>Conflict Contract: Soft ordering edges (load after target mod when both are active).</summary>
     [JsonPropertyName("load_after")] public List<string>? LoadAfter { get; set; }
 
     /// <summary>Tier 2: Optional relative path to a .NET 10 WPF assembly implementing IModConfigProvider.</summary>
@@ -48,8 +64,8 @@ public sealed class ModManifestDto
     /// <summary>Optional full type name inside ui_assembly implementing IModConfigProvider.</summary>
     [JsonPropertyName("ui_type")] public string UiType { get; set; } = "";
 
-    /// <summary>Tier 1: Optional relative config JSON file path for schema-driven mods.</summary>
-    [JsonPropertyName("config_file")] public string ConfigFile { get; set; } = "config.json";
+    /// <summary>Read-only default configuration relative path inside mods/&lt;id&gt;/ (never written at runtime).</summary>
+    [JsonPropertyName("config_file")] public string ConfigFile { get; set; } = "";
 
     /// <summary>Tier 1: Optional declarative sections rendered automatically by Frost Compose Console.</summary>
     [JsonPropertyName("config_schema")] public List<ConfigSchemaSectionDto>? ConfigSchema { get; set; }
@@ -87,8 +103,10 @@ public sealed class NetworkManifestDto
     [JsonPropertyName("side")] public string Side { get; set; } = "";
     /// <summary>Supported: "visual_only", "gameplay_shared", "server_logic", "client_tool".</summary>
     [JsonPropertyName("scope")] public string Scope { get; set; } = "";
-    /// <summary>Whether config_file affects shared simulation and must be hashed into GameplayConfigHash.</summary>
+    /// <summary>Whether effective synchronized config fields must be hashed into GameplayConfigHash.</summary>
     [JsonPropertyName("sync_config")] public bool SyncConfig { get; set; }
+    /// <summary>Optional explicit list of top-level effective config keys included in GameplayConfigHash.</summary>
+    [JsonPropertyName("sync_fields")] public List<string>? SyncFields { get; set; }
 }
 
 public sealed class AssetEntryDto
@@ -96,9 +114,24 @@ public sealed class AssetEntryDto
     [JsonPropertyName("path")] public string Path { get; set; } = "";
     /// <summary>Supported: "overlay" (maps to vfs:&lt;domain&gt;/&lt;target&gt;).</summary>
     [JsonPropertyName("kind")] public string Kind { get; set; } = "overlay";
-    /// <summary>v3 Required orthogonal asset domain (e.g. asset.material.1p, asset.audio.weapon, ui.locale, gameplay.data).</summary>
+    /// <summary>Required orthogonal asset domain (e.g. asset.material.1p, asset.audio.weapon, ui.locale, gameplay.data).</summary>
     [JsonPropertyName("domain")] public string Domain { get; set; } = "";
     [JsonPropertyName("target")] public string Target { get; set; } = "";
+}
+
+public sealed class ExternalAssetDeclarationDto
+{
+    [JsonPropertyName("asset_id")] public string AssetId { get; set; } = "";
+    [JsonPropertyName("version")] public string Version { get; set; } = "";
+    [JsonPropertyName("size")] public ulong Size { get; set; }
+    [JsonPropertyName("sha256")] public string Sha256 { get; set; } = "";
+    [JsonPropertyName("target_host_build")] public string TargetHostBuild { get; set; } = "";
+    /// <summary>Supported: "both", "server_only", "client_only", "optional".</summary>
+    [JsonPropertyName("required_scope")] public string RequiredScope { get; set; } = "both";
+    /// <summary>Supported: "shared", "host_only", "local_only".</summary>
+    [JsonPropertyName("sync_policy")] public string SyncPolicy { get; set; } = "shared";
+    /// <summary>Required when sync_policy is "host_only": justification proving clients never consume this asset.</summary>
+    [JsonPropertyName("host_only_justification")] public string HostOnlyJustification { get; set; } = "";
 }
 
 public sealed class ConfigSchemaSectionDto

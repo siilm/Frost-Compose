@@ -167,7 +167,7 @@
         </StackPanel>
 
         <!-- ==================== Left Navigation Pane ==================== -->
-        <Grid Grid.Row="1" Grid.Column="0" Margin="12,4,12,14">
+        <Grid Grid.Row="1" Grid.Column="0" Margin="12,4,12,14" IsEnabled="{Binding IsStarting, Converter={StaticResource InvBool}}">
             <Grid.RowDefinitions>
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto"/>
@@ -180,6 +180,28 @@
                              Tag="&#xE80F;"
                              Content="主页"
                              IsChecked="{Binding SelectedPage, Converter={StaticResource EnumEquals}, ConverterParameter=Home, Mode=TwoWay}"/>
+
+                <Grid>
+                    <RadioButton GroupName="MainNav"
+                                 Style="{StaticResource FluentNavItem}"
+                                 Tag="&#xE756;"
+                                 Content="BF1 Dedicated"
+                                 IsChecked="{Binding SelectedPage, Converter={StaticResource EnumEquals}, ConverterParameter=Dedicated, Mode=TwoWay}"/>
+                    <StackPanel Orientation="Horizontal"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Center"
+                                Margin="0,0,12,0"
+                                IsHitTestVisible="False">
+                        <Ellipse Width="6"
+                                 Height="6"
+                                 Fill="{DynamicResource SuccessBrush}"
+                                 Visibility="{Binding Dedicated.IsRunning, Converter={StaticResource BoolToVis}}"/>
+                        <Ellipse Width="6"
+                                 Height="6"
+                                 Fill="{DynamicResource DangerBrush}"
+                                 Visibility="{Binding Dedicated.HasUnexpectedExit, Converter={StaticResource BoolToVis}}"/>
+                    </StackPanel>
+                </Grid>
 
                 <Grid>
                     <RadioButton GroupName="MainNav"
@@ -208,6 +230,9 @@
                              Tag="&#xE9F5;"
                              Content="日志"
                              IsChecked="{Binding SelectedPage, Converter={StaticResource EnumEquals}, ConverterParameter=Logs, Mode=TwoWay}"/>
+                <RadioButton GroupName="MainNav" Style="{StaticResource FluentNavItem}"
+                             Tag="&#xE90F;" Content="工具"
+                             IsChecked="{Binding SelectedPage, Converter={StaticResource EnumEquals}, ConverterParameter=Tools, Mode=TwoWay}"/>
             </StackPanel>
 
             <!-- Footer Destinations -->
@@ -227,7 +252,7 @@
         </Grid>
 
         <!-- ==================== Main Content Canvas ==================== -->
-        <Border Grid.Row="1" Grid.Column="1"
+        <Border Grid.Row="1" Grid.Column="1" IsEnabled="{Binding IsStarting, Converter={StaticResource InvBool}}"
                 Background="{DynamicResource SurfaceCanvasBrush}"
                 BorderBrush="{DynamicResource StrokeDividerBrush}"
                 BorderThickness="1,1,0,0"
@@ -240,6 +265,12 @@
                         <TranslateTransform/>
                     </pages:HomePage.RenderTransform>
                 </pages:HomePage>
+                <pages:DedicatedPage x:Name="DedicatedPageView"
+                                   Visibility="{Binding SelectedPage, Converter={StaticResource EnumToVis}, ConverterParameter=Dedicated}">
+                    <pages:DedicatedPage.RenderTransform>
+                        <TranslateTransform/>
+                    </pages:DedicatedPage.RenderTransform>
+                </pages:DedicatedPage>
                 <pages:ModsPage x:Name="ModsPageView"
                                 Visibility="{Binding SelectedPage, Converter={StaticResource EnumToVis}, ConverterParameter=Mods}">
                     <pages:ModsPage.RenderTransform>
@@ -252,6 +283,32 @@
                         <TranslateTransform/>
                     </pages:LogsPage.RenderTransform>
                 </pages:LogsPage>
+                <Grid x:Name="ToolsPageView" Margin="36,30,36,28"
+                      Visibility="{Binding SelectedPage, Converter={StaticResource EnumToVis}, ConverterParameter=Tools}">
+                    <Grid.RenderTransform><TranslateTransform/></Grid.RenderTransform>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="工具" Style="{StaticResource PageTitleText}" Margin="0,0,0,18"/>
+                    <Border Grid.Row="1" Style="{StaticResource FluentCard}">
+                        <StackPanel>
+                            <TextBlock Text="强制停止 Battlefield 1" Style="{StaticResource SectionTitleText}"/>
+                            <TextBlock Style="{StaticResource BodyText}" Margin="0,8,0,16" TextWrapping="Wrap"
+                                       Text="游戏无响应时使用。只结束选中的实例，未保存的进度会丢失；若你是房主，房间内所有玩家都会断开。"/>
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right" Content="刷新" Command="{Binding RefreshInstancesCommand}"
+                                        Style="{StaticResource SecondaryButton}" Margin="12,0,0,0"/>
+                                <ComboBox ItemsSource="{Binding GameInstances}" SelectedItem="{Binding SelectedInstance}" DisplayMemberPath="Title"
+                                          AutomationProperties.Name="选择 Battlefield 1 实例"/>
+                            </DockPanel>
+                            <TextBlock Text="{Binding SelectedInstance.ExecutablePath, TargetNullValue=''}" TextWrapping="Wrap" Margin="0,8,0,0" Style="{StaticResource CaptionText}"/>
+                            <TextBlock Text="{Binding ToolsStatus}" Margin="0,6,0,14" TextWrapping="Wrap" Style="{StaticResource BodyText}"/>
+                            <Button HorizontalAlignment="Left" Content="强制停止所选实例" Style="{StaticResource WarningButton}" Command="{Binding StopInstanceCommand}"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
                 <pages:ThemePage x:Name="ThemePageView"
                                  Visibility="{Binding SelectedPage, Converter={StaticResource EnumToVis}, ConverterParameter=Theme}">
                     <pages:ThemePage.RenderTransform>
@@ -268,7 +325,7 @@
         </Border>
 
         <!-- ==================== First-Launch OOBE Overlay ==================== -->
-        <views:OobeView Grid.RowSpan="2"
+        <views:OobeView Grid.RowSpan="2" IsEnabled="{Binding IsStarting, Converter={StaticResource InvBool}}"
                         Grid.ColumnSpan="2"
                         Visibility="{Binding IsOobeVisible, Converter={StaticResource BoolToVis}}"/>
         <Border Grid.RowSpan="2" Grid.ColumnSpan="2" Panel.ZIndex="1000"
@@ -286,21 +343,38 @@
             </Border>
         </Border>
 
-        <!-- ==================== Mod Install Overlay ==================== -->
+        <Border Grid.Row="1" Grid.ColumnSpan="2" Panel.ZIndex="1010"
+                Visibility="{Binding IsStarting, Converter={StaticResource BoolToVis}}"
+                Background="#80000000" Cursor="Wait">
+            <Border HorizontalAlignment="Center" VerticalAlignment="Center" Padding="28,24"
+                    Background="{DynamicResource SurfaceWindowBrush}" CornerRadius="12">
+                <StackPanel Width="340">
+                    <TextBlock Text="{Binding StartupStatus}" FontSize="18" FontWeight="SemiBold"
+                               AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap"/>
+                    <TextBlock Margin="0,10,0,16" TextWrapping="Wrap" Text="正在处理，请稍候。"/>
+                    <ProgressBar Height="5" IsIndeterminate="{Binding IsStarting}"
+                                 AutomationProperties.Name="{Binding StartupStatus}"/>
+                </StackPanel>
+            </Border>
+        </Border>
+
+        <!-- ==================== Mod / Asset Install Overlay ==================== -->
         <Border Grid.RowSpan="2" Grid.ColumnSpan="2" Panel.ZIndex="1000"
                 Visibility="{Binding IsImportingMod, Converter={StaticResource BoolToVis}}"
                 Background="#80000000" Cursor="Wait">
             <Border HorizontalAlignment="Center" VerticalAlignment="Center" Padding="28,24"
                     Background="{DynamicResource SurfaceWindowBrush}" CornerRadius="12">
-                <StackPanel Width="340">
-                    <TextBlock Text="正在安装模组" FontSize="18" FontWeight="SemiBold"/>
+                <StackPanel Width="380">
+                    <TextBlock Text="{Binding ModImportTitle}" FontSize="18" FontWeight="SemiBold"/>
                     <TextBlock Margin="0,10,0,6" TextTrimming="CharacterEllipsis" Text="{Binding ModImportStatus}"
                                AutomationProperties.Name="{Binding ModImportStatus}"
                                AutomationProperties.LiveSetting="Polite"/>
                     <TextBlock Margin="0,0,0,16" TextWrapping="Wrap"
-                               Text="大型模组需要解压并计算校验值，耗时取决于磁盘速度，请勿关闭启动器。"/>
-                    <ProgressBar Height="5" IsIndeterminate="{Binding IsImportingMod}"
-                                 AutomationProperties.Name="正在安装模组"/>
+                               Text="大型模组或资产包需要解包并计算校验值，耗时取决于磁盘速度，请勿关闭启动器。"/>
+                    <ProgressBar Height="5" Minimum="0" Maximum="100"
+                                 Value="{Binding ModImportProgress, Mode=OneWay}"
+                                 IsIndeterminate="{Binding ModImportIndeterminate, Mode=OneWay}"
+                                 AutomationProperties.Name="{Binding ModImportTitle}"/>
                 </StackPanel>
             </Border>
         </Border>

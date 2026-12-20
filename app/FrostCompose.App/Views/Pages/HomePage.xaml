@@ -113,7 +113,7 @@
                                TextWrapping="Wrap"
                                VerticalAlignment="Center"/>
                     <Button Grid.Column="1"
-                            Content="隔离清理"
+                            Content="查看提示"
                             Style="{StaticResource SecondaryButton}"
                             Margin="16,0,0,0"
                             Command="{Binding QuarantineForeignFilesCommand}"/>
@@ -187,82 +187,27 @@
                 </StackPanel>
             </Border>
 
-            <!-- Denuvo Authorization (Collapsible Expander) -->
-            <Expander Style="{StaticResource FluentExpander}"
-                      IsExpanded="{Binding IsAuthExpanded, Mode=TwoWay}"
-                      Margin="0,14,0,0">
-                <Expander.Header>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <TextBlock Text="D加密授权" Style="{StaticResource SectionTitleText}" VerticalAlignment="Center"/>
-                            <Border Style="{StaticResource HelpQuestionBadge}"
-                                    Margin="8,0,0,0"
-                                    VerticalAlignment="Center"
-                                    ToolTip="EA 账号密码经 Windows DPAPI 加密保存于当前用户本地目录，仅在本机授权缓存缺失或刷新时用于直接获取 Denuvo 授权，绝不写入游戏目录。">
-                                <TextBlock Text="?"
-                                           FontFamily="{StaticResource FontUi}"
-                                           FontSize="11"
-                                           FontWeight="SemiBold"
-                                           Foreground="{DynamicResource TextSecondaryBrush}"
-                                           HorizontalAlignment="Center"
-                                           VerticalAlignment="Center"/>
-                            </Border>
-                        </StackPanel>
-
-                        <TextBlock Grid.Column="1"
-                                   Text="{Binding CredentialsStatusText}"
-                                   Style="{StaticResource SecondaryText}"
-                                   VerticalAlignment="Center"/>
-                    </Grid>
-                </Expander.Header>
-
+            <!-- Offline Player Identity Card -->
+            <Border Style="{StaticResource FluentCard}" Margin="0,14,0,0">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="96"/>
                         <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="12"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="12"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="16"/>
-                        <RowDefinition Height="Auto"/>
-                    </Grid.RowDefinitions>
 
-                    <TextBlock Grid.Row="0" Grid.Column="0" Text="EA 账号" Style="{StaticResource BodyText}" VerticalAlignment="Center"/>
-                    <TextBox Grid.Row="0" Grid.Column="1"
+                    <TextBlock Grid.Column="0" Text="离线名称" Style="{StaticResource BodyText}" VerticalAlignment="Center"/>
+                    <TextBox Grid.Column="1"
                              Style="{StaticResource FluentTextBox}"
-                             Text="{Binding CredentialsEmail, UpdateSourceTrigger=PropertyChanged}"/>
-
-                    <TextBlock Grid.Row="2" Grid.Column="0" Text="密码" Style="{StaticResource BodyText}" VerticalAlignment="Center"/>
-                    <PasswordBox x:Name="AuthPasswordBox"
-                                 Grid.Row="2" Grid.Column="1"
-                                 Style="{StaticResource FluentPasswordBox}"/>
-
-                    <TextBlock Grid.Row="4" Grid.Column="0" Text="游戏名称" Style="{StaticResource BodyText}" VerticalAlignment="Center"/>
-                    <TextBox Grid.Row="4" Grid.Column="1"
-                             Style="{StaticResource FluentTextBox}"
+                             Margin="12,0,12,0"
                              Text="{Binding CredentialsPlayerName, UpdateSourceTrigger=PropertyChanged}"/>
-
-                    <StackPanel Grid.Row="6" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
-                        <Button Content="清除授权缓存"
-                                Style="{StaticResource SubtleButton}"
-                                Margin="0,0,8,0"
-                                Click="ClearLicenseCache_Click"/>
-                        <Button Content="保存"
-                                Style="{StaticResource PrimaryButton}"
-                                MinWidth="88"
-                                Click="SaveCredentials_Click"/>
-                    </StackPanel>
+                    <Button Grid.Column="2"
+                            Content="保存"
+                            Style="{StaticResource SecondaryButton}"
+                            MinWidth="68"
+                            Click="SavePlayerName_Click"/>
                 </Grid>
-            </Expander>
+            </Border>
 
         </StackPanel>
     </ScrollViewer>

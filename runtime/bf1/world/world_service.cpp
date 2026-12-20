@@ -60,7 +60,7 @@ bool WorldService::init(const fc::pe::ModuleFingerprint& mod) {
         return false;
     }
 
-    // Verified unique AOBs on BF1OFFLINE.exe (TimeDateStamp=0x5B92A7FA, documented in docs/reverse-engineering-notes.md)
+    // Verified unique AOBs on bf1_no_drm.exe (build 5161504, TimeDateStamp=0x6B04315C; see docs/reverse-engineering-notes.md)
     const auto r_cgc = fc::scan::scan_module_unique(
         mod, "ClientGameContext",
         "48 8B 05 ? ? ? ? 48 85 C0 48 8D 48 08 75 03 49 8B CF E8");
@@ -100,7 +100,7 @@ bool WorldService::init(const fc::pe::ModuleFingerprint& mod) {
         mod, "RenderView_CopyToWorldView",
         "00 00 48 81 C1 E0 00 00 00 48 8D 95 40 01 00 00 E8 ? ? ? ? 49 8B 04 24 49 8B 8C 06 70 31 00 00 48 81 C1");
     if (r_rv_upd.ok) {
-        fc::scan::resolve_rip_rel(r_rv_upd.address, 17, 21, singletons_.stub_render_view_update);
+        fc::scan::resolve_rip_rel(r_rv_upd.address, 17, 21, singletons_.fn_render_view_copy);
     }
 
     ready_ = (singletons_.g_client_game_context_ptr != 0 || singletons_.g_game_renderer_ptr != 0);
@@ -112,7 +112,7 @@ bool WorldService::init(const fc::pe::ModuleFingerprint& mod) {
         {"gr_rva", singletons_.g_game_renderer_ptr ? hex_va(singletons_.g_game_renderer_ptr - mod_base_) : "0x0"},
         {"dx_rva", singletons_.g_dx_renderer_ptr ? hex_va(singletons_.g_dx_renderer_ptr - mod_base_) : "0x0"},
         {"iter_next_rva", singletons_.fn_entity_iterator_next ? hex_va(singletons_.fn_entity_iterator_next - mod_base_) : "0x0"},
-        {"rv_update_rva", singletons_.stub_render_view_update ? hex_va(singletons_.stub_render_view_update - mod_base_) : "0x0"}
+        {"rv_copy_rva", singletons_.fn_render_view_copy ? hex_va(singletons_.fn_render_view_copy - mod_base_) : "0x0"}
     });
 
     return ready_;

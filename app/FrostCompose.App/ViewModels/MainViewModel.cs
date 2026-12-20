@@ -15,8 +15,10 @@ namespace FrostCompose.App.ViewModels;
 public enum AppPage
 {
     Home,
+    Dedicated,
     Mods,
     Logs,
+    Tools,
     Theme,
     Advanced
 }
@@ -26,6 +28,76 @@ public sealed record LogDisplayRow(string Timestamp, string LevelTag, string Ton
     public string FormatLine() => string.IsNullOrEmpty(Timestamp)
         ? Message
         : $"[{Timestamp}] [{LevelTag}] {Message}";
+}
+
+public sealed record ModRuntimeTarget(string Key, string Label, bool IsDedicated, int Pid, string PipeName)
+{
+    public override string ToString() => Label;
+}
+
+public sealed class ModIpcTargetSession
+{
+    private readonly Func<IReadOnlyList<ModRuntimeTarget>> _getTargets;
+    private readonly Func<bool> _isStandardConnected;
+    private readonly Func<bool> _isDedicatedActive;
+    private readonly Func<string, object?, Task<IpcCallResult>> _callStandard;
+    private readonly Func<string, object?, Task<IpcCallResult>> _callDedicated;
+
+    private string? _selectedKey;
+
+    public ModIpcTargetSession(
+        Func<IReadOnlyList<ModRuntimeTarget>> getTargets,
+        Func<bool> isStandardConnected,
+        Func<bool> isDedicatedActive,
+        Func<string, object?, Task<IpcCallResult>> callStandard,
+        Func<string, object?, Task<IpcCallResult>> callDedicated,
+        string? initialKey = null)
+    {
+        _getTargets = getTargets;
+        _isStandardConnected = isStandardConnected;
+        _isDedicatedActive = isDedicatedActive;
+        _callStandard = callStandard;
+        _callDedicated = callDedicated;
+        _selectedKey = initialKey;
+    }
+
+    public IReadOnlyList<ModRuntimeTarget> GetTargets() => _getTargets();
+
+    public string? SelectedKey
+    {
+        get => ResolveEffectiveKey();
+        set => _selectedKey = value;
+    }
+
+    public string? ResolveEffectiveKey()
+    {
+        bool std = _isStandardConnected();
+        bool ded = _isDedicatedActive();
+        if (_selectedKey == "dedicated" && ded) return "dedicated";
+        if (_selectedKey == "standard" && std) return "standard";
+        if (ded && !std) return "dedicated";
+        if (std) return "standard";
+        if (ded) return "dedicated";
+        return null;
+    }
+
+    public bool IsConnected() => ResolveEffectiveKey() is not null;
+
+    public async Task<(bool Ok, string RawJson, string Error)> SendAsync(string method, object? parameters)
+    {
+        string? key = ResolveEffectiveKey();
+        if (key == "dedicated")
+        {
+            var r = await _callDedicated(method, parameters);
+            return (r.Ok, r.RawJson, r.ErrorMessage);
+        }
+        if (key == "standard")
+        {
+            var r = await _callStandard(method, parameters);
+            return (r.Ok, r.RawJson, r.ErrorMessage);
+        }
+        return (false, "", "Runtime IPC 未连接（请先启动标准游戏实例或 BF1 Dedicated 专用服实例）");
+    }
 }
 
 public sealed class MainViewModel : ObservableObject, IDisposable
@@ -54,6 +126,57 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public event Action? LogsUpdated;
 
     public bool IsDevMode { get; }
+    public DedicatedInstanceViewModel Dedicated { get; }
+    public string ActiveModDataRoot => _modRegistry.ModDataRoot;
+    public string ActiveSharedAssetsRoot => StateMigrationService.ResolveStore(_launcher.RepoRoot, _envService.LoadSettings());
+    private string VerificationCacheRoot => ModStateService.DefaultVerificationCacheRoot(ActiveModDataRoot);
+
+    private bool CanMaintainMods()
+    {
+        if (IsBusy || IsGameRunning || Dedicated.IsRunning || Dedicated.IsBusy)
+        {
+            SetFeedback("请先停止游戏和专服并等待当前操作完成", "warning");
+            return false;
+        }
+        try
+        {
+            StateMigrationService.ValidateRoots(_modRegistry, ActiveSharedAssetsRoot, GameDirectory, _envService.DatapackDir);
+            return true;
+        }
+        catch (Exception ex) { SetFeedback(ex.Message, "error"); return false; }
+    }
+
+    public async Task ManageStateAsync(string operation, string? modId = null)
+    {
+        if (!CanMaintainMods()) return;
+        IsBusy = true;
+        try
+        {
+            var store = ActiveSharedAssetsRoot;
+            var service = new StateMigrationService(_launcher, _modRegistry.ModsDirectory, store);
+            var owner = Application.Current.MainWindow;
+            if (operation == "backup")
+            {
+                string destination = Path.Combine(_launcher.RepoRoot, "backups", $"mods-data-{DateTime.Now:yyyyMMdd-HHmmss-fff}");
+                if (!ModStateService.ValidateStateDirNotProtected(destination, [GameDirectory, _envService.DatapackDir], out var error))
+                    throw new IOException(error);
+                await service.BackupUserState(destination);
+                MessageBox.Show(owner, destination, "备份已保存");
+                return;
+            }
+            if (operation == "reset" && modId != null)
+            {
+                if (MessageBox.Show(owner, $"删除 {modId} 的配置、方案和所有运行数据？建议先备份。\n安装文件和启用状态会保留。",
+                    "重置模组数据", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+                await service.ResetModUserState(modId);
+            }
+            else return;
+            await RefreshModCatalogInBackgroundAsync();
+            SetFeedback("模组数据已更新", "success");
+        }
+        catch (Exception ex) { AddLog("ERR", ex.Message); SetFeedback(ex.Message, "error"); }
+        finally { IsBusy = false; }
+    }
 
     public MainViewModel() : this(App.IsDevMode)
     {
@@ -65,6 +188,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _launcher = new LauncherService();
         _modRegistry = new ModRegistryService(_launcher.RepoRoot);
         _envService = new OfflineEnvironmentService(_launcher.RepoRoot, devMode: devMode);
+        Dedicated = new DedicatedInstanceViewModel(
+            _launcher,
+            _envService,
+            _modRegistry,
+            () => GameDirectory,
+            () => EnvironmentSnapshot,
+            devMode,
+            AddLog);
 
         LoadPersistedSettings();
         ThemeService.ApplyThemeAndAccent(_themePreference, _accentColorHex);
@@ -91,6 +222,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             OobeDatapackFeedback = "";
             IsOobeVisible = true;
         });
+        RefreshInstancesCommand = new AsyncRelayCommand(RefreshInstancesAsync, () => !IsBusy);
+        StopInstanceCommand = new AsyncRelayCommand(StopInstanceAsync, () => !IsBusy && SelectedInstance is not null);
         PrimaryActionCommand = new AsyncRelayCommand(ExecutePrimaryActionAsync, () => CanExecutePrimaryAction);
         ForceLaunchCommand = new AsyncRelayCommand(() => LaunchOfflineAsync(forceLaunch: true), () => CanForceLaunch);
         SwitchToVanillaCommand = new AsyncRelayCommand(SwitchToVanillaAsync, () => ShowSwitchToVanilla && !IsBusy && !IsGameRunning);
@@ -105,7 +238,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         RefreshRuntimeLogsCommand = new AsyncRelayCommand(LoadRuntimeLogsAsync, () => !IsBusy);
 
         AttachRuntimeCommand = new AsyncRelayCommand(AttachRuntimeAsync, () => !IsBusy);
-        EjectRuntimeCommand = new AsyncRelayCommand(EjectRuntimeAsync, () => !IsBusy);
+        EjectRuntimeCommand = new AsyncRelayCommand(EjectRuntimeAsync, () => !IsBusy && IsRuntimeConnected);
         RefreshAllCommand = new AsyncRelayCommand(RefreshAllAsync, () => !IsBusy);
 
         RunRaycastCommand = new AsyncRelayCommand(RunRaycastAsync, () => IsRuntimeConnected && !IsBusy);
@@ -123,18 +256,53 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             RebuildFilteredLogs();
         };
 
-        RefreshEnvironmentSnapshot(logErrors: false);
-        RefreshModCatalogLocal();
-        AddLog("INFO", IsDevMode ? "启动器已就绪（--dev-mode：已跳过数据包可信校验）" : "启动器已就绪");
-
         _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
-        _pollTimer.Tick += async (_, _) => await PollRuntimeStatusAsync();
-        _pollTimer.Start();
-
-        _ = PollRuntimeStatusAsync();
-        if (!IsDevMode)
+        _pollTimer.Tick += async (_, _) =>
         {
-            _ = SyncTrustedCatalogOnStartupAsync();
+            if (!IsBusy) await PollRuntimeStatusAsync();
+            await Dedicated.PollAsync();
+        };
+    }
+
+    private bool _initialized;
+    private string _startupStatus = "正在检查游戏环境…";
+    public string StartupStatus
+    {
+        get => _startupStatus;
+        private set
+        {
+            if (SetProperty(ref _startupStatus, value)) OnPropertyChanged(nameof(IsStarting));
+        }
+    }
+    public bool IsStarting => StartupStatus.Length > 0;
+
+    public async Task InitializeAsync()
+    {
+        if (_initialized || _disposed) return;
+        _initialized = true;
+        try
+        {
+            await RefreshEnvironmentAsync();
+            if (_disposed) return;
+            StartupStatus = "正在检查模组与依赖…";
+            await RefreshModCatalogInBackgroundAsync();
+            if (_disposed) return;
+            StartupStatus = "正在检测运行中的游戏…";
+            await PollRuntimeStatusAsync();
+            if (_disposed) return;
+            AddLog("INFO", IsDevMode ? "启动器已就绪（--dev-mode：使用独立的开发数据包目录，仍须通过可信校验）" : "启动器已就绪");
+            if (!IsDevMode) _ = SyncTrustedCatalogOnStartupAsync();
+        }
+        catch (Exception ex)
+        {
+            AddLog("ERR", $"初始化失败：{ex.Message}");
+            SetFeedback("初始化失败，请查看日志。", "error");
+        }
+        finally
+        {
+            StartupStatus = "";
+            IsBusy = false;
+            if (!_disposed) _pollTimer.Start();
         }
     }
 
@@ -147,7 +315,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (res.Ok)
             {
                 AddLog("INFO", res.Message);
-                RefreshEnvironmentSnapshot(logErrors: false);
+                if (!IsBusy) await RefreshEnvironmentAsync();
             }
             else
             {
@@ -317,6 +485,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref _selectedPage, value))
             {
+                if (value == AppPage.Tools && RefreshInstancesCommand.CanExecute(null))
+                    RefreshInstancesCommand.Execute(null);
                 if (value == AppPage.Logs && LogSourceIndex == 1)
                 {
                     _ = LoadRuntimeLogsAsync();
@@ -325,7 +495,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private bool _isBusy;
+    private bool _isBusy = true;
     public bool IsBusy
     {
         get => _isBusy;
@@ -502,8 +672,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 OnPropertyChanged(nameof(VanillaBackupStatusText));
                 OnPropertyChanged(nameof(HasForeignFiles));
                 OnPropertyChanged(nameof(ForeignFilesSummary));
-                OnPropertyChanged(nameof(CredentialsStatusText));
-                OnPropertyChanged(nameof(HasSavedCredentials));
                 RaiseAllCanExecute();
             }
         }
@@ -618,31 +786,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         : $"检测到 {EnvironmentSnapshot.ForeignFiles.Count} 个非托管文件：{string.Join("、", EnvironmentSnapshot.ForeignFiles.Take(4))}" +
           (EnvironmentSnapshot.ForeignFiles.Count > 4 ? " 等" : "");
 
-    // Denuvo / Offline Auth
-    private string _credentialsEmail = "";
-    public string CredentialsEmail
-    {
-        get => _credentialsEmail;
-        set => SetProperty(ref _credentialsEmail, value);
-    }
-
+    // Offline player identity
     private string _credentialsPlayerName = "FrostPlayer";
     public string CredentialsPlayerName
     {
         get => _credentialsPlayerName;
         set => SetProperty(ref _credentialsPlayerName, value);
-    }
-
-    public bool HasSavedCredentials => EnvironmentSnapshot.HasConfiguredCredentials;
-    public string CredentialsStatusText => EnvironmentSnapshot.HasLicenseCache
-        ? (!string.IsNullOrWhiteSpace(EnvironmentSnapshot.ConfiguredEmail) ? "已授权 · 已保存账号" : "已授权")
-        : (!string.IsNullOrWhiteSpace(EnvironmentSnapshot.ConfiguredEmail) ? "已保存账号（启动时自动授权）" : "未授权");
-
-    private bool _isAuthExpanded;
-    public bool IsAuthExpanded
-    {
-        get => _isAuthExpanded;
-        set => SetProperty(ref _isAuthExpanded, value);
     }
 
     // Inline feedback banner
@@ -816,33 +965,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     // ==================== Advanced & Developer ====================
 
-    private bool _launchEarlyInject = true;
-    public bool LaunchEarlyInject
-    {
-        get => _launchEarlyInject;
-        set
-        {
-            if (SetProperty(ref _launchEarlyInject, value))
-            {
-                SavePersistedSettings();
-            }
-        }
-    }
-
-    private int _launchDelayMs = 4000;
-    public int LaunchDelayMs
-    {
-        get => _launchDelayMs;
-        set
-        {
-            int clamped = Math.Clamp(value, 500, 30000);
-            if (SetProperty(ref _launchDelayMs, clamped))
-            {
-                SavePersistedSettings();
-            }
-        }
-    }
-
     private string _launchArgs = "";
     public string LaunchArgs
     {
@@ -1012,7 +1134,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public bool SaveCredentials(string password)
+    public bool SaveOfflinePlayerName()
     {
         if (string.IsNullOrWhiteSpace(GameDirectory))
         {
@@ -1020,13 +1142,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return false;
         }
 
-        var res = _envService.SaveOfflineCredentials(GameDirectory, CredentialsEmail, password, CredentialsPlayerName);
+        var res = _envService.SaveOfflinePlayerName(GameDirectory, CredentialsPlayerName);
         if (res.Ok)
         {
             AddLog("OK", res.Message);
             SetFeedback(res.Message, "success");
             RefreshEnvironmentSnapshot(logErrors: false);
-            IsAuthExpanded = false;
             return true;
         }
 
@@ -1035,19 +1156,32 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         return false;
     }
 
-    public void ClearLicenseCache()
-    {
-        var res = _envService.ClearLicenseCache();
-        AddLog(res.Ok ? "OK" : "ERR", res.Message);
-        SetFeedback(res.Message, res.Ok ? "success" : "error");
-        RefreshEnvironmentSnapshot(logErrors: false);
-    }
-
     private bool _isImportingMod;
     public bool IsImportingMod
     {
         get => _isImportingMod;
         private set => SetProperty(ref _isImportingMod, value);
+    }
+
+    private string _modImportTitle = "正在安装模组";
+    public string ModImportTitle
+    {
+        get => _modImportTitle;
+        private set => SetProperty(ref _modImportTitle, value);
+    }
+
+    private double _modImportProgress;
+    public double ModImportProgress
+    {
+        get => _modImportProgress;
+        private set => SetProperty(ref _modImportProgress, value);
+    }
+
+    private bool _modImportIndeterminate = true;
+    public bool ModImportIndeterminate
+    {
+        get => _modImportIndeterminate;
+        private set => SetProperty(ref _modImportIndeterminate, value);
     }
 
     private string _modImportStatus = "";
@@ -1061,8 +1195,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         var list = paths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
         if (list.Count == 0 || IsBusy || IsImportingDatapack) return;
+        if (!CanMaintainMods()) return;
+        var prior = _modRegistry.ReadEnabledModIdsStrict();
+        if (prior.Status == EnabledSelectionStatus.Corrupt) { SetFeedback(prior.Error, "error"); return; }
 
         IsBusy = true;
+        ModImportTitle = "正在安装模组";
+        ModImportIndeterminate = true;
+        ModImportProgress = 0;
         IsImportingMod = true;
         int installedCount = 0;
         var newlyInstalledIds = new List<string>();
@@ -1109,19 +1249,151 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public void ToggleModEnabled(ModPackageItem mod)
+    public async Task ToggleModEnabledAsync(ModPackageItem mod)
     {
-        var enabled = Mods.Where(m => m.IsEnabled).Select(m => m.Id).ToList();
-        _modRegistry.SaveEnabledModIds(enabled);
-        AddLog("INFO", $"{(mod.IsEnabled ? "已启用" : "已禁用")}模组：{mod.Name}");
-        RefreshModCatalogLocal();
+        try
+        {
+            StateMigrationService.ValidateRoots(_modRegistry, ActiveSharedAssetsRoot, GameDirectory, _envService.DatapackDir);
+            _modRegistry.SaveEnabledModIds(Mods.Where(m => m.IsEnabled).Select(m => m.Id));
+            AddLog("INFO", $"{(mod.IsEnabled ? "已启用" : "已禁用")}模组：{mod.Name}");
+        }
+        catch (Exception ex) { SetFeedback(ex.Message, "error"); }
+        await RefreshModCatalogInBackgroundAsync();
     }
 
-    public void UninstallMod(ModPackageItem mod)
+    public async Task ImportExternalAssetFilesAsync(IEnumerable<string> paths)
     {
-        if (mod.IsLoaded)
+        var list = paths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+        if (list.Count == 0 || IsBusy || IsImportingDatapack) return;
+        if (!CanMaintainMods()) return;
+
+        IsBusy = true;
+        ModImportTitle = "正在导入外部资产";
+        ModImportIndeterminate = true;
+        ModImportProgress = 0;
+        IsImportingMod = true;
+        int imported = 0;
+        string sharedRoot = ActiveSharedAssetsRoot;
+        var dispatcher = Application.Current?.Dispatcher;
+        try
         {
-            SetFeedback("模组正在运行中，请先退出游戏后再移除", "warning");
+            for (int i = 0; i < list.Count; i++)
+            {
+                string path = list[i];
+                string fileName = Path.GetFileName(path);
+                ModImportIndeterminate = true;
+                ModImportProgress = 0;
+                ModImportStatus = $"正在校验并导入资产（{i + 1}/{list.Count}）：{fileName}";
+                AddLog("INFO", ModImportStatus);
+
+                int idx = i;
+                int totalCount = list.Count;
+                var res = await Task.Run(() => ExternalAssetService.ImportArchive(
+                    path,
+                    sharedRoot,
+                    verificationCacheRoot: VerificationCacheRoot,
+                    consumerModsDir: _modRegistry.ModsDirectory,
+                    progressCallback: (readBytes, totalBytes) =>
+                    {
+                        if (totalBytes == 0) return;
+                        double pct = Math.Clamp(readBytes * 100.0 / totalBytes, 0.0, 100.0);
+                        string sizeText = totalBytes >= 1024UL * 1024UL * 1024UL
+                            ? $"{readBytes / (1024.0 * 1024.0 * 1024.0):0.00} / {totalBytes / (1024.0 * 1024.0 * 1024.0):0.00} GB"
+                            : $"{readBytes / (1024.0 * 1024.0):0.0} / {totalBytes / (1024.0 * 1024.0):0.0} MB";
+                        string status = $"正在导入资产（{idx + 1}/{totalCount}）：{fileName} · {pct:0}% ({sizeText})";
+                        void Apply()
+                        {
+                            ModImportIndeterminate = false;
+                            ModImportProgress = pct;
+                            ModImportStatus = status;
+                        }
+                        if (dispatcher is not null && !dispatcher.CheckAccess())
+                            dispatcher.BeginInvoke(Apply);
+                        else
+                            Apply();
+                    }));
+
+                if (res.Ok && res.Manifest is not null)
+                {
+                    imported++;
+                    string note = res.AlreadyInstalled ? "（已存在可信版本，未原地覆盖）" : "";
+                    AddLog("OK", $"已导入外部资产：{res.Manifest.AssetId} v{res.Manifest.Version} ({res.Manifest.Sha256[..12]}){note}");
+                }
+                else
+                {
+                    AddLog("ERR", $"导入外部资产失败 ({fileName}): {res.Error}");
+                }
+            }
+
+            if (imported > 0)
+            {
+                ModImportIndeterminate = true;
+                ModImportStatus = "正在刷新模组状态";
+                SetFeedback($"已导入 {imported} 个外部资产", "success");
+                await RefreshModCatalogInBackgroundAsync();
+            }
+            else
+            {
+                SetFeedback("外部资产导入失败，请查看日志详情", "error");
+            }
+        }
+        finally
+        {
+            IsImportingMod = false;
+            ModImportIndeterminate = true;
+            ModImportProgress = 0;
+            IsBusy = false;
+        }
+    }
+
+    public async Task VerifyAndGcExternalAssetsAsync()
+    {
+        if (!CanMaintainMods()) return;
+        string sharedRoot = ActiveSharedAssetsRoot;
+        var (verifiedCount, failedCount, gcResult) = await Task.Run(() =>
+        {
+            string[] consumers = [_modRegistry.ModsDirectory];
+            var refs = ExternalAssetService.CollectStoreReferencedAssets(sharedRoot, consumers);
+            if (!refs.Ok) return (0, 0, new ExternalAssetGcResult { Error = refs.Error });
+            var installed = ExternalAssetService.ListInstalledAssets(sharedRoot, VerificationCacheRoot);
+            int ok = 0, fail = 0;
+            foreach (var item in installed)
+            {
+                var vr = ExternalAssetService.VerifyInstalledAsset(
+                    sharedRoot, item.Manifest.AssetId, item.Manifest.Sha256,
+                    item.Manifest.Size, item.Manifest.TargetHostBuild, forceRehash: true, verificationCacheRoot: VerificationCacheRoot);
+                if (vr.Status == ExternalAssetVerifyStatus.Ok) ok++;
+                else fail++;
+            }
+
+            var gc = ExternalAssetService.GcUnreferencedAssets(sharedRoot, refs.ReferencedPairs,
+                retainAllDueToUnproven: refs.UnprovenConsumers.Count > 0, consumers: consumers);
+            gc.Warnings.AddRange(refs.UnprovenConsumers);
+            return (ok, fail, gc);
+        });
+
+        foreach (var warning in gcResult.Warnings) AddLog("WARN", warning);
+        if (!gcResult.Ok)
+        {
+            AddLog("ERR", gcResult.Error);
+            SetFeedback("外部资产维护未完成，请查看日志", "error");
+            return;
+        }
+        AddLog(failedCount == 0 ? "OK" : "WARN",
+            $"外部资产重验完成：通过 {verifiedCount}，异常 {failedCount}；安全清理未引用版本 {gcResult.RemovedVersions} 个、暂存目录 {gcResult.RemovedStagingDirs} 个");
+        SetFeedback(
+            failedCount == 0
+                ? $"外部资产校验通过 ({verifiedCount})，已清理 {gcResult.RemovedVersions} 个未引用版本"
+                : $"发现 {failedCount} 个外部资产完整性异常，请检查日志",
+            failedCount == 0 ? "success" : "warning");
+        await RefreshModCatalogInBackgroundAsync();
+    }
+
+    public async Task UninstallModAsync(ModPackageItem mod)
+    {
+        if (IsGameRunning || Dedicated.IsRunning || mod.IsLoaded)
+        {
+            SetFeedback("模组正在运行中，请先退出游戏或停止 Dedicated 实例后再移除", "warning");
             return;
         }
 
@@ -1130,7 +1402,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             AddLog("OK", $"已移除模组：{mod.Name}");
             SetFeedback($"已移除模组 {mod.Name}", "success");
-            RefreshModCatalogLocal();
+            await RefreshModCatalogInBackgroundAsync();
         }
         else
         {
@@ -1139,14 +1411,55 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public (bool Ok, IModConfigProvider? Provider, ModConfigContext? Context, string Error) PrepareModConfig(ModPackageItem mod)
+    public IReadOnlyList<ModRuntimeTarget> GetAvailableModRuntimeTargets()
     {
+        var list = new List<ModRuntimeTarget>(2);
+        if (Dedicated.IsRunning && !string.IsNullOrWhiteSpace(Dedicated.TrackedPipeName))
+        {
+            list.Add(new ModRuntimeTarget(
+                "dedicated",
+                $"BF1 Dedicated (PID {Dedicated.TrackedPid})",
+                IsDedicated: true,
+                Dedicated.TrackedPid,
+                Dedicated.TrackedPipeName));
+        }
+        if (IsRuntimeConnected)
+        {
+            list.Add(new ModRuntimeTarget(
+                "standard",
+                GamePid > 0 ? $"BF1 标准实例 (PID {GamePid})" : "BF1 标准实例",
+                IsDedicated: false,
+                GamePid,
+                _ipc.PipeName));
+        }
+        return list;
+    }
+
+    public (bool Ok, IModConfigProvider? Provider, ModConfigContext? Context, ModIpcTargetSession? TargetSession, string Error) PrepareModConfig(ModPackageItem mod)
+    {
+        try { StateMigrationService.ValidateRoots(_modRegistry, ActiveSharedAssetsRoot, GameDirectory, _envService.DatapackDir); }
+        catch (Exception ex) { return (false, null, null, null, ex.Message); }
         var (ok, provider, err) = _modRegistry.CreateConfigProvider(mod);
         if (!ok || provider is null)
         {
             AddLog("ERR", err);
-            return (false, null, null, err);
+            return (false, null, null, null, err);
         }
+
+        if (!ModStateService.TryResolveModDataDir(ActiveModDataRoot, mod.Id, ModDataKind.Root, "", out var modDataDir, out err, false) ||
+            !ModStateService.TryResolveModDataDir(ActiveModDataRoot, mod.Id, ModDataKind.Logs, "", out var logsDir, out err, false) ||
+            !ModStateService.TryResolveModDataDir(ActiveModDataRoot, mod.Id, ModDataKind.Cache, "", out var cacheDir, out err, false))
+            return (false, null, null, null, err);
+        string cfgDir = modDataDir;
+        string defaultCfgPath = ModStateService.ResolveReadOnlyDefaultConfigPath(mod.ModDirectory, mod.Manifest?.ConfigFile);
+
+        var session = new ModIpcTargetSession(
+            GetAvailableModRuntimeTargets,
+            () => IsRuntimeConnected,
+            () => Dedicated.IsRunning && !string.IsNullOrWhiteSpace(Dedicated.TrackedPipeName),
+            (method, parameters) => _ipc.CallRawAsync(method, parameters),
+            (method, parameters) => Dedicated.CallRawIpcAsync(method, parameters),
+            initialKey: (Dedicated.IsRunning && !IsRuntimeConnected) ? "dedicated" : null);
 
         var ctx = new ModConfigContext
         {
@@ -1155,16 +1468,19 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             ModDirectory = mod.ModDirectory,
             GameDirectory = GameDirectory,
             RepoRoot = _launcher.RepoRoot,
-            IsRuntimeConnected = () => IsRuntimeConnected,
-            SendIpcAsync = async (method, parameters) =>
-            {
-                var r = await _ipc.CallRawAsync(method, parameters);
-                return (r.Ok, r.RawJson, r.ErrorMessage);
-            },
+            ModDataDirectory = modDataDir,
+            ConfigDirectory = cfgDir,
+            OverrideConfigPath = string.IsNullOrEmpty(cfgDir) ? "" : Path.Combine(cfgDir, "config.json"),
+            DefaultConfigPath = defaultCfgPath,
+            LogsDirectory = logsDir,
+            CacheDirectory = cacheDir,
+            SharedAssetsDirectory = ActiveSharedAssetsRoot,
+            IsRuntimeConnected = () => session.IsConnected(),
+            SendIpcAsync = (method, parameters) => session.SendAsync(method, parameters),
             Log = (level, message) => Application.Current?.Dispatcher.BeginInvoke(() => AddLog(level, message))
         };
 
-        return (true, provider, ctx, "");
+        return (true, provider, ctx, session, "");
     }
 
     public void ExportLogsToFile(string filePath)
@@ -1268,8 +1584,32 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private async Task LaunchOfflineAsync(bool forceLaunch)
     {
-        RefreshEnvironmentSnapshot(logErrors: false);
-        RefreshModCatalogLocal();
+        if (IsBusy || IsGameRunning || _disposed) return;
+        IsBusy = true;
+        StartupStatus = "正在校验游戏环境与离线数据包…";
+        try
+        {
+            await RefreshEnvironmentAsync();
+            if (_disposed || IsGameRunning) return;
+            StartupStatus = "正在核对模组与冲突…";
+            await RefreshModCatalogInBackgroundAsync();
+            if (_disposed || IsGameRunning) return;
+            await StartCheckedGameAsync(forceLaunch);
+        }
+        catch (Exception ex)
+        {
+            AddLog("ERR", $"启动失败：{ex.Message}");
+            SetFeedback("启动失败，请查看日志了解详情", "error");
+        }
+        finally
+        {
+            StartupStatus = "";
+            IsBusy = false;
+        }
+    }
+
+    private async Task StartCheckedGameAsync(bool forceLaunch)
+    {
 
         if (!EnvironmentSnapshot.CanLaunchOffline)
         {
@@ -1289,33 +1629,57 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        IsBusy = true;
-        try
+        StartupStatus = "正在校验离线启动文件…";
+        var dpCheck = await Task.Run(_envService.VerifyInstalledDatapackIntegrity);
+        if (!dpCheck.Ok)
         {
-            var dpCheck = _envService.VerifyInstalledDatapackIntegrity();
-            if (!dpCheck.Ok)
-            {
-                AddLog("ERR", dpCheck.Message);
-                SetFeedback("数据包完整性校验失败，无法进入离线启动", "error");
-                return;
-            }
-
-            string exePath = _envService.OfflineHostExePath;
-            var (expectExeSha, expectDbSha) = IsDevMode ? ("", "") : _envService.GetExpectedInstalledHashes();
-            string eaAuthFile = File.Exists(_envService.EncryptedAuthPath) ? _envService.EncryptedAuthPath : "";
+            AddLog("ERR", dpCheck.Message);
+            SetFeedback("数据包完整性校验失败，无法进入离线启动", "error");
+            return;
+        }
+        if (_disposed || IsGameRunning) return;
+        if (Dedicated.IsRunning && MessageBox.Show(Application.Current.MainWindow,
+            "你正在运行 Dedicated 服务端，同时启动标准离线实例可能导致配置冲突或控制目标混淆。\n\n多实例混用暂不受支持，请勿反馈由此引起的问题。是否仍要启动标准实例？",
+            "确认同时运行两个实例", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        StartupStatus = "正在启动 Battlefield 1…";
+        {
             AddLog("INFO", forceLaunch ? "正在强制启动离线版（数据包隔离模式）..." : "正在启动离线版（数据包隔离模式）...");
-            var res = await _launcher.LaunchAndInjectAsync(
-                exePath,
-                LaunchArgs,
-                LaunchDelayMs,
-                LaunchEarlyInject,
-                forceLaunch,
-                gameAssetsDir: GameDirectory,
-                playerName: EnvironmentSnapshot.ConfiguredPlayerName,
-                devMode: IsDevMode,
-                expectExeSha256: expectExeSha,
-                expectDbdataSha256: expectDbSha,
-                eaAuthFile: eaAuthFile);
+            _earlyExitChecked = true;
+            _targetGamePid = 0;
+            var res = await _launcher.LaunchAndInjectAsync(_envService.DatapackDir, GameDirectory,
+                EnvironmentSnapshot.ConfiguredPlayerName, LaunchArgs, forceLaunch, IsDevMode,
+                modsDir: _modRegistry.ModsDirectory, sharedAssetsDir: ActiveSharedAssetsRoot);
+
+            if (!res.Ok && OfflineEnvironmentService.IsWorkspaceMountFailure(res.ExitCode, res.Output))
+            {
+                string detailPreview = string.IsNullOrWhiteSpace(res.Output) ? $"退出码 {res.ExitCode}" : res.Output;
+                var owner = Application.Current?.MainWindow;
+                var choice = MessageBox.Show(
+                    owner,
+                    $"离线运行工作区（state\\...\\runtime）挂载或校验失败：\n{detailPreview}\n\n" +
+                    "是否安全清理该隔离运行目录并自动重新挂载启动？\n（仅解除目录挂载点并清理缓存文件，绝不会删除游戏本体文件）",
+                    "运行工作区挂载失败",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.Yes);
+                if (choice == MessageBoxResult.Yes)
+                {
+                    var clean = await Task.Run(() => _envService.SafeCleanRuntimeWorkspace(GameDirectory));
+                    AddLog(clean.Ok ? "OK" : "ERR", clean.Message);
+                    if (clean.Ok)
+                    {
+                        AddLog("INFO", "正在重新挂载并启动离线版…");
+                        res = await _launcher.LaunchAndInjectAsync(_envService.DatapackDir, GameDirectory,
+                            EnvironmentSnapshot.ConfiguredPlayerName, LaunchArgs, forceLaunch, IsDevMode,
+                            modsDir: _modRegistry.ModsDirectory, sharedAssetsDir: ActiveSharedAssetsRoot);
+                    }
+                    else
+                    {
+                        SetFeedback(clean.Message, "error");
+                        return;
+                    }
+                }
+            }
 
             if (res.Ok)
             {
@@ -1331,20 +1695,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 }
                 _lastOfflineLaunchUtc = DateTime.UtcNow;
                 _earlyExitChecked = false;
-                AddLog("OK", "离线版已启动");
-                SetFeedback("离线版已启动", "success");
+                AddLog("OK", $"离线进程已启动（PID {_targetGamePid}），等待游戏初始化");
+                SetFeedback("离线进程已启动，等待游戏初始化", "success");
+                _ = ObserveHostExitAsync(_targetGamePid, _lastOfflineLaunchUtc);
             }
             else
             {
                 AddLog("ERR", string.IsNullOrWhiteSpace(res.Output) ? $"启动失败 (退出码 {res.ExitCode})" : res.Output);
-                SetFeedback("启动失败，请查看日志了解详情", "error");
+                SetFeedback(res.ExitCode == 8 ? $"BF1 提前退出：{res.Output}" : "启动失败，请查看日志了解详情", "error");
             }
 
+            if (res.Ok) StartupStatus = "正在确认游戏进程与运行时连接…";
             await PollRuntimeStatusAsync();
-        }
-        finally
-        {
-            IsBusy = false;
         }
     }
 
@@ -1389,48 +1751,46 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void ReportEarlyExitLicenseFailureIfAny()
+    private async Task ObserveHostExitAsync(int pid, DateTime launch)
     {
+        string? detail = null;
         try
         {
-            var snap = _launcher.ReadRuntimeLogTailFast(maxLines: 80);
-            if (!snap.Exists || snap.Lines.Count == 0) return;
-
-            string? errLine = snap.Lines.LastOrDefault(l =>
-                l.Contains("online license acquisition failed", StringComparison.OrdinalIgnoreCase) ||
-                l.Contains("ERR_OFFLINE_LICENSE_MISSING", StringComparison.OrdinalIgnoreCase));
-            if (string.IsNullOrWhiteSpace(errLine)) return;
-
-            string detail = "";
-            var m = System.Text.RegularExpressions.Regex.Match(errLine, @"(?:error|detail)=([^\r\n]+)$");
-            if (m.Success) detail = m.Groups[1].Value.Trim();
-
-            string msg = string.IsNullOrEmpty(detail)
-                ? "离线启动中止：缺少本地 D 加密授权缓存，请在「D 加密授权」中填写 EA 账号密码后重试"
-                : detail.Contains("INVALID_PASSWORD", StringComparison.OrdinalIgnoreCase)
-                    ? $"离线启动中止：EA 授权被拒绝（{detail}），请检查账号密码（若开启了两步验证/无密码登录请先通过 Origin/EA 客户端激活一次）"
-                    : $"离线启动中止：EA 在线授权失败（{detail}），请检查账号密码或网络设置";
-
-            AddLog("ERR", msg);
-            SetFeedback(msg, "error");
-            IsAuthExpanded = true;
-            RefreshEnvironmentSnapshot(logErrors: false);
+            using var process = Process.GetProcessById(pid);
+            _ = process.SafeHandle;
+            if (process.StartTime.ToUniversalTime() > launch) return;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            await process.WaitForExitAsync(timeout.Token);
+            detail = $"退出码 0x{process.ExitCode:X8}，运行 {(process.ExitTime - process.StartTime).TotalSeconds:F2} 秒";
         }
-        catch
+        catch (OperationCanceledException) { return; }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
-            // Ignore diagnostic log read errors
+            if (ex is System.ComponentModel.Win32Exception) return;
+            detail = "进程已结束，未能取得退出码";
         }
+        if (_disposed || launch != _lastOfflineLaunchUtc || _earlyExitChecked) return;
+        _earlyExitChecked = true;
+        string message = $"BF1 启动后提前退出（PID {pid}，{detail}）";
+        AddLog("WARN", message);
+        SetFeedback(message, "warning");
     }
 
-    private void RefreshEnvironmentSnapshot(bool logErrors)
+    private async Task RefreshEnvironmentAsync()
     {
-        var snap = _envService.InspectEnvironment(GameDirectory);
-        EnvironmentSnapshot = snap;
+        var directory = GameDirectory;
+        var snapshot = await Task.Run(() => _envService.InspectEnvironment(directory));
+        if (!_disposed && directory == GameDirectory) ApplyEnvironment(snapshot, false);
+    }
 
-        if (!string.IsNullOrWhiteSpace(snap.ConfiguredEmail))
-        {
-            CredentialsEmail = snap.ConfiguredEmail;
-        }
+    private void RefreshEnvironmentSnapshot(bool logErrors) =>
+        ApplyEnvironment(_envService.InspectEnvironment(GameDirectory), logErrors);
+
+    private void ApplyEnvironment(Bf1EnvironmentSnapshot snap, bool logErrors)
+    {
+        EnvironmentSnapshot = snap;
+        Dedicated.NotifyEnvironmentChanged();
+
         if (!string.IsNullOrWhiteSpace(snap.ConfiguredPlayerName))
         {
             CredentialsPlayerName = snap.ConfiguredPlayerName;
@@ -1442,19 +1802,29 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void RefreshModCatalogLocal()
-    {
-        var (allMods, resolution) = _modRegistry.DiscoverAllModsWithResolution(_runtimeLoadedMods, forceLaunch: false);
-        ApplyModCatalog(allMods, resolution);
-    }
+    private int _catalogRequest;
 
-    // Discovery hashes every installed package, which blocks for a long time on slow disks.
-    private async Task RefreshModCatalogInBackgroundAsync()
+    public async Task RefreshModCatalogInBackgroundAsync()
     {
+        int request = ++_catalogRequest;
         var runtimeMods = _runtimeLoadedMods.ToList();
+        string store;
+        try
+        {
+            store = ActiveSharedAssetsRoot;
+            StateMigrationService.ValidateRoots(_modRegistry, store, GameDirectory, _envService.DatapackDir);
+        }
+        catch (Exception ex)
+        {
+            var failure = new ModResolutionResult();
+            failure.Diagnostics.Add(new ConflictDiagnostic { Severity = ConflictSeverity.Fatal, Message = ex.Message });
+            ApplyModCatalog([], failure);
+            return;
+        }
         var (allMods, resolution) = await Task.Run(
-            () => _modRegistry.DiscoverAllModsWithResolution(runtimeMods, forceLaunch: false));
-        ApplyModCatalog(allMods, resolution);
+            () => _modRegistry.DiscoverAllModsWithResolution(runtimeMods, forceLaunch: false,
+                modDataRoot: ActiveModDataRoot, sharedAssetsRoot: store));
+        if (request == _catalogRequest) ApplyModCatalog(allMods, resolution);
     }
 
     private void ApplyModCatalog(List<ModPackageItem> allMods, ModResolutionResult resolution)
@@ -1499,7 +1869,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             _runtimeLoadedMods.Clear();
         }
-        RefreshModCatalogLocal();
+        await RefreshModCatalogInBackgroundAsync();
     }
 
     private void OpenModsFolder()
@@ -1515,6 +1885,76 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    public AsyncRelayCommand RefreshInstancesCommand { get; }
+    public AsyncRelayCommand StopInstanceCommand { get; }
+    public ObservableCollection<GameInstance> GameInstances { get; } = [];
+    private GameInstance? _selectedInstance;
+    public GameInstance? SelectedInstance
+    {
+        get => _selectedInstance;
+        set
+        {
+            if (SetProperty(ref _selectedInstance, value)) StopInstanceCommand.RaiseCanExecuteChanged();
+        }
+    }
+    private string _toolsStatus = "";
+    public string ToolsStatus { get => _toolsStatus; private set => SetProperty(ref _toolsStatus, value); }
+
+    private async Task RefreshInstancesAsync()
+    {
+        IsBusy = true;
+        try { await LoadInstancesAsync(); }
+        catch (Exception ex) { ToolsStatus = $"无法刷新游戏实例：{ex.Message}"; }
+        finally { IsBusy = false; }
+    }
+
+    private async Task LoadInstancesAsync(GameInstance? stopped = null)
+    {
+        var list = await Task.Run(() => LauncherService.FindGameInstances(_envService.OfflineHostExePath, _envService.StateDir));
+        if (stopped is not null) list.RemoveAll(stopped.Matches);
+        var previous = SelectedInstance;
+        GameInstances.Clear();
+        foreach (var game in list) GameInstances.Add(game);
+        SelectedInstance = list.FirstOrDefault(p => p == previous) ?? (list.Count == 1 ? list[0] : null);
+        ToolsStatus = list.Count switch
+        {
+            0 => "未检测到可操作的 Battlefield 1 实例。",
+            1 => "已检测到 1 个实例。",
+            _ => $"已检测到 {list.Count} 个实例，请核对 PID 后选择。"
+        };
+    }
+
+    private async Task StopInstanceAsync()
+    {
+        var target = SelectedInstance;
+        if (target is null || IsBusy) return;
+        IsBusy = true;
+        try
+        {
+            if (MessageBox.Show(Application.Current.MainWindow,
+                $"强制停止以下游戏实例？\n\n{target.Title}\n{target.ExecutablePath}\n\n未保存的进度会丢失，主持的房间也会关闭。",
+                "确认强制停止", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+            ToolsStatus = "正在等待游戏进程退出…";
+            await Task.Run(() => LauncherService.StopGameAsync(target));
+            if (_targetGamePid == target.Pid)
+            {
+                _earlyExitChecked = true;
+                _targetGamePid = 0;
+                _ipc.SetTarget(FrostIpcClient.DefaultPipeName);
+            }
+            AddLog("INFO", $"已强制停止 {target.Title}");
+            await LoadInstancesAsync(target);
+            ToolsStatus = $"已停止 PID {target.Pid}。{ToolsStatus}";
+            await PollRuntimeStatusAsync();
+        }
+        catch (Exception ex)
+        {
+            ToolsStatus = ex is OperationCanceledException ? "等待退出超时，请刷新确认。" : $"无法完成操作：{ex.Message} 请刷新实例列表。";
+            AddLog("WARN", ToolsStatus);
+        }
+        finally { IsBusy = false; }
+    }
+
     // ==================== Polling & Runtime Control ====================
 
     private async Task PollRuntimeStatusAsync()
@@ -1523,11 +1963,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _polling = true;
         try
         {
+            int minimalPid = Dedicated.TrackedPid;
             var proc = await Task.Run(() =>
             {
-                var off = LauncherService.ProbeGameProcess("BF1OFFLINE");
-                if (off.IsRunning) return off;
-                return LauncherService.ProbeGameProcess("bf1");
+                var host = _envService.OfflineHostExePath;
+                if (host.Length > 0)
+                {
+                    var off = LauncherService.ProbeGameProcess(Path.GetFileName(host), excludePid: minimalPid);
+                    if (off.IsRunning && LauncherService.IsWorkspaceHost(off.ExecutablePath, host, _envService.StateDir)) return off;
+                }
+                return LauncherService.ProbeGameProcess("bf1", excludePid: minimalPid);
             });
 
             bool wasRunning = IsGameRunning;
@@ -1544,15 +1989,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     _targetGamePid = 0;
                     _ipc.SetTarget(FrostIpcClient.DefaultPipeName);
                     _runtimeLoadedMods.Clear();
-                    RefreshModCatalogLocal();
+                    await RefreshModCatalogInBackgroundAsync();
                 }
 
-                if (!_earlyExitChecked && _lastOfflineLaunchUtc != DateTime.MinValue &&
-                    (DateTime.UtcNow - _lastOfflineLaunchUtc).TotalSeconds is >= 1.5 and <= 45.0)
-                {
-                    _earlyExitChecked = true;
-                    ReportEarlyExitLicenseFailureIfAny();
-                }
                 return;
             }
 
@@ -1575,7 +2014,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     IsRuntimeConnected = false;
                     RuntimeStatus = null;
                     _runtimeLoadedMods.Clear();
-                    RefreshModCatalogLocal();
+                    await RefreshModCatalogInBackgroundAsync();
                 }
             }
             if (SelectedPage == AppPage.Logs && LogSourceIndex == 1 && AutoScrollLogs)
@@ -1611,7 +2050,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         IsBusy = true;
         try
         {
-            string target = string.IsNullOrWhiteSpace(GameProcessName) ? "BF1OFFLINE.exe" : GameProcessName;
+            if (string.IsNullOrWhiteSpace(GameProcessName)) return;
+            string target = GameProcessName;
             AddLog("INFO", $"正在附加运行时至 {target}...");
             var res = await _launcher.AttachAsync(target);
             AddLog(res.Ok ? "OK" : "ERR", string.IsNullOrWhiteSpace(res.Output) ? (res.Ok ? "附加成功" : "附加失败") : res.Output);
@@ -1628,9 +2068,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         IsBusy = true;
         try
         {
-            string target = string.IsNullOrWhiteSpace(GameProcessName) ? "BF1OFFLINE.exe" : GameProcessName;
-            AddLog("INFO", $"正在卸载运行时 ({target})...");
-            var res = await _launcher.EjectAsync(target);
+            if (RuntimeStatus is not { Pid: > 0 } target) return;
+            string pipe = _ipc.PipeName;
+            if (MessageBox.Show(Application.Current.MainWindow,
+                $"确定要从 {target.Module}（PID {target.Pid}）卸载 Frost Compose 运行时吗？\n\n" +
+                "这会停止模组和离线服务，可能导致游戏崩溃、未保存的进度丢失，或弹出 EA 客户端。\n" +
+                "如果只是想结束游戏，请取消并正常退出游戏。",
+                "确认卸载运行时", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+
+            AddLog("INFO", $"正在卸载运行时（PID {target.Pid}）...");
+            var res = await _launcher.EjectAsync(target.Pid, pipe);
             AddLog(res.Ok ? "OK" : "ERR", string.IsNullOrWhiteSpace(res.Output) ? (res.Ok ? "卸载成功" : "卸载失败") : res.Output);
             await PollRuntimeStatusAsync();
         }
@@ -2014,8 +2461,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 ? s.GameDirectory
                 : LauncherService.DetectGameDirectory("");
             _launchArgs = s.LaunchArgs ?? "";
-            _launchDelayMs = Math.Clamp(s.LaunchDelayMs, 500, 30000);
-            _launchEarlyInject = s.LaunchEarlyInject;
             _themePreference = ThemeService.ParsePreference(s.Theme);
             _accentColorHex = ThemeService.NormalizeHex(s.AccentColor);
             _customAccentInput = _accentColorHex;
@@ -2033,8 +2478,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         var current = _envService.LoadSettings();
         current.GameDirectory = GameDirectory;
         current.LaunchArgs = LaunchArgs;
-        current.LaunchDelayMs = LaunchDelayMs;
-        current.LaunchEarlyInject = LaunchEarlyInject;
         current.Theme = ThemePreference.ToString();
         current.AccentColor = AccentColorHex;
         current.OobeCompleted = _oobeCompleted;
@@ -2049,6 +2492,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void RaiseAllCanExecute()
     {
+        RefreshInstancesCommand.RaiseCanExecuteChanged();
+        StopInstanceCommand.RaiseCanExecuteChanged();
         PrimaryActionCommand.RaiseCanExecuteChanged();
         ForceLaunchCommand.RaiseCanExecuteChanged();
         SwitchToVanillaCommand.RaiseCanExecuteChanged();
@@ -2074,6 +2519,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _disposed = true;
         _logSearchDebounceTimer.Stop();
         _pollTimer.Stop();
+        Dedicated.Dispose();
         _ipc.Dispose();
     }
 }

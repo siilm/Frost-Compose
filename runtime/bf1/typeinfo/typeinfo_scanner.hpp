@@ -80,6 +80,17 @@ bool walk_typeinfo_list(uintptr_t first_type_info_va,
                         size_t max_nodes = 100000);
 
 /*
+ * Lightweight probe of g_FirstTypeInfo global pointer & current node count via verified AOBs.
+ * Used during startup on unpacked hosts (e.g. bf1_no_drm.exe 5161504) to verify CRT static
+ * TypeInfo registration has stabilized before building the full reflection catalog.
+ */
+bool probe_typeinfo_list_state(const fc::pe::ModuleFingerprint& mod,
+                               uintptr_t& out_ptr_va,
+                               uintptr_t& out_head_va,
+                               size_t& out_count,
+                               size_t max_steps = 65536);
+
+/*
  * Discovers FirstTypeInfo inside a loaded module (or explicit scan range for unit tests):
  * 1. Tries verified AOB patterns first (when registered).
  * 2. Falls back to M0 live discovery probe: locates known Frostbite anchor type names

@@ -30,6 +30,8 @@ public sealed class ModPackageItem
     public string PackageSha256 { get; set; } = "";
     public bool HasGameplayConfig { get; set; }
     public string GameplayConfigSha256 { get; set; } = "";
+    public bool HasSharedAssets { get; set; }
+    public string SharedAssetsSha256 { get; set; } = "";
     public int LoadOrder { get; set; } = -1;
     public bool HasSemanticConflict { get; set; }
     public string DiagnosticSummary { get; set; } = "";
@@ -52,6 +54,9 @@ public sealed class ModPackageItem
     {
         ModLifecycleState.OutdatedMod => "⚠ 版本过旧 (需升级清单)",
         ModLifecycleState.AuditBlocked => "⛔ 清单审计未通过",
+        ModLifecycleState.IncompatibleHost => "⛔ 宿主版本不兼容",
+        ModLifecycleState.ProfileSkipped => "○ 当前运行形态跳过",
+        ModLifecycleState.AssetMissing => "⛔ 缺少或损坏外置资产",
         ModLifecycleState.Yielded => string.IsNullOrWhiteSpace(YieldedToModId) ? "已退让" : $"已退让 ({YieldedToModId})",
         ModLifecycleState.ConflictBlocked => "⛔ 依赖/冲突阻断",
         ModLifecycleState.Failed => "✖ 加载失败",
@@ -69,6 +74,9 @@ public sealed class ModPackageItem
     {
         ModLifecycleState.OutdatedMod => "版本过旧 · 需升级清单格式",
         ModLifecycleState.AuditBlocked => "清单审计未通过",
+        ModLifecycleState.IncompatibleHost => "宿主构建或形态不兼容",
+        ModLifecycleState.ProfileSkipped => "当前运行形态跳过",
+        ModLifecycleState.AssetMissing => "缺少或损坏独立外部资产",
         ModLifecycleState.Yielded => string.IsNullOrWhiteSpace(YieldedToModId) ? "已退让" : $"已退让给 {YieldedToModId}",
         ModLifecycleState.ConflictBlocked => "依赖或冲突阻断",
         ModLifecycleState.Failed => "加载失败",
@@ -82,9 +90,10 @@ public sealed class ModPackageItem
 
     public string StatusTone => LifecycleState switch
     {
-        ModLifecycleState.ConflictBlocked or ModLifecycleState.Failed or ModLifecycleState.AuditBlocked => "error",
+        ModLifecycleState.ConflictBlocked or ModLifecycleState.Failed or ModLifecycleState.AuditBlocked
+            or ModLifecycleState.IncompatibleHost or ModLifecycleState.AssetMissing => "error",
         ModLifecycleState.OutdatedMod => "warning",
-        ModLifecycleState.Yielded => "muted",
+        ModLifecycleState.Yielded or ModLifecycleState.ProfileSkipped => "muted",
         _ when HasSemanticConflict => "warning",
         _ when IsLoaded => "success",
         _ => "muted"
@@ -127,13 +136,21 @@ internal sealed class ModUiPluginLoadContext : AssemblyLoadContext
     }
 }
 
+public enum EnabledSelectionStatus
+{
+    Missing = 0,
+    Present = 1,
+    Corrupt = 2
+}
+
 public sealed class ModRegistryService
 {
     private sealed record CachedUiPlugin(DateTime LastWriteUtc, long Length, Assembly Assembly, ModUiPluginLoadContext Context);
 
     private readonly string _repoRoot;
+    private readonly string _defaultModsDir;
     private readonly string _modsDir;
-    private readonly string _enabledFile;
+    private readonly string _modDataRoot;
     private readonly Dictionary<string, CachedUiPlugin> _loadedUiAssemblies = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -142,45 +159,106 @@ public sealed class ModRegistryService
         WriteIndented = true
     };
 
-    public ModRegistryService(string repoRoot)
+    public ModRegistryService(string repoRoot, string? modsDirOverride = null, string? modDataRootOverride = null)
     {
-        _repoRoot = repoRoot;
-        _modsDir = Path.Combine(_repoRoot, "mods");
-        _enabledFile = Path.Combine(_modsDir, "enabled_mods.json");
+        _repoRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repoRoot));
+        _defaultModsDir = Path.Combine(_repoRoot, "mods");
+        _modsDir = string.IsNullOrWhiteSpace(modsDirOverride)
+            ? _defaultModsDir
+            : Path.TrimEndingDirectorySeparator(Path.GetFullPath(modsDirOverride));
+        _modDataRoot = string.IsNullOrWhiteSpace(modDataRootOverride)
+            ? ModStateService.DefaultModDataRootFor(_repoRoot)
+            : Path.TrimEndingDirectorySeparator(Path.GetFullPath(modDataRootOverride));
     }
 
     public string ModsDirectory => _modsDir;
+    public string ModDataRoot => _modDataRoot;
 
-    public HashSet<string> ReadEnabledModIds(out bool fileExists)
+    public string GetEnabledSelectionFilePath()
+    {
+        if (ModStateService.TryResolveEnabledModsPath(_modsDir, _modDataRoot, _defaultModsDir, out string path, out _, createParent: false))
+            return path;
+        throw new IOException("无法解析模组启用清单路径");
+    }
+
+    public (EnabledSelectionStatus Status, HashSet<string> Ids, string Error) ReadEnabledModIdsStrict()
     {
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        fileExists = File.Exists(_enabledFile);
-        if (!fileExists) return set;
+        if (!ModStateService.TryResolveEnabledModsPath(_modsDir, _modDataRoot, _defaultModsDir, out string enabledFile, out string pathErr, createParent: false))
+        {
+            return (EnabledSelectionStatus.Corrupt, set, pathErr);
+        }
+        if (!File.Exists(enabledFile))
+        {
+            if (Directory.Exists(enabledFile))
+            {
+                return (EnabledSelectionStatus.Corrupt, set, "enabled_mods.json path is a directory");
+            }
+            return (EnabledSelectionStatus.Missing, set, "");
+        }
 
         try
         {
-            var list = JsonSerializer.Deserialize<List<string>>(File.ReadAllText(_enabledFile), JsonOpts);
-            if (list is not null)
+            string raw = File.ReadAllText(enabledFile);
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
             {
-                foreach (string id in list)
-                {
-                    if (!string.IsNullOrWhiteSpace(id)) set.Add(id.Trim());
-                }
+                return (EnabledSelectionStatus.Corrupt, set, "Invalid enabled_mods.json: expected JSON array");
             }
+            foreach (var elem in doc.RootElement.EnumerateArray())
+            {
+                if (elem.ValueKind != JsonValueKind.String)
+                {
+                    return (EnabledSelectionStatus.Corrupt, set, "Invalid enabled_mods.json: expected string mod ID");
+                }
+                string id = (elem.GetString() ?? "").Trim();
+                if (!ModStateService.IsValidToken(id))
+                    return (EnabledSelectionStatus.Corrupt, set, "Invalid enabled_mods.json: invalid mod ID");
+                set.Add(id);
+            }
+            return (EnabledSelectionStatus.Present, set, "");
         }
-        catch { /* treat corrupt file as empty */ }
-        return set;
+        catch (Exception ex)
+        {
+            return (EnabledSelectionStatus.Corrupt, set, $"Invalid enabled_mods.json: {ex.Message}");
+        }
+    }
+
+    public HashSet<string> ReadEnabledModIds(out bool fileExists)
+    {
+        var (status, ids, _) = ReadEnabledModIdsStrict();
+        fileExists = status == EnabledSelectionStatus.Present;
+        return ids;
     }
 
     public void SaveEnabledModIds(IEnumerable<string> modIds)
     {
-        Directory.CreateDirectory(_modsDir);
+        if (!ModStateService.TryResolveEnabledModsPath(_modsDir, _modDataRoot, _defaultModsDir, out string enabledFile, out string pathErr, createParent: true))
+        {
+            throw new IOException(pathErr);
+        }
+        using var writer = ModStateService.AcquireStateLease(_modDataRoot);
+        var previous = ReadEnabledModIdsStrict();
+        if (previous.Status == EnabledSelectionStatus.Corrupt) throw new InvalidDataException(previous.Error);
         var sorted = modIds
             .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim().ToLowerInvariant())
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        File.WriteAllText(_enabledFile, JsonSerializer.Serialize(sorted, JsonOpts));
+        if (sorted.Any(id => !ModStateService.IsValidToken(id))) throw new InvalidDataException("无效模组 ID");
+        string json = JsonSerializer.Serialize(sorted, JsonOpts);
+        string tmp = enabledFile + $".tmp.{Environment.ProcessId}.{Guid.NewGuid():N}";
+        try
+        {
+            File.WriteAllText(tmp, json, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tmp, enabledFile, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
     }
 
     public List<ModPackageItem> DiscoverAllMods(IReadOnlyCollection<LoadedModDto> runtimeLoadedMods)
@@ -188,7 +266,10 @@ public sealed class ModRegistryService
 
     public (List<ModPackageItem> Mods, ModResolutionResult Resolution) DiscoverAllModsWithResolution(
         IReadOnlyCollection<LoadedModDto> runtimeLoadedMods,
-        bool forceLaunch = false)
+        bool forceLaunch = false,
+        string runtimeProfile = ModSolveOptions.DefaultRuntimeProfile,
+        string? modDataRoot = null,
+        string? sharedAssetsRoot = null)
     {
         var result = new List<ModPackageItem>();
         var loadedByName = new Dictionary<string, LoadedModDto>(StringComparer.OrdinalIgnoreCase);
@@ -197,9 +278,22 @@ public sealed class ModRegistryService
             loadedByName[m.Name] = m;
         }
 
-        var enabledSet = ReadEnabledModIds(out bool hasEnabledFile);
+        var (selectionStatus, enabledSet, selectionErr) = ReadEnabledModIdsStrict();
+        bool hasEnabledFile = selectionStatus == EnabledSelectionStatus.Present;
         var claimedDllNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var solverInputs = new List<SolverModInput>();
+        var errors = new List<ConflictDiagnostic>();
+        if (selectionStatus == EnabledSelectionStatus.Corrupt)
+        {
+            errors.Add(new ConflictDiagnostic
+            {
+                Severity = ConflictSeverity.Fatal,
+                Kind = "manifest_audit_violation",
+                ModA = "",
+                ActionTaken = "blocked",
+                Message = string.IsNullOrWhiteSpace(selectionErr) ? "Invalid enabled_mods.json" : selectionErr
+            });
+        }
 
         // 1. Structured mod packages under mods/<mod-id>/mod.json
         if (Directory.Exists(_modsDir))
@@ -212,10 +306,10 @@ public sealed class ModRegistryService
                 try
                 {
                     var manifest = JsonSerializer.Deserialize<ModManifestDto>(File.ReadAllText(manifestPath), JsonOpts);
-                    if (manifest is null) continue;
-
-                    string id = string.IsNullOrWhiteSpace(manifest.Id) ? Path.GetFileName(dir) : manifest.Id.Trim();
-                    manifest.Id = id;
+                    if (manifest is null || !ModStateService.IsValidToken(manifest.Id) ||
+                        !string.Equals(manifest.Id, Path.GetFileName(dir), StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Invalid or misplaced mod ID");
+                    string id = manifest.Id;
                     if (string.IsNullOrWhiteSpace(manifest.Name)) manifest.Name = id;
 
                     string dllPath = string.IsNullOrWhiteSpace(manifest.RuntimeDll)
@@ -264,7 +358,11 @@ public sealed class ModRegistryService
                         Manifest = manifest
                     });
                 }
-                catch { /* ignore malformed manifest */ }
+                catch (Exception ex)
+                {
+                    errors.Add(new ConflictDiagnostic { Severity = ConflictSeverity.Fatal, Kind = "manifest_audit_violation",
+                        ModA = Path.GetFileName(dir), ActionTaken = "blocked", Message = $"{dir}: {ex.Message}" });
+                }
             }
         }
 
@@ -289,7 +387,21 @@ public sealed class ModRegistryService
         }
 
         // 3. Generic 4-in-1 ResourceClaim conflict & topological resolution (zero hardcoded mod IDs)
-        var resolution = ModConflictSolver.Solve(solverInputs, forceLaunch);
+        string effModDataRoot = string.IsNullOrWhiteSpace(modDataRoot) ? _modDataRoot : modDataRoot;
+        string effSharedAssetsRoot = string.IsNullOrWhiteSpace(sharedAssetsRoot)
+            ? ExternalAssetService.DefaultSharedAssetsRootFor(_repoRoot)
+            : sharedAssetsRoot;
+        var solveOpts = new ModSolveOptions
+        {
+            ForceLaunch = forceLaunch,
+            RuntimeProfile = runtimeProfile,
+            CheckExternalAssets = true,
+            SharedAssetsRoot = effSharedAssetsRoot,
+            ModDataRoot = effModDataRoot,
+            VerificationCacheRoot = ModStateService.DefaultVerificationCacheRoot(effModDataRoot)
+        };
+        var resolution = ModConflictSolver.Solve(solverInputs, solveOpts);
+        resolution.Diagnostics.AddRange(errors);
         var resolvedById = resolution.Mods.ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
         var conflictModIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var d in resolution.Diagnostics.Where(d => d.Severity == ConflictSeverity.Conflict))
@@ -311,17 +423,33 @@ public sealed class ModRegistryService
             item.HasSemanticConflict = conflictModIds.Contains(item.Id);
             item.DiagnosticSummary = st.Reason;
 
-            if (item.Manifest is not null && !string.IsNullOrWhiteSpace(item.ModDirectory))
+            if (st.State == ModLifecycleState.Active && item.Manifest is not null && !string.IsNullOrWhiteSpace(item.ModDirectory))
             {
-                var fp = ModAuditService.ComputeModFingerprint(item.ModDirectory, item.Manifest);
+                ModFingerprintResult fp;
+                try { fp = ModAuditService.ComputeModFingerprint(item.ModDirectory, item.Manifest, effModDataRoot); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+                {
+                    fp = new ModFingerprintResult();
+                }
                 if (fp.Ok)
                 {
                     item.PackageSha256 = fp.PackageSha256Hex;
                     item.HasGameplayConfig = fp.HasGameplayConfig;
                     item.GameplayConfigSha256 = fp.GameplayConfigSha256Hex;
+                    item.HasSharedAssets = fp.HasSharedAssets;
+                    item.SharedAssetsSha256 = fp.SharedAssetsSha256Hex;
                     st.PackageSha256 = fp.PackageSha256Hex;
                     st.HasGameplayConfig = fp.HasGameplayConfig;
                     st.GameplayConfigSha256 = fp.GameplayConfigSha256Hex;
+                    st.HasSharedAssets = fp.HasSharedAssets;
+                    st.SharedAssetsSha256 = fp.SharedAssetsSha256Hex;
+                }
+                else
+                {
+                    item.LifecycleState = st.State = ModLifecycleState.AuditBlocked;
+                    item.DiagnosticSummary = st.Reason = $"{item.Id} 的载荷或同步配置无法计算指纹";
+                    resolution.Diagnostics.Add(new ConflictDiagnostic { Severity = ConflictSeverity.Fatal,
+                        Kind = "manifest_audit_violation", ModA = item.Id, Message = st.Reason, ActionTaken = "blocked" });
                 }
             }
         }
@@ -331,7 +459,7 @@ public sealed class ModRegistryService
 
     /// <summary>
     /// Install a Frost Compose native .fcmod archive (standard Zip containing mod.json) into mods/&lt;id&gt;/.
-    /// Preserves an existing user config.json on upgrade and guards against Zip-Slip path traversal.
+    /// Stages and verifies before replacement. External user state is never part of the swap.
     /// </summary>
     public (bool Ok, string ModId, string InstalledDir, string Error) InstallFcmodArchive(string fcmodPath)
     {
@@ -378,21 +506,22 @@ public sealed class ModRegistryService
                 return (false, "", "", "无效的 .fcmod 包：mod.json 缺少有效的 id 字段");
             }
 
-            string modId = manifest.Id.Trim();
-            if (modId.Contains("..") || modId.IndexOfAny(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) >= 0)
-            {
+            string modId = manifest.Id;
+            if (!ModStateService.IsValidToken(modId) || modId.Length > 63)
                 return (false, "", "", $"非法的模组 ID: {modId}");
-            }
-
+            var audit = ModAuditService.AuditManifest(SolverModInput.FromManifest(manifest, true));
+            if (!audit.Ok) return (false, modId, "", audit.Reason);
             Directory.CreateDirectory(_modsDir);
+            if ((File.GetAttributes(_modsDir) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("模组目录不能为链接");
             string targetDir = Path.GetFullPath(Path.Combine(_modsDir, modId));
-            string targetDirWithSep = targetDir.EndsWith(Path.DirectorySeparatorChar)
-                ? targetDir
-                : targetDir + Path.DirectorySeparatorChar;
-            Directory.CreateDirectory(targetDir);
-
+            if (Directory.Exists(targetDir) && (File.GetAttributes(targetDir) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("模组安装目标不能为链接");
+            string stage = Path.Combine(_repoRoot, $".fc-install-{Guid.NewGuid():N}");
+            string stagePrefix = Path.GetFullPath(stage) + Path.DirectorySeparatorChar;
+            var destinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             // Validate every entry against Zip-Slip before writing anything
-            var planned = new List<(ZipArchiveEntry Entry, string DestPath, string RelNorm)>();
+            var planned = new List<(ZipArchiveEntry Entry, string DestPath)>();
             foreach (var entry in archive.Entries)
             {
                 string norm = entry.FullName.Replace('\\', '/').TrimStart('/');
@@ -403,28 +532,39 @@ public sealed class ModRegistryService
                 }
                 if (string.IsNullOrWhiteSpace(norm) || norm.EndsWith('/')) continue;
 
-                string dest = Path.GetFullPath(Path.Combine(targetDir, norm.Replace('/', Path.DirectorySeparatorChar)));
-                if (!dest.StartsWith(targetDirWithSep, StringComparison.OrdinalIgnoreCase))
+                string dest = Path.GetFullPath(Path.Combine(stage, norm.Replace('/', Path.DirectorySeparatorChar)));
+                if (!dest.StartsWith(stagePrefix, StringComparison.OrdinalIgnoreCase) || !destinations.Add(dest))
                 {
                     return (false, "", "", $"安全拦截：.fcmod 内包含越界路径 ({entry.FullName})");
                 }
-                planned.Add((entry, dest, norm));
+                planned.Add((entry, dest));
             }
 
-            string configFileName = string.IsNullOrWhiteSpace(manifest.ConfigFile) ? "config.json" : manifest.ConfigFile.Replace('\\', '/').TrimStart('/');
-            EvictUiAssembliesUnder(targetDir);
-            foreach (var (entry, dest, relNorm) in planned)
+            string backup = stage + ".previous";
+            Directory.CreateDirectory(stage);
+            try
             {
-                if (string.Equals(relNorm, configFileName, StringComparison.OrdinalIgnoreCase) && File.Exists(dest))
+                foreach (var (entry, dest) in planned)
                 {
-                    // Preserve user's existing config.json on package upgrade
-                    continue;
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                    entry.ExtractToFile(dest, overwrite: false);
                 }
-                string? parent = Path.GetDirectoryName(dest);
-                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-                entry.ExtractToFile(dest, overwrite: true);
+                if (!ModAuditService.ComputeModFingerprint(stage, manifest, Path.Combine(stage, ".empty-state")).Ok)
+                    throw new InvalidDataException("模组载荷缺失或默认配置无效");
+                EvictUiAssembliesUnder(targetDir);
+                if (Directory.Exists(targetDir)) Directory.Move(targetDir, backup);
+                try { Directory.Move(stage, targetDir); }
+                catch
+                {
+                    if (Directory.Exists(backup)) Directory.Move(backup, targetDir);
+                    throw;
+                }
             }
-
+            finally
+            {
+                if (Directory.Exists(stage)) Directory.Delete(stage, recursive: true);
+            }
+            if (Directory.Exists(backup)) Directory.Delete(backup, recursive: true);
             return (true, modId, targetDir, "");
         }
         catch (Exception ex)
@@ -444,7 +584,7 @@ public sealed class ModRegistryService
         }
 
         string cleanId = modId.Trim();
-        if (cleanId.Contains("..") || cleanId.IndexOfAny(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) >= 0)
+        if (!ModStateService.IsValidToken(cleanId) || cleanId.Length > 63)
         {
             return (false, $"非法的模组标识: {cleanId}");
         }
@@ -468,8 +608,8 @@ public sealed class ModRegistryService
                 Directory.Delete(targetDir, recursive: true);
             }
 
-            var enabled = ReadEnabledModIds(out bool hasFile);
-            if (hasFile && enabled.Remove(cleanId))
+            var (st, enabled, _) = ReadEnabledModIdsStrict();
+            if (st == EnabledSelectionStatus.Present && enabled.Remove(cleanId))
             {
                 SaveEnabledModIds(enabled);
             }

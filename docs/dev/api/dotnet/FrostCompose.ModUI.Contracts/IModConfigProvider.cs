@@ -6,9 +6,26 @@ public sealed class ModConfigContext
 {
     public required string ModId { get; init; }
     public required string ModName { get; init; }
+    /// <summary>Read-only installed payload root (mods/&lt;id&gt;/). Never write to this tree.</summary>
     public required string ModDirectory { get; init; }
     public required string GameDirectory { get; init; }
     public required string RepoRoot { get; init; }
+
+    /// <summary>Writable per-mod state root (&lt;launcher&gt;/mods-data/&lt;id&gt;/).</summary>
+    public string ModDataDirectory { get; init; } = "";
+    /// <summary>Writable persistent config directory (.../mods-data/&lt;id&gt;/).</summary>
+    public string ConfigDirectory { get; init; } = "";
+    /// <summary>Writable user override file path (.../mods-data/&lt;id&gt;/config.json).</summary>
+    public string OverrideConfigPath { get; init; } = "";
+    /// <summary>Read-only default configuration file inside mods/&lt;id&gt;/ (empty if none).</summary>
+    public string DefaultConfigPath { get; init; } = "";
+    /// <summary>Writable per-mod logs directory (.../mods-data/&lt;id&gt;/logs/).</summary>
+    public string LogsDirectory { get; init; } = "";
+    /// <summary>Writable per-mod cache directory (.../mods-data/&lt;id&gt;/cache/).</summary>
+    public string CacheDirectory { get; init; } = "";
+    /// <summary>Shared external asset store (&lt;launcher&gt;/shared_assets/).</summary>
+    public string SharedAssetsDirectory { get; init; } = "";
+
     public Func<bool> IsRuntimeConnected { get; init; } = () => false;
     public Func<string, object?, Task<(bool Ok, string RawJson, string Error)>> SendIpcAsync { get; init; }
         = (_, _) => Task.FromResult((false, "", "IPC unavailable"));
@@ -26,6 +43,18 @@ public sealed class ModConfigContext
         }
         string fullMethod = $"mod:{ModId.Trim().ToLowerInvariant()}.{methodName.Trim()}";
         return SendIpcAsync(fullMethod, parameters);
+    }
+
+    /// <summary>
+    /// Notifies a connected runtime to recompute and publish the updated GameplayConfigHash snapshot.
+    /// </summary>
+    public Task<(bool Ok, string RawJson, string Error)> RefreshConfigSnapshotAsync()
+    {
+        if (!IsRuntimeConnected())
+        {
+            return Task.FromResult((false, "", "Runtime not connected"));
+        }
+        return SendIpcAsync("refresh_mod_config_snapshot", new { mod_id = ModId });
     }
 }
 

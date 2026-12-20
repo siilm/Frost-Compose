@@ -8,13 +8,22 @@
 
 namespace fc::bf1::camera {
 
-CameraController* CameraController::s_active_ = nullptr;
+std::atomic<CameraController*> CameraController::s_active_{nullptr};
 
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDegToRad = kPi / 180.0f;
 constexpr float kRadToDeg = 180.0f / kPi;
+
+// Verified prologue of RenderView::CopyToWorldView on bf1_no_drm.exe (5161504, RVA 0xF75600):
+//   48 89 5C 24 08   mov [rsp+8], rbx
+//   57               push rdi
+//   48 83 EC 20      sub rsp, 0x20
+constexpr uint8_t kRvCopyDirectPrologue[10] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20
+};
+constexpr const char* kCameraHookOwner = "__fc_camera__";
 
 void mul_mat4(const float a[16], const float b[16], float out[16]) noexcept {
     for (int r = 0; r < 4; ++r) {
@@ -69,18 +78,18 @@ CameraController::~CameraController() {
 
 bool CameraController::init(const fc::pe::ModuleFingerprint& mod,
                             const fc::bf1::world::WorldService* world,
-                            fc::ipc::EngineCommandQueue* engine_queue) {
-    shutdown();
+                            fc::core::InlineHookManager* inline_hooks) {
+    detach_renderer();
     if (!world || !world->is_ready()) {
         return false;
     }
 
     world_ = world;
-    engine_queue_ = engine_queue;
+    inline_hooks_ = inline_hooks;
 
     const uintptr_t gr = world_->get_game_renderer();
     if (!gr) {
-        fc::log::warn("camera", "GameRenderer instance is null; skipping frame hook");
+        fc::log::warn("camera", "GameRenderer instance is null; skipping render hook");
         return false;
     }
 
@@ -91,55 +100,108 @@ bool CameraController::init(const fc::pe::ModuleFingerprint& mod,
         return false;
     }
 
-    s_active_ = this;
+    render_tid_.store(0, std::memory_order_release);
+    last_tick_ms_ = GetTickCount64();
+    CameraController* expected = nullptr;
+    if (!s_active_.compare_exchange_strong(expected, this, std::memory_order_acq_rel)) {
+        fc::log::warn("camera", "another CameraController instance is already active");
+        return false;
+    }
+
     if (!render_hook_.install("GameRenderer::Render",
                               vtable_va,
                               fc::bf1::world::VerifiedWorldOffsets::kGrVtableRender,
                               reinterpret_cast<void*>(&CameraController::hooked_game_renderer_frame),
                               mod.image_base,
                               mod.size_of_image)) {
-        s_active_ = nullptr;
+        s_active_.store(nullptr, std::memory_order_release);
+        world_ = nullptr;
+        inline_hooks_ = nullptr;
         return false;
     }
 
-    if (world_->singletons().stub_render_view_update != 0) {
-        rv_copy_hook_.install("RenderView::CopyToWorldView",
-                              world_->singletons().stub_render_view_update,
-                              reinterpret_cast<void*>(&CameraController::hooked_render_view_copy));
+    const uintptr_t rv_target = world_->singletons().fn_render_view_copy;
+    if (rv_target != 0 && inline_hooks_ != nullptr) {
+        uint64_t hid = 0;
+        std::string err;
+        if (inline_hooks_->install(
+                kCameraHookOwner,
+                rv_target,
+                reinterpret_cast<void*>(&CameraController::hooked_render_view_copy),
+                &rv_copy_trampoline_,
+                kRvCopyDirectPrologue,
+                sizeof(kRvCopyDirectPrologue),
+                0,
+                hid,
+                err)) {
+            rv_copy_hook_id_ = hid;
+            fc::log::info("camera", "installed RenderView::CopyToWorldView inline hook", {
+                {"hook_id", std::to_string(hid)}
+            });
+        } else {
+            fc::log::warn("camera", "RenderView::CopyToWorldView inline hook failed", {
+                {"error", err}
+            });
+        }
     }
 
-    last_tick_ms_ = GetTickCount64();
-    fc::log::info("camera", "camera & frame service initialized", {
+    fc::log::info("camera", "camera & render-frame service initialized", {
         {"render_hook", render_hook_.is_installed() ? "true" : "false"},
-        {"world_view_hook", rv_copy_hook_.is_installed() ? "true" : "false"}
+        {"world_view_hook", rv_copy_hook_id_ != 0 ? "true" : "false"}
     });
     return true;
 }
 
-void CameraController::shutdown() {
-    detach_input_suppression();
-    rv_copy_hook_.uninstall();
+void CameraController::detach_renderer() {
     render_hook_.uninstall();
-    if (s_active_ == this) {
-        s_active_ = nullptr;
+    detach_input_suppression();
+    if (inline_hooks_ && rv_copy_hook_id_ != 0) {
+        inline_hooks_->uninstall(rv_copy_hook_id_);
+        rv_copy_hook_id_ = 0;
+        while (rv_copy_in_flight_.load(std::memory_order_acquire) != 0) {
+            Sleep(1);
+        }
+        rv_copy_trampoline_ = nullptr;
     }
+    CameraController* expected = this;
+    s_active_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+
     world_ = nullptr;
-    engine_queue_ = nullptr;
-    std::lock_guard<std::mutex> lk(mu_);
-    override_active_ = false;
-    want_input_suppressed_ = false;
-    input_suppressed_ = false;
-    frame_callbacks_.clear();
+    inline_hooks_ = nullptr;
+}
+
+void CameraController::shutdown() {
+    detach_renderer();
+    std::vector<std::shared_ptr<FrameCallbackSlot>> slots;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        override_active_ = false;
+        want_input_suppressed_ = false;
+        input_suppressed_ = false;
+        slots.swap(frame_callbacks_);
+    }
+    const DWORD self_tid = GetCurrentThreadId();
+    for (auto& slot : slots) {
+        slot->active.store(false, std::memory_order_release);
+        while (slot->in_flight.load(std::memory_order_acquire) != 0) {
+            if (dispatch_tid_.load(std::memory_order_acquire) == self_tid) {
+                break;
+            }
+            Sleep(1);
+        }
+    }
+
 }
 
 CameraServiceStatus CameraController::get_status() const {
     std::lock_guard<std::mutex> lk(mu_);
     CameraServiceStatus st{};
     st.render_hooked = render_hook_.is_installed();
-    st.world_view_hooked = rv_copy_hook_.is_installed();
+    st.world_view_hooked = (rv_copy_hook_id_ != 0);
     st.override_active = override_active_;
     st.input_suppressed = input_suppressed_;
     st.hooked_frames = hooked_frames_;
+    st.thread_id = render_tid_.load(std::memory_order_acquire);
     st.override_pose = override_pose_;
     return st;
 }
@@ -202,23 +264,52 @@ void CameraController::set_input_suppressed(bool suppressed) {
     want_input_suppressed_ = suppressed;
 }
 
-uint64_t CameraController::register_frame_callback(FcFrameCallback fn, void* user_data) {
+uint64_t CameraController::register_frame_callback(FcFrameCallback fn, void* user_data,
+                                                     std::shared_ptr<core::CallbackOwner> owner) {
     if (!fn) return 0;
     std::lock_guard<std::mutex> lk(mu_);
-    const uint64_t id = next_cb_id_++;
-    frame_callbacks_.push_back(FrameCallbackEntry{id, fn, user_data});
+    auto slot = std::make_shared<FrameCallbackSlot>();
+    slot->id = next_cb_id_++;
+    slot->owner = std::move(owner);
+    slot->fn = fn;
+    slot->user_data = user_data;
+    const uint64_t id = slot->id;
+    frame_callbacks_.push_back(std::move(slot));
     return id;
 }
 
+void CameraController::remove_owner(const std::shared_ptr<core::CallbackOwner>& owner) {
+    std::lock_guard lock(mu_);
+    std::erase_if(frame_callbacks_, [&](const auto& slot) {
+        if (slot->owner != owner) return false;
+        slot->active.store(false, std::memory_order_release);
+        return true;
+    });
+}
+
 bool CameraController::unregister_frame_callback(uint64_t callback_id) {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (auto it = frame_callbacks_.begin(); it != frame_callbacks_.end(); ++it) {
-        if (it->id == callback_id) {
-            frame_callbacks_.erase(it);
-            return true;
+    if (callback_id == 0) return false;
+    std::shared_ptr<FrameCallbackSlot> removed;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = frame_callbacks_.begin(); it != frame_callbacks_.end(); ++it) {
+            if ((*it)->id == callback_id) {
+                removed = std::move(*it);
+                frame_callbacks_.erase(it);
+                break;
+            }
         }
     }
-    return false;
+    if (!removed) return false;
+    removed->active.store(false, std::memory_order_release);
+    const DWORD self_tid = GetCurrentThreadId();
+    while (removed->in_flight.load(std::memory_order_acquire) != 0) {
+        if (dispatch_tid_.load(std::memory_order_acquire) == self_tid) {
+            break;
+        }
+        Sleep(1);
+    }
+    return true;
 }
 
 HWND CameraController::find_game_window() const {
@@ -375,13 +466,13 @@ void CameraController::apply_override_to_live_views(const FcCameraPose& pose) {
 }
 
 void __fastcall CameraController::hooked_game_renderer_frame(void* game_renderer) {
-    CameraController* self = s_active_;
+    CameraController* self = s_active_.load(std::memory_order_acquire);
     if (!self) return;
 
     fc::hook::VTableHook::ScopedCall guard(self->render_hook_);
     auto orig = self->render_hook_.original<void(__fastcall*)(void*)>();
 
-    self->on_engine_frame(game_renderer);
+    self->on_render_frame(game_renderer);
 
     if (orig) {
         orig(game_renderer);
@@ -389,15 +480,21 @@ void __fastcall CameraController::hooked_game_renderer_frame(void* game_renderer
 }
 
 void __fastcall CameraController::hooked_render_view_copy(void* dst_rv, void* src_rv) {
-    CameraController* self = s_active_;
+    CameraController* self = s_active_.load(std::memory_order_acquire);
     if (!self) return;
 
-    fc::hook::StubHook::ScopedCall guard(self->rv_copy_hook_);
+    self->rv_copy_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+    struct FlightGuard {
+        std::atomic<uint32_t>& counter;
+        ~FlightGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
+    } guard{self->rv_copy_in_flight_};
+
     self->on_render_view_copy(dst_rv, src_rv);
 }
 
 void CameraController::on_render_view_copy(void* dst_rv, void* src_rv) {
-    auto orig = rv_copy_hook_.original<void(__fastcall*)(void*, void*)>();
+    auto orig = reinterpret_cast<void(__fastcall*)(void*, void*)>(
+        std::atomic_ref<void*>(rv_copy_trampoline_).load(std::memory_order_acquire));
     if (!orig) return;
 
     bool active = false;
@@ -423,10 +520,14 @@ void CameraController::on_render_view_copy(void* dst_rv, void* src_rv) {
     orig(dst_rv, src_copy);
 }
 
-void CameraController::on_engine_frame(void* /*game_renderer*/) {
-    if (engine_queue_) {
-        engine_queue_->drain(16);
-    }
+void CameraController::on_render_frame(void* /*game_renderer*/) {
+    const DWORD tid = GetCurrentThreadId();
+    render_tid_.store(tid, std::memory_order_release);
+    dispatch_tid_.store(tid, std::memory_order_release);
+    struct TidGuard {
+        std::atomic<uint32_t>& dtid;
+        ~TidGuard() { dtid.store(0, std::memory_order_release); }
+    } tid_guard{dispatch_tid_};
 
     const ULONGLONG now = GetTickCount64();
     const float dt = std::clamp(static_cast<float>(now - last_tick_ms_) / 1000.0f, 0.0001f, 0.1f);
@@ -444,8 +545,8 @@ void CameraController::on_engine_frame(void* /*game_renderer*/) {
         last_level_va_ = cur_level;
     }
 
-    // Snapshot registered C-ABI frame callbacks and invoke outside mutex
-    std::vector<FrameCallbackEntry> cbs;
+    // Snapshot registered C-ABI render frame callbacks and invoke outside mutex
+    std::vector<std::shared_ptr<FrameCallbackSlot>> cbs;
     bool want_suppress = false;
     bool override_active = false;
     FcCameraPose pose{};
@@ -458,10 +559,19 @@ void CameraController::on_engine_frame(void* /*game_renderer*/) {
         pose = override_pose_;
     }
 
-    for (const auto& cb : cbs) {
-        if (cb.fn) {
-            cb.fn(dt, cb.user_data);
+    for (const auto& slot : cbs) {
+        if (!slot->active.load(std::memory_order_acquire)) continue;
+        core::CallbackOwner::Lease lease(slot->owner);
+        if (slot->owner && !lease) continue;
+        slot->in_flight.fetch_add(1, std::memory_order_acq_rel);
+        if (slot->active.load(std::memory_order_acquire) && slot->fn) {
+            try { slot->fn(dt, slot->user_data); }
+            catch (...) {
+                slot->active.store(false, std::memory_order_release);
+                fc::log::error("camera", "Disabled throwing frame callback");
+            }
         }
+        slot->in_flight.fetch_sub(1, std::memory_order_acq_rel);
     }
 
     // Re-read override/suppression state after mod callbacks ran on this frame

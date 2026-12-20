@@ -149,10 +149,31 @@ await RunTestAsync("DtoDeserialization_WorldAndAssetSnapshots", () =>
     return Task.CompletedTask;
 });
 
+await RunTestAsync("Tools_RequireExactGameInstance", async () =>
+{
+    var target = new GameInstance(123, DateTime.UtcNow, @"C:\Test\host.exe", @"C:\Test\host.exe");
+    Assert(target.Matches(target), "valid offline instance");
+    Assert(LauncherService.IsWorkspaceHost(@"C:\Test\state\v3\runtime\0123456789abcdef0123456789abcdef\host.exe", target.ExecutablePath, @"C:\Test\state\v3"), "staged host");
+    Assert(!LauncherService.IsWorkspaceHost(@"C:\Test\other\0123456789abcdef0123456789abcdef\host.exe", target.ExecutablePath, @"C:\Test\state\v3"), "foreign workspace");
+    var vanilla = target with { ExecutablePath = @"C:\Test\bf1.exe" };
+    Assert(vanilla.Matches(vanilla), "valid vanilla instance");
+    Assert(!target.Matches(vanilla), "changed executable");
+    Assert(!target.Matches(target with { Pid = 124 }), "different PID");
+    Assert(!target.Matches(target with { StartedUtc = target.StartedUtc.AddSeconds(1) }), "recycled PID");
+    var other = target with { ExecutablePath = @"C:\Test\other.exe" };
+    Assert(!other.Matches(other), "other apps excluded");
+    var missing = target with { ExecutablePath = "" };
+    Assert(!missing.Matches(missing), "reject missing path");
+    Assert(LauncherService.FindGameInstances().All(g => g.Matches(g)), "enumeration filters unknown instances");
+    try { await LauncherService.StopGameAsync(target with { Pid = int.MaxValue }); }
+    catch (ArgumentException) { return; }
+    throw new Exception("Expected unavailable process to be rejected");
+});
+
 await RunTestAsync("LauncherService_DiscoverRepoRoot", () =>
 {
     string root = LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory);
-    Assert(File.Exists(Path.Combine(root, "scripts", "build.ps1")), $"Could not locate repo root from {AppContext.BaseDirectory} (got {root})");
+    Assert(File.Exists(Path.Combine(root, "scripts", "build.py")), $"Could not locate repo root from {AppContext.BaseDirectory} (got {root})");
     return Task.CompletedTask;
 });
 
@@ -198,10 +219,12 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
 
         File.WriteAllText(Path.Combine(tmpMods, "mod-offline-host", "mod.json"), """
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "mod-offline-host",
           "name": "Offline Host",
           "version": "1.0.0",
+          "target_host_build": "5161504",
+          "target_host_profiles": ["bf1_no_drm_5161504"],
           "runtime_dll": "fc_mod_offline_host.dll",
           "load_stage": "early",
           "enabled_by_default": true,
@@ -222,10 +245,12 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
         """);
         File.WriteAllText(Path.Combine(tmpMods, "mod-relaunch-host", "mod.json"), """
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "mod-relaunch-host",
           "name": "Relaunch Host",
           "version": "1.0.0",
+          "target_host_build": "5161504",
+          "target_host_profiles": ["bf1_no_drm_5161504"],
           "runtime_dll": "fc_mod_relaunch_host.dll",
           "load_stage": "early",
           "enabled_by_default": false,
@@ -237,15 +262,17 @@ await RunTestAsync("ModRegistry_SelfContainedManifestDiscoveryAndYield", () =>
         """);
         File.WriteAllText(Path.Combine(tmpMods, "sample-schema-mod", "mod.json"), """
         {
-          "schema_version": 3,
+          "schema_version": 4,
           "id": "sample-schema-mod",
           "name": "Sample Schema",
           "version": "1.0.0",
+          "target_host_build": "5161504",
+          "target_host_profiles": ["bf1_no_drm_5161504"],
           "runtime_dll": "sample.dll",
           "load_stage": "runtime",
           "enabled_by_default": false,
           "network": { "side": "client_only", "scope": "client_tool", "sync_config": false },
-          "config_file": "config.json",
+          "config_file": "defaults/config.json",
           "config_schema": [
             {
               "id": "general",
@@ -292,14 +319,20 @@ await RunTestAsync("ConflictSolver_SharedSsotVectorsParity", () =>
 
     using var doc = JsonDocument.Parse(File.ReadAllText(vecPath));
     var vectors = doc.RootElement.GetProperty("vectors");
-    Assert(vectors.GetArrayLength() == 14, $"Expected 14 shared vectors, got {vectors.GetArrayLength()}");
+    Assert(vectors.GetArrayLength() == 32, $"Expected 32 shared vectors, got {vectors.GetArrayLength()}");
 
     var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 
     foreach (var vec in vectors.EnumerateArray())
     {
         string name = vec.GetProperty("name").GetString() ?? "";
-        bool forceLaunch = vec.TryGetProperty("force_launch", out var fl) && fl.GetBoolean();
+        var solveOpts = new ModSolveOptions
+        {
+            ForceLaunch = vec.TryGetProperty("force_launch", out var fl) && fl.GetBoolean(),
+            RuntimeProfile = vec.TryGetProperty("runtime_profile", out var rp) ? (rp.GetString() ?? ModSolveOptions.DefaultRuntimeProfile) : ModSolveOptions.DefaultRuntimeProfile,
+            HostBuild = vec.TryGetProperty("host_build", out var hb) ? (hb.GetString() ?? ModSolveOptions.DefaultHostBuild) : ModSolveOptions.DefaultHostBuild,
+            HostProfile = vec.TryGetProperty("host_profile", out var hp) ? (hp.GetString() ?? ModSolveOptions.DefaultHostProfile) : ModSolveOptions.DefaultHostProfile
+        };
 
         var inputs = new List<SolverModInput>();
         foreach (var mEl in vec.GetProperty("mods").EnumerateArray())
@@ -309,9 +342,11 @@ await RunTestAsync("ConflictSolver_SharedSsotVectorsParity", () =>
             inputs.Add(SolverModInput.FromManifest(manifest, enabled));
         }
 
-        var res = ModConflictSolver.Solve(inputs, forceLaunch);
+        var res = ModConflictSolver.Solve(inputs, solveOpts);
         var exp = vec.GetProperty("expect");
 
+        if (exp.TryGetProperty("network_slots", out var slots))
+            Assert(res.NetworkSlots == slots.GetString(), $"[{name}] network_slots mismatch");
         Assert(res.HasFatalErrors == exp.GetProperty("has_fatal_errors").GetBoolean(), $"[{name}] has_fatal_errors mismatch");
         Assert(res.HasSemanticConflicts == exp.GetProperty("has_semantic_conflicts").GetBoolean(), $"[{name}] has_semantic_conflicts mismatch");
         Assert(res.CanLaunchNormally == exp.GetProperty("can_launch_normally").GetBoolean(), $"[{name}] can_launch_normally mismatch");
@@ -335,6 +370,9 @@ await RunTestAsync("ConflictSolver_SharedSsotVectorsParity", () =>
                     ModLifecycleState.ConflictBlocked => "conflict_blocked",
                     ModLifecycleState.OutdatedMod => "outdated_mod",
                     ModLifecycleState.AuditBlocked => "audit_blocked",
+                    ModLifecycleState.IncompatibleHost => "incompatible_host",
+                    ModLifecycleState.ProfileSkipped => "profile_skipped",
+                    ModLifecycleState.AssetMissing => "asset_missing",
                     _ => "failed"
                 };
                 Assert(actualSt == stEl.GetString(), $"[{name}] state mismatch for {m.Id}: got {actualSt}, expected {stEl.GetString()}");
@@ -428,10 +466,11 @@ await RunTestAsync("RulesAutoExtraction_And_FcmodArchiveInstall", () =>
             {
                 sw.Write("""
                 {
-                  "schema_version": 3,
+                  "schema_version": 4,
                   "id": "rule-mod-a",
                   "name": "Rule Mod A",
                   "version": "1.0.0",
+                  "target_host_build": "5161504",
                   "enabled_by_default": true,
                   "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
                   "rules": ["rules/main.json"]
@@ -460,10 +499,11 @@ await RunTestAsync("RulesAutoExtraction_And_FcmodArchiveInstall", () =>
             {
                 sw.Write("""
                 {
-                  "schema_version": 3,
+                  "schema_version": 4,
                   "id": "rule-mod-b",
                   "name": "Rule Mod B",
                   "version": "1.0.0",
+                  "target_host_build": "5161504",
                   "enabled_by_default": true,
                   "network": { "side": "both", "scope": "gameplay_shared", "sync_config": false },
                   "rules": ["rules/main.json"]
@@ -487,6 +527,15 @@ await RunTestAsync("RulesAutoExtraction_And_FcmodArchiveInstall", () =>
 
         var rA = reg.InstallFcmodArchive(pkgA);
         Assert(rA.Ok && rA.ModId == "rule-mod-a", $"Install A failed: {rA.Error}");
+        string broken = Path.Combine(tmpRoot, "broken-update.fcmod");
+        using (var zip = ZipFile.Open(broken, ZipArchiveMode.Create))
+        {
+            using var writer = new StreamWriter(zip.CreateEntry("mod.json").Open());
+            writer.Write(File.ReadAllText(Path.Combine(rA.InstalledDir, "mod.json")));
+        }
+        Assert(!reg.InstallFcmodArchive(broken).Ok, "missing declared rule must fail at staging");
+        Assert(File.Exists(Path.Combine(rA.InstalledDir, "rules", "main.json")), "failed update removed working package");
+        Assert(!Directory.EnumerateDirectories(tmpRoot, ".fc-install-*").Any(), "stage leaked");
         var rB = reg.InstallFcmodArchive(pkgB);
         Assert(rB.Ok && rB.ModId == "rule-mod-b", $"Install B failed: {rB.Error}");
 
@@ -576,8 +625,7 @@ await RunTestAsync("OfflineEnvironmentService trusted datapack import & profile 
         Directory.CreateDirectory(Path.Combine(steamBf1, "Patch"));
         Directory.CreateDirectory(Path.Combine(steamBf1, "Core"));
         File.WriteAllBytes(Path.Combine(steamBf1, "bf1.exe"), "VANILLA_BF1_EXE"u8.ToArray());
-        byte[] vanillaDbBytes = "VANILLA_2025_DBDATA_BYTES"u8.ToArray();
-        File.WriteAllBytes(Path.Combine(steamBf1, "dbdata.dll"), vanillaDbBytes);
+        byte[] vanillaExeBytes = "VANILLA_BF1_EXE"u8.ToArray();
         File.WriteAllText(Path.Combine(steamBf1, "steam_appid.txt"), "1238840");
         File.WriteAllText(Path.Combine(steamBf1, "EAStore.ini"), "[General]\nStoreName=Steam\n");
         File.WriteAllText(Path.Combine(steamBf1, "installScript.vdf"), "\"InstallScript\" {}");
@@ -586,84 +634,25 @@ await RunTestAsync("OfflineEnvironmentService trusted datapack import & profile 
         Directory.CreateDirectory(Path.Combine(eaBf1, "Data"));
         Directory.CreateDirectory(Path.Combine(eaBf1, "Patch"));
         Directory.CreateDirectory(Path.Combine(eaBf1, "Core"));
-        File.WriteAllBytes(Path.Combine(eaBf1, "bf1.exe"), "VANILLA_BF1_EXE"u8.ToArray());
-        File.WriteAllBytes(Path.Combine(eaBf1, "dbdata.dll"), vanillaDbBytes);
+        File.WriteAllBytes(Path.Combine(eaBf1, "bf1.exe"), vanillaExeBytes);
 
         string ShaOf(byte[] data) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)).ToLowerInvariant();
-        string vanillaDbSha = ShaOf(vanillaDbBytes);
+        string vanillaExeSha = ShaOf(vanillaExeBytes);
 
-        byte[] offExeBytes = "OFFLINE_3779779_EXE"u8.ToArray();
-        byte[] offDbBytes = "OFFLINE_2018_DBDATA"u8.ToArray();
-        string offExeSha = ShaOf(offExeBytes);
-        string offDbSha = ShaOf(offDbBytes);
-
-        string officialPackPath = Path.Combine(tmpRoot, "bf1-offline-base.fcdatapack");
-        string officialZipPath = Path.Combine(tmpRoot, "bf1-offline-base.zip");
-        string untrustedPackPath = Path.Combine(tmpRoot, "unofficial-self-hashed.fcdatapack");
-        string untrustedZipPath = Path.Combine(tmpRoot, "unofficial-self-hashed.zip");
-        string legacyV1PackPath = Path.Combine(tmpRoot, "legacy-v1.fcdatapack");
-        string invalidFormatPackPath = Path.Combine(tmpRoot, "not-an-archive.rar");
-
-        var dpManifest = new DatapackManifest
-        {
-            SchemaVersion = OfflineEnvironmentService.RequiredDatapackSchemaVersion,
-            Format = "fc-bf1-offline-datapack",
-            Id = "bf1-offline-base-3779779",
-            Name = "BF1 Offline Base Datapack (Build 3779779)",
-            Version = "2.0.0",
-            TargetGame = "bf1",
-            MinFrameworkVersion = "0.2.0",
-            Files =
-            [
-                new DatapackFileEntry { Path = "BF1OFFLINE.exe", Role = "offline_executable", Size = offExeBytes.Length, Sha256 = offExeSha },
-                new DatapackFileEntry { Path = "dbdata.dll", Role = "offline_dbdata", Size = offDbBytes.Length, Sha256 = offDbSha }
-            ]
-        };
-
-        void CreatePack(string outPath, DatapackManifest mf, byte[] exeBytes, byte[] dbBytes, string? extraEntry = null)
-        {
-            using var z = ZipFile.Open(outPath, ZipArchiveMode.Create);
-            using (var sw = new StreamWriter(z.CreateEntry("datapack.json").Open()))
-                sw.Write(JsonSerializer.Serialize(mf));
-            using (var s = z.CreateEntry("BF1OFFLINE.exe").Open()) s.Write(exeBytes);
-            using (var s = z.CreateEntry("dbdata.dll").Open()) s.Write(dbBytes);
-            if (!string.IsNullOrEmpty(extraEntry))
-            {
-                using var s = z.CreateEntry(extraEntry).Open();
-                s.Write("FORBIDDEN_EXTRA"u8);
-            }
-        }
-
-        CreatePack(officialPackPath, dpManifest, offExeBytes, offDbBytes);
-        CreatePack(untrustedPackPath, dpManifest, "OTHER_EXE_BYTES"u8.ToArray(), offDbBytes);
-        CreatePack(legacyV1PackPath, new DatapackManifest
-        {
-            SchemaVersion = 1,
-            Format = "fc-bf1-offline-datapack",
-            Id = "bf1-offline-base-3779779",
-            Name = "Legacy v1",
-            Version = "1.0.0",
-            TargetGame = "bf1",
-            Files = dpManifest.Files
-        }, offExeBytes, offDbBytes, extraEntry: "2042LSX.dll");
-        File.WriteAllBytes(officialZipPath, File.ReadAllBytes(officialPackPath));
-        File.WriteAllBytes(untrustedZipPath, File.ReadAllBytes(untrustedPackPath));
-        File.WriteAllBytes(invalidFormatPackPath, File.ReadAllBytes(officialPackPath));
-
-        string officialArchiveSha = OfflineEnvironmentService.ComputeSha256(officialPackPath);
-        var trustedCatalog = new DefaultTrustedDatapackCatalog([
-            new TrustedDatapackRelease
-            {
-                ArchiveSha256 = officialArchiveSha,
-                Id = "bf1-offline-base-3779779",
-                Version = "2.0.0",
-                HostBuild = "3779779",
-                MinFrameworkVersion = "0.2.0",
-                MaxFrameworkVersion = "0.2.99",
-                OfflineExeSha256 = offExeSha,
-                OfflineDbdataSha256 = offDbSha
-            }
-        ]);
+        File.WriteAllText(Path.Combine(steamBf1, "version.json"), """{"build":"5161504"}""");
+        string officialPackPath = Path.Combine(tmpRoot, "official.fcdatapack");
+        string officialZipPath = officialPackPath + ".zip";
+        string untrustedPackPath = Path.Combine(tmpRoot, "unknown.fcdatapack");
+        string untrustedZipPath = untrustedPackPath + ".zip";
+        string invalidFormatPackPath = officialPackPath + ".rar";
+        string legacyV1PackPath = Path.Combine(tmpRoot, "legacy.fcdatapack");
+        var release = MakePack(officialPackPath);
+        File.Copy(officialPackPath, officialZipPath);
+        File.Copy(officialPackPath, invalidFormatPackPath);
+        MakePack(untrustedPackPath, profile: "other");
+        File.Copy(untrustedPackPath, untrustedZipPath);
+        var legacy = MakePack(legacyV1PackPath, schema: 2);
+        var trustedCatalog = new DefaultTrustedDatapackCatalog([release, legacy]);
 
         var mockReg = new MockOriginRegistry(OfflineEnvironmentService.DefaultEaDesktopClientPath);
         var mockProc = new MockProcessChecker();
@@ -691,16 +680,16 @@ await RunTestAsync("OfflineEnvironmentService trusted datapack import & profile 
         Assert(zipImpRes.Ok, $"Trusted .zip datapack import failed: {zipImpRes.Message}");
         var impRes = env.ImportDatapack(officialPackPath);
         Assert(impRes.Ok, $"Trusted .fcdatapack import failed: {impRes.Message}");
-        Assert(File.Exists(env.OfflineHostExePath) && File.Exists(env.OfflineDbdataPath),
-            "BF1OFFLINE.exe and paired dbdata.dll must reside inside DatapackDir");
+        Assert(File.Exists(env.OfflineHostExePath) && Path.GetFileName(env.OfflineHostExePath) == "fixture.exe", "Declared host missing");
+        Assert(!env.SwitchToOffline(eaBf1).Ok, "Missing build is not compatible with offline mode");
 
         // Switch Vanilla -> Offline (gameDir & HKLM stay unmodified)
         var toOff = env.SwitchToOffline(steamBf1);
         Assert(toOff.Ok, $"SwitchToOffline failed: {toOff.Message}");
-        Assert(!File.Exists(Path.Combine(steamBf1, "BF1OFFLINE.exe")), "BF1OFFLINE.exe must stay outside game dir");
+        Assert(!File.Exists(Path.Combine(steamBf1, "fixture.exe")), "Offline host must stay outside game dir");
         Assert(!File.Exists(Path.Combine(steamBf1, "2042LSX.dll")), "2042LSX.dll must stay absent");
-        Assert(OfflineEnvironmentService.ComputeSha256(Path.Combine(steamBf1, "dbdata.dll")) == vanillaDbSha,
-            "Game dir dbdata.dll must remain untouched");
+        Assert(OfflineEnvironmentService.ComputeSha256(Path.Combine(steamBf1, "bf1.exe")) == vanillaExeSha,
+            "Game dir bf1.exe must remain untouched");
         Assert(mockReg.ClientPath == OfflineEnvironmentService.DefaultEaDesktopClientPath,
             "HKLM Origin ClientPath must remain unmodified");
 
@@ -714,14 +703,12 @@ await RunTestAsync("OfflineEnvironmentService trusted datapack import & profile 
         Assert(afterFailedImport.IsDatapackImported && afterFailedImport.Mode == GameEnvironmentMode.OfflineReady && afterFailedImport.CanLaunchOffline,
             "Failed import must preserve existing valid datapack and active Offline profile");
 
-        // Save player name + DPAPI-encrypted EA credentials (must NOT create plaintext config.txt in gameDir!)
-        env.LicenseCachePath = Path.Combine(tmpRoot, "state", "test_1026023.lic");
-        var credRes = env.SaveOfflineCredentials(steamBf1, "pilot@example.com", "secret123", "AcePilot");
-        Assert(credRes.Ok, $"SaveOfflineCredentials failed: {credRes.Message}");
+        // Save offline player name without writing into gameDir or creating legacy auth/license files
+        var nameRes = env.SaveOfflinePlayerName(steamBf1, "AcePilot");
+        Assert(nameRes.Ok, $"SaveOfflinePlayerName failed: {nameRes.Message}");
         Assert(!File.Exists(Path.Combine(steamBf1, "config.txt")), "Must NEVER write plaintext config.txt into gameDir");
-        Assert(File.Exists(env.EncryptedAuthPath), "DPAPI encrypted EA auth blob must be created under app state dir");
-        Assert(!File.ReadAllText(env.EncryptedAuthPath).Contains("secret123", StringComparison.Ordinal),
-            "Encrypted EA auth blob must NEVER contain plaintext password");
+        Assert(!File.Exists(Path.Combine(env.StateDir, "ea_auth.dpapi")), "Legacy DPAPI EA auth file must not be created");
+        Assert(!File.Exists(Path.Combine(env.StateDir, "platform.lic")), "Legacy license cache must not be created");
         Assert(env.InspectEnvironment(steamBf1).ConfiguredPlayerName == "AcePilot", "ConfiguredPlayerName must persist");
 
         // Direct read-only offline launch: importing datapack keeps Mode == OfflineReady without redundant profile toggle
@@ -729,7 +716,7 @@ await RunTestAsync("OfflineEnvironmentService trusted datapack import & profile 
                env.InspectEnvironment(steamBf1).CanLaunchOffline,
             "Imported datapack must remain directly launchable as OfflineReady");
 
-        // Tampering with installed BF1OFFLINE.exe fails integrity check BEFORE launch
+        // Tampering with installed host fails integrity check BEFORE launch
         File.WriteAllBytes(env.OfflineHostExePath, "TAMPERED_HOST"u8.ToArray());
         Assert(!env.VerifyInstalledDatapackIntegrity().Ok, "Tampered installed host must fail pre-launch integrity verification");
         Assert(!env.InspectEnvironment(steamBf1).CanLaunchOffline, "Tampered host must not be launchable");
@@ -737,7 +724,7 @@ await RunTestAsync("OfflineEnvironmentService trusted datapack import & profile 
         // Simulate legacy foreign files + safe quarantine
         File.WriteAllText(Path.Combine(steamBf1, "dinput8.dll"), "legacy");
         var qRes = env.QuarantineForeignFiles(steamBf1);
-        Assert(qRes.Ok && !File.Exists(Path.Combine(steamBf1, "dinput8.dll")), "Quarantine must move foreign dinput8.dll out");
+        Assert(!qRes.Ok && File.Exists(Path.Combine(steamBf1, "dinput8.dll")), "Do not move files out of a read-only game");
 
         // Verify UI settings update preserves SelectedLaunchProfile and PlayerName (regression for review #1)
         var preserved = env.LoadSettings();
@@ -899,39 +886,80 @@ await RunTestAsync("WheelScrollRouter_StrictAncestorOnly_NoSiblingCrossScroll", 
 
 await RunTestAsync("ModAuditService_CrossValidationAndDeterministicSha256", async () =>
 {
-    string tmpDir = Path.Combine(Path.GetTempPath(), "fc_cs_fp_test_" + Guid.NewGuid().ToString("N")[..8]);
+    string tmpRoot = Path.Combine(Path.GetTempPath(), "fc_cs_fp_test_" + Guid.NewGuid().ToString("N")[..8]);
+    string modDir = Path.Combine(tmpRoot, "mods", "fp-mod");
+    string modDataRoot = Path.Combine(tmpRoot, "config");
     try
     {
-        Directory.CreateDirectory(Path.Combine(tmpDir, "assets"));
-        Directory.CreateDirectory(Path.Combine(tmpDir, "runtime"));
+        Directory.CreateDirectory(Path.Combine(modDir, "assets"));
+        Directory.CreateDirectory(Path.Combine(modDir, "defaults"));
+        Directory.CreateDirectory(Path.Combine(modDir, "runtime"));
+        Directory.CreateDirectory(modDataRoot);
 
-        const string manifestJson = """{"schema_version":3,"id":"fp-mod","version":"1.0.0","network":{"side":"client_only","scope":"visual_only","sync_config":false}}""";
-        File.WriteAllText(Path.Combine(tmpDir, "mod.json"), manifestJson, new UTF8Encoding(false));
-        File.WriteAllText(Path.Combine(tmpDir, "assets", "skin.json"), """{"tint":"white"}""", new UTF8Encoding(false));
-        File.WriteAllText(Path.Combine(tmpDir, "runtime", "debug.pdb"), "ignored pdb symbols", new UTF8Encoding(false));
-        File.WriteAllText(Path.Combine(tmpDir, "config.json"), """{"hotkey":"F1"}""", new UTF8Encoding(false));
+        const string manifestJson = """
+        {
+          "schema_version": 4,
+          "id": "fp-mod",
+          "version": "1.0.0",
+          "target_host_build": "5161504",
+          "config_file": "defaults/config.json",
+          "network": { "side": "both", "scope": "gameplay_shared", "sync_config": true, "sync_fields": ["damage_scale", "ticket_count"] },
+          "external_assets": [
+            {
+              "asset_id": "shared-nav",
+              "version": "1.0.0",
+              "size": 2200000000,
+              "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "target_host_build": "5161504",
+              "required_scope": "both",
+              "sync_policy": "shared"
+            }
+          ]
+        }
+        """;
+        File.WriteAllText(Path.Combine(modDir, "mod.json"), manifestJson, new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(modDir, "defaults", "config.json"),
+            """{"ticket_count": 1000, "damage_scale": 1.5, "player_name": "DefaultUser", "log_path": "C:/temp/a.log"}""",
+            new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(modDir, "assets", "skin.json"), """{"tint":"white"}""", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(modDir, "runtime", "debug.pdb"), "ignored pdb symbols", new UTF8Encoding(false));
 
         var manifest = JsonSerializer.Deserialize<ModManifestDto>(manifestJson)!;
-        var fp1 = ModAuditService.ComputeModFingerprint(tmpDir, manifest);
-        Assert(fp1.Ok && fp1.PackageSha256Hex.Length == 64, "fp1 valid");
-        Assert(fp1.HashedFileCount == 2, $"expected 2 hashed files, got {fp1.HashedFileCount}");
-        Assert(!fp1.HasGameplayConfig, "personal config must not be hashed when sync_config=false");
+        var fp0 = ModAuditService.ComputeModFingerprint(modDir, manifest, modDataRoot);
+        Assert(fp0.Ok && fp0.PackageSha256Hex.Length == 64, "fp0 valid");
+        Assert(fp0.HashedFileCount == 3, $"expected 3 hashed files (mod.json + defaults + assets), got {fp0.HashedFileCount}");
+        Assert(fp0.HasGameplayConfig && fp0.GameplayConfigSha256Hex.Length == 64, "GameplayConfigSha256Hex must populate");
+        Assert(fp0.HasSharedAssets && fp0.SharedAssetsSha256Hex.Length == 64, "SharedAssetsSha256Hex must populate");
 
-        // Changing personal config.json & debug.pdb must NOT change PackageHash
-        File.WriteAllText(Path.Combine(tmpDir, "config.json"), """{"hotkey":"F9"}""", new UTF8Encoding(false));
-        File.WriteAllText(Path.Combine(tmpDir, "runtime", "debug.pdb"), "changed pdb bytes", new UTF8Encoding(false));
-        var fp2 = ModAuditService.ComputeModFingerprint(tmpDir, manifest);
-        Assert(fp2.PackageSha256Hex == fp1.PackageSha256Hex, "PackageHash must be immune to personal config & pdb");
+        // Exact cross-language parity with C++ core_tests.cpp
+        string expectedCanonSha = Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("""{"damage_scale":1.5,"ticket_count":1000}"""))).ToLowerInvariant();
+        Assert(fp0.GameplayConfigSha256Hex == expectedCanonSha, "C#/C++ GameplayConfigHash canonical parity");
+
+        // Personal prefs / log_path / online_players in externalized config/ must change NEITHER PackageHash NOR GameplayConfigHash
+        var save1 = ModStateService.SaveConfigOverrideAtomic(
+            modDataRoot, "fp-mod",
+            """{"player_name":"PersonalNick","log_path":"D:/other/run.log","online_players":64}""",
+            0, "");
+        Assert(save1.Status == ConfigSaveStatus.Ok && save1.Revision == 1, $"save1 failed: {save1.Error}");
+        var fp1 = ModAuditService.ComputeModFingerprint(modDir, manifest, modDataRoot);
+        Assert(fp1.PackageSha256Hex == fp0.PackageSha256Hex, "PackageHash H1 == H0 after personal config write");
+        Assert(fp1.GameplayConfigSha256Hex == fp0.GameplayConfigSha256Hex, "Personal prefs must not alter GameplayConfigHash");
+
+        // Changing synchronized gameplay field preserves PackageHash (H1 == H0) and changes GameplayConfigHash
+        var save2 = ModStateService.SaveConfigOverrideAtomic(
+            modDataRoot, "fp-mod",
+            """{"player_name":"PersonalNick","damage_scale":2.0}""",
+            save1.Revision, save1.OverrideSha256);
+        Assert(save2.Status == ConfigSaveStatus.Ok && save2.Revision == 2, $"save2 failed: {save2.Error}");
+        var fp2 = ModAuditService.ComputeModFingerprint(modDir, manifest, modDataRoot);
+        Assert(fp2.PackageSha256Hex == fp0.PackageSha256Hex, "PackageHash immune to externalized gameplay override");
+        Assert(fp2.GameplayConfigSha256Hex != fp0.GameplayConfigSha256Hex, "Synced gameplay field change must update GameplayConfigHash");
 
         // Changing 1 payload file MUST change PackageHash
-        File.WriteAllText(Path.Combine(tmpDir, "assets", "skin.json"), """{"tint":"black"}""", new UTF8Encoding(false));
-        var fp3 = ModAuditService.ComputeModFingerprint(tmpDir, manifest);
-        Assert(fp3.PackageSha256Hex != fp1.PackageSha256Hex, "PackageHash must detect 1-byte payload change");
-
-        // Enabling sync_config=true hashes config.json into GameplayConfigSha256Hex
-        manifest.Network!.SyncConfig = true;
-        var fp4 = ModAuditService.ComputeModFingerprint(tmpDir, manifest);
-        Assert(fp4.HasGameplayConfig && fp4.GameplayConfigSha256Hex.Length == 64, "GameplayConfigSha256Hex must populate");
+        File.WriteAllText(Path.Combine(modDir, "assets", "skin.json"), """{"tint":"black"}""", new UTF8Encoding(false));
+        var fp3 = ModAuditService.ComputeModFingerprint(modDir, manifest, modDataRoot);
+        Assert(fp3.PackageSha256Hex != fp0.PackageSha256Hex, "PackageHash must detect 1-byte payload change");
 
         // Verify InvokeModIpcAsync routes to "mod:<mod_id>.<method>"
         string capturedMethod = "";
@@ -939,9 +967,9 @@ await RunTestAsync("ModAuditService_CrossValidationAndDeterministicSha256", asyn
         {
             ModId = "Demo-Mod",
             ModName = "Demo",
-            ModDirectory = tmpDir,
-            GameDirectory = tmpDir,
-            RepoRoot = tmpDir,
+            ModDirectory = modDir,
+            GameDirectory = modDir,
+            RepoRoot = tmpRoot,
             SendIpcAsync = (m, _) =>
             {
                 capturedMethod = m;
@@ -953,238 +981,538 @@ await RunTestAsync("ModAuditService_CrossValidationAndDeterministicSha256", asyn
     }
     finally
     {
-        if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
     }
 });
 
-await RunTestAsync("OfflineEnvironmentService_GitHubTimeoutGiteeImport", async () =>
+await RunTestAsync("ModStateService_ConcurrencyConflictAndReadOnlyNoFallback", () =>
 {
-    string root = Path.Combine(Path.GetTempPath(), "fc_sources_" + Guid.NewGuid().ToString("N"));
-    string? previous = Environment.GetEnvironmentVariable("FC_DATAPACK_CATALOG_URL");
-    Directory.CreateDirectory(root);
+    string tmpRoot = Path.Combine(Path.GetTempPath(), "fc_cs_state_test_" + Guid.NewGuid().ToString("N")[..8]);
+    string modDir = Path.Combine(tmpRoot, "mods", "state-mod");
+    string modDataRoot = Path.Combine(tmpRoot, "config");
     try
     {
-        Environment.SetEnvironmentVariable("FC_DATAPACK_CATALOG_URL", null);
-        string? pack = Environment.GetEnvironmentVariable("FC_TEST_V2_PACK");
-        var calls = new List<string>();
-        using var client = new System.Net.Http.HttpClient();
-        var env = new OfflineEnvironmentService(root, new MockOriginRegistry(""), new MockProcessChecker(),
-            remoteCatalogFetcher: async (url, ct) =>
-            {
-                calls.Add(url);
-                if (calls.Count == 1)
-                {
-                    if (pack != null) await Task.Delay(TimeSpan.FromSeconds(15), ct);
-                    throw new TaskCanceledException("timeout");
-                }
-                if (pack != null) return await client.GetStringAsync(url, ct);
-                return System.Text.Json.JsonSerializer.Serialize(new[] { new TrustedDatapackRelease
-                {
-                    Id = "test", Version = "2.0.0", ArchiveSha256 = new string('a', 64),
-                    OfflineExeSha256 = new string('b', 64), OfflineDbdataSha256 = new string('c', 64)
-                }});
-            });
-        Assert(DefaultTrustedDatapackCatalog.LoadFromFileOrDefault(env.TrustedCatalogFilePath).Count == 0, "No embedded catalog");
-        var result = pack == null ? await env.RefreshTrustedCatalogAsync() : await env.ImportDatapackAsync(pack);
-        Assert(result.Ok, result.Message);
-        Assert(calls.Count == 2 && new Uri(calls[0]).Host == "raw.githubusercontent.com" && new Uri(calls[1]).Host == "gitee.com", "Wrong source order");
-        Assert(DefaultTrustedDatapackCatalog.LoadFromFileOrDefault(env.TrustedCatalogFilePath).Count > 0, "Catalog missing on disk");
-        if (pack != null) Assert(env.VerifyInstalledDatapackIntegrity().Ok, "Installed files failed validation");
-        var unavailable = new OfflineEnvironmentService(root, new MockOriginRegistry(""), new MockProcessChecker(),
-            remoteCatalogFetcher: (_, _) => throw new TaskCanceledException("timeout"));
-        Assert(!(await unavailable.RefreshTrustedCatalogAsync()).Ok, "Both timeouts must return failure");
-        Assert(File.Exists(env.TrustedCatalogFilePath), "Failed refresh deleted catalog");
+        Directory.CreateDirectory(Path.Combine(modDir, "defaults"));
+        Directory.CreateDirectory(modDataRoot);
+        File.WriteAllText(Path.Combine(modDir, "defaults", "config.json"), """{"a":1,"b":2}""", new UTF8Encoding(false));
+
+        Assert(ModStateService.TryCanonicalizeSyncConfigJson("""{"scale":0.00001}""", null, out var normalized, out _)
+            && normalized == """{"scale":1.0000000000000001e-05}""", "native canonical exponent parity");
+        Assert(ModStateService.DefaultModDataRoot == Path.Combine(LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory), "mods-data"), "launcher state root");
+        Assert(ModStateService.TryResolveModDataDir(modDataRoot, "State-Mod", ModDataKind.Config, "", out var flat, out _)
+               && flat == Path.Combine(modDataRoot, "state-mod"), "direct config path");
+        Assert(ModStateService.TryResolveModDataDir(modDataRoot, "state-mod", ModDataKind.Workspace, "A", out var workspace, out _)
+               && workspace == Path.Combine(flat, "workspaces", "A"), "separate workspace");
+        var s1 = ModStateService.LoadConfigState(modDir, modDataRoot, "state-mod", "defaults/config.json");
+        var s2 = ModStateService.LoadConfigState(modDir, modDataRoot, "state-mod", "defaults/config.json");
+        Assert(s1.Ok && s2.Ok && s1.Revision == 0 && s2.Revision == 0, "initial load");
+
+        var r1 = ModStateService.SaveConfigOverrideAtomic(modDataRoot, "state-mod", """{"a":10}""", s1.Revision, s1.OverrideSha256);
+        Assert(r1.Status == ConfigSaveStatus.Ok && r1.Revision == 1, "first save succeeds");
+
+        var r2 = ModStateService.SaveConfigOverrideAtomic(modDataRoot, "state-mod", """{"a":999}""", s2.Revision, s2.OverrideSha256);
+        Assert(r2.Status == ConfigSaveStatus.Conflict, $"expected Conflict, got {r2.Status}");
+
+        var after = ModStateService.LoadConfigState(modDir, modDataRoot, "state-mod", "defaults/config.json");
+        Assert(after.Ok && after.EffectiveJson == """{"a":10,"b":2}""", $"unexpected merged json: {after.EffectiveJson}");
+
+        // Unwritable moddata target must fail with IoError and NEVER fall back to mods/<id>/
+        string roModDir = Path.Combine(tmpRoot, "mods", "ro-mod");
+        Directory.CreateDirectory(roModDir);
+        File.WriteAllText(Path.Combine(modDataRoot, "ro-mod"), "blocker file");
+        var roSave = ModStateService.SaveConfigOverrideAtomic(modDataRoot, "ro-mod", """{"x":1}""", 0, "");
+        Assert(roSave.Status == ConfigSaveStatus.IoError, $"expected IoError, got {roSave.Status}");
+        Assert(!File.Exists(Path.Combine(roModDir, "config.json")), "must never fall back to writing inside mods/<id>/");
     }
     finally
     {
-        Environment.SetEnvironmentVariable("FC_DATAPACK_CATALOG_URL", previous);
-        Directory.Delete(root, true);
+        if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
     }
+    return Task.CompletedTask;
 });
 
-await RunTestAsync("OfflineEnvironmentService_GitHubCatalogFetchAndOfflineFallback", async () =>
+await RunTestAsync("PortableState_SelectionAndNativeMaintenance", async () =>
 {
-    string tmpDir = Path.Combine(Path.GetTempPath(), "fc_catalog_test_" + Guid.NewGuid().ToString("N")[..8]);
-    string? prevUrl = Environment.GetEnvironmentVariable("FC_DATAPACK_CATALOG_URL");
+    string root = Directory.CreateTempSubdirectory("fc 中文 ").FullName;
     try
     {
-        string appRoot = Path.Combine(tmpDir, "Portable");
-        Directory.CreateDirectory(appRoot);
-
-        byte[] exeBytes = "REMOTE_TRUSTED_EXE"u8.ToArray();
-        byte[] dbBytes = "REMOTE_TRUSTED_DB"u8.ToArray();
-        string ShaOf(byte[] data) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)).ToLowerInvariant();
-        string exeSha = ShaOf(exeBytes);
-        string dbSha = ShaOf(dbBytes);
-
-        string zipPath = Path.Combine(tmpDir, "remote-trusted.zip");
-        var manifest = new DatapackManifest
+        string mods = Directory.CreateDirectory(Path.Combine(root, "mods")).FullName;
+        string custom = Directory.CreateDirectory(Path.Combine(root, "另一个 集合")).FullName;
+        var standard = new ModRegistryService(root);
+        var alternate = new ModRegistryService(root, custom);
+        Assert(standard.ReadEnabledModIdsStrict().Status == EnabledSelectionStatus.Missing, "missing");
+        standard.SaveEnabledModIds([]);
+        Assert(standard.ReadEnabledModIdsStrict().Status == EnabledSelectionStatus.Present, "explicit []");
+        Assert(alternate.ReadEnabledModIdsStrict().Status == EnabledSelectionStatus.Missing, "isolated");
+        Assert(!Directory.EnumerateFileSystemEntries(mods).Any(), "selection outside payload");
+        string selected = standard.GetEnabledSelectionFilePath();
+        foreach (string invalid in new[] { "[12]", "[\"a\",]", "[\"../x\"]" })
         {
-            SchemaVersion = 2,
-            Format = "fc-bf1-offline-datapack",
-            Id = "bf1-remote-test",
-            Name = "BF1 Remote Trusted Pack",
-            Version = "2.1.0",
-            TargetGame = "bf1",
-            MinFrameworkVersion = "0.2.0",
-            Files =
-            [
-                new DatapackFileEntry { Path = "BF1OFFLINE.exe", Role = "offline_executable", Size = exeBytes.Length, Sha256 = exeSha },
-                new DatapackFileEntry { Path = "dbdata.dll", Role = "offline_dbdata", Size = dbBytes.Length, Sha256 = dbSha }
-            ]
+            File.WriteAllText(selected, invalid);
+            Assert(standard.DiscoverAllModsWithResolution([]).Resolution.HasFatalErrors, "corrupt selection must block");
+        }
+        File.Delete(selected);
+        string data = standard.ModDataRoot;
+        Assert(!ModStateService.ValidateStateDirNotProtected(Path.Combine(mods, "sub"), [mods], out _), "protected");
+        string native = new LauncherService().LauncherExePath;
+        if (!File.Exists(native)) return; // Standalone app build. CI always builds native first.
+        var bin = Directory.CreateDirectory(Path.Combine(root, "bin")).FullName;
+        File.Copy(native, Path.Combine(bin, "fc_launcher.exe"));
+        Assert(LauncherService.DiscoverRepoRoot(bin) == root, "bin root");
+        var svc = new StateMigrationService(new LauncherService(root), custom, Path.Combine(root, "shared_assets"));
+        string src = Directory.CreateDirectory(Path.Combine(root, "config", "sample")).FullName;
+        File.WriteAllText(Path.Combine(custom, "enabled_mods.json"), "[\"sample\"]");
+        File.WriteAllText(Path.Combine(src, "config.json"), "{}");
+        File.WriteAllText(Path.Combine(src, "config.meta.json"), "{\"revision\":1}");
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(src, "logs")).FullName, "a.log"), "ignored");
+        Assert((await svc.InspectLegacyState()).GetProperty("ready_count").GetInt32() == 3, "preview");
+        Assert((await svc.MigrateLegacyState()).GetProperty("migrated_files").GetInt32() == 3, "migrate");
+        Assert(alternate.ReadEnabledModIdsStrict().Ids.Contains("sample") && !File.Exists(selected), "native key parity");
+        Assert((await svc.MigrateLegacyState()).GetProperty("skipped_identical").GetInt32() == 3, "idempotent");
+        File.WriteAllText(Path.Combine(src, "config.json"), "{\"different\":true}");
+        Assert((await svc.InspectLegacyState()).GetProperty("conflicts").GetArrayLength() == 1, "visible conflict");
+        try { await svc.MigrateLegacyState(); throw new Exception("overwrite"); } catch (IOException) { }
+        Assert((await svc.BackupUserState(Path.Combine(root, "backup"))).GetProperty("copied_files").GetInt32() == 3, "persistent backup");
+        await svc.ResetModUserState("sample");
+        Assert(!Directory.Exists(Path.Combine(data, "sample")) && File.Exists(Path.Combine(src, "config.json")), "reset isolated");
+    }
+    finally { Directory.Delete(root, true); }
+});
+
+await RunTestAsync("ExternalAssetService_StreamingTamperRecoveryAndGc", () =>
+{
+    string tmpRoot = Path.Combine(Path.GetTempPath(), "fc_cs_asset_test_" + Guid.NewGuid().ToString("N")[..8]);
+    string sharedRoot = Path.Combine(tmpRoot, "shared_assets");
+    try
+    {
+        Directory.CreateDirectory(tmpRoot);
+        string srcPayload = Path.Combine(tmpRoot, "payload.bin");
+        byte[] data = new byte[65536];
+        Array.Fill(data, (byte)'A');
+        data[1024] = (byte)'X';
+        File.WriteAllBytes(srcPayload, data);
+
+        var mf = new ExternalAssetManifestDto
+        {
+            SchemaVersion = 1,
+            Format = "fcasset",
+            AssetId = "cs-synth-asset",
+            Version = "1.0.0",
+            TargetHostBuild = "5161504",
+            PayloadFile = "nav.bin"
         };
-        using (var z = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+        string arcPath = Path.Combine(tmpRoot, "cs-synth-asset.fcasset");
+        ExternalAssetService.CreateArchive(srcPayload, mf, arcPath);
+
+        // Simulated interruption leaves staging without polluting active version
+        var aborted = ExternalAssetService.ImportArchive(arcPath, sharedRoot, abortAfterBytes: 16384);
+        Assert(!aborted.Ok, "interrupted import must fail");
+
+        string localCache = Path.Combine(tmpRoot, "import-cache");
+        var imp = ExternalAssetService.ImportArchive(arcPath, sharedRoot, verificationCacheRoot: localCache);
+        Assert(imp.Ok && !imp.AlreadyInstalled && imp.Manifest is not null, $"import failed: {imp.Error}");
+        Assert(imp.PayloadBytesRead == 65536UL, $"expected full streaming read, got {imp.PayloadBytesRead}");
+
+        // Cold-start verify reuses trust record with 0 bytes read on NTFS USN
+        var vrCold = ExternalAssetService.VerifyInstalledAsset(sharedRoot, "cs-synth-asset", imp.Manifest!.Sha256, 65536UL, "5161504", verificationCacheRoot: localCache);
+        Assert(vrCold.Status == ExternalAssetVerifyStatus.Ok, $"cold verify failed: {vrCold.Error}");
+        if (vrCold.ReusedTrustRecord) Assert(vrCold.PayloadBytesRead == 0UL, "trust reuse must read 0 payload bytes");
+
+        string cache = Path.Combine(tmpRoot, "cache");
+        var full = ExternalAssetService.VerifyInstalledAsset(sharedRoot, "cs-synth-asset", imp.Manifest.Sha256,
+            verificationCacheRoot: cache, disableUsnFastPath: true);
+        Assert(full.Rehashed && full.PayloadBytesRead == 65536, "no USN");
+        var denied = ExternalAssetService.VerifyInstalledAsset(sharedRoot, "cs-synth-asset", imp.Manifest.Sha256,
+            verificationCacheRoot: arcPath);
+        Assert(denied.Rehashed && denied.Status == ExternalAssetVerifyStatus.Ok, "no cache fallback");
+        string other = Path.Combine(tmpRoot, "other");
+        string consumer = Directory.CreateDirectory(Path.Combine(tmpRoot, "second", "mods")).FullName;
+        Assert(ExternalAssetService.ImportArchive(arcPath, other, verificationCacheRoot: cache, consumerModsDir: consumer).Ok, "other store");
+        Assert(File.Exists(ExternalAssetService.ResolveVerificationRecordPath(cache, other, "cs-synth-asset", imp.Manifest.Sha256)), "outside trust");
+        Assert(!Directory.EnumerateFiles(other, ".fcasset_trust.json", SearchOption.AllDirectories).Any(), "immutable versions");
+        Directory.Delete(consumer);
+        var gcSafe = ExternalAssetService.GcUnreferencedAssets(other, new HashSet<(string, string)>(), consumers: [tmpRoot]);
+        Assert(gcSafe.Ok && gcSafe.RetainedUnprovenVersions == 1, "unreachable registered consumer");
+        // Same-size 1-byte tamper with restored mtime MUST be caught via USN + forced rehash!
+        DateTime origMtime = File.GetLastWriteTimeUtc(imp.PayloadPath);
+        using (var fs = new FileStream(imp.PayloadPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
-            using (var sw = new StreamWriter(z.CreateEntry("datapack.json").Open()))
-                sw.Write(JsonSerializer.Serialize(manifest));
-            using (var s = z.CreateEntry("BF1OFFLINE.exe").Open()) s.Write(exeBytes);
-            using (var s = z.CreateEntry("dbdata.dll").Open()) s.Write(dbBytes);
+            fs.Position = 1024;
+            fs.WriteByte((byte)'Z');
+            fs.Flush(true);
         }
+        File.SetLastWriteTimeUtc(imp.PayloadPath, origMtime);
 
-        string archiveSha = OfflineEnvironmentService.ComputeSha256(zipPath);
-        string catalogJson = JsonSerializer.Serialize(new[]
-        {
-            new TrustedDatapackRelease
-            {
-                ArchiveSha256 = archiveSha,
-                Id = "bf1-remote-test",
-                Version = "2.1.0",
-                HostBuild = "3779779",
-                MinFrameworkVersion = "0.2.0",
-                MaxFrameworkVersion = "0.9.99",
-                OfflineExeSha256 = exeSha,
-                OfflineDbdataSha256 = dbSha
-            }
-        });
+        var vrTamper = ExternalAssetService.VerifyInstalledAsset(sharedRoot, "cs-synth-asset", imp.Manifest.Sha256, 65536UL, "5161504", verificationCacheRoot: localCache);
+        Assert(vrTamper.Status == ExternalAssetVerifyStatus.IntegrityFailed && vrTamper.Tampered,
+            $"same-size tamper was not detected! status={vrTamper.Status}");
 
-        // Start a real loopback HTTP listener simulating raw.githubusercontent.com
-        int port;
-        using (var tcp = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+        var repair = ExternalAssetService.ImportArchive(arcPath, sharedRoot, abortAfterBytes: 16384);
+        Assert(!repair.Ok && File.Exists(imp.PayloadPath), "interrupted repair must preserve installed directory");
+        using (File.Open(Path.Combine(sharedRoot, ".maintenance.lock"), FileMode.Open, FileAccess.Read, FileShare.Read))
         {
-            tcp.Start();
-            port = ((System.Net.IPEndPoint)tcp.LocalEndpoint).Port;
+            Assert(!ExternalAssetService.GcUnreferencedAssets(sharedRoot, new HashSet<(string, string)>()).Ok,
+                "GC must refuse active store");
+            Assert(!ExternalAssetService.ImportArchive(arcPath, sharedRoot, verificationCacheRoot: localCache).Ok, "maintenance must refuse active store");
         }
-        string baseUrl = $"http://127.0.0.1:{port}/official_datapack_releases.json";
-        using var listener = new System.Net.HttpListener();
-        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-        listener.Start();
+        Assert(ExternalAssetService.ImportArchive(arcPath, sharedRoot, verificationCacheRoot: localCache).Ok, "repair after release");
+        // GC cleans unreferenced version and stale .staging entries
+        var gc = ExternalAssetService.GcUnreferencedAssets(sharedRoot, new HashSet<(string, string)>(), dryRun: false);
+        Assert(gc.Ok && gc.RemovedVersions == 1 && gc.RemovedStagingDirs >= 1, "GC should reclaim unreferenced asset & staging");
+    }
+    finally
+    {
+        if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
+    }
+    return Task.CompletedTask;
+});
 
-        bool serveInvalid = false;
-        var cts = new CancellationTokenSource();
-        var serverTask = Task.Run(async () =>
-        {
-            while (!cts.IsCancellationRequested)
+static TrustedDatapackRelease MakePack(string path, int schema = 3, string profile = "fixture",
+    string host = "fixture.exe", string build = "5161504", string min = "0.3.0", string extra = "", bool corrupt = false)
+{
+    byte[] payload = "synthetic host"u8.ToArray();
+    string Hash(byte[] data) => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(data));
+    var m = new DatapackManifest
+    {
+        SchemaVersion = schema, Format = "fc-bf1-offline-datapack", Id = "fixture", Name = "Fixture", Version = "3.0.0",
+        TargetGame = "bf1", TargetGameBuild = build, MinFrameworkVersion = min, HostProfile = profile, HostExe = host,
+        Files = [new() { Path = host, Role = "host_executable", Size = payload.Length, Sha256 = Hash(payload) }]
+    };
+    byte[] bytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(m);
+    using (var zip = System.IO.Compression.ZipFile.Open(path, System.IO.Compression.ZipArchiveMode.Create))
+    {
+        using (var output = zip.CreateEntry("datapack.json").Open()) output.Write(bytes);
+        if (corrupt) payload[0] ^= 1;
+        using (var output = zip.CreateEntry(host).Open()) output.Write(payload);
+        if (extra.Length != 0) zip.CreateEntry(extra);
+    }
+    return new(OfflineEnvironmentService.ComputeSha256(path), Hash(bytes));
+}
+
+await RunTestAsync("DatapackV3_SourcesIsolationAndRollback", async () =>
+{
+    string root = Directory.CreateTempSubdirectory("fc_v3_").FullName;
+    try
+    {
+        string path = Path.Combine(root, "fixture.zip");
+        var release = MakePack(path);
+        string json = System.Text.Json.JsonSerializer.Serialize(new[] { release });
+        List<string> urls = [];
+        var env = new OfflineEnvironmentService(root, new MockOriginRegistry(""), new MockProcessChecker(),
+            remoteCatalogFetcher: (url, _) =>
             {
-                try
-                {
-                    var ctx = await listener.GetContextAsync().WaitAsync(cts.Token);
-                    byte[] body = Encoding.UTF8.GetBytes(serveInvalid ? "{invalid" : catalogJson);
-                    ctx.Response.StatusCode = 200;
-                    ctx.Response.ContentType = "application/json";
-                    ctx.Response.ContentLength64 = body.Length;
-                    await ctx.Response.OutputStream.WriteAsync(body, cts.Token);
-                    ctx.Response.Close();
-                }
-                catch
-                {
-                    break;
-                }
+                urls.Add(url);
+                if (urls.Count == 1) throw new OperationCanceledException();
+                return Task.FromResult(json);
+            });
+        var result = await env.ImportDatapackAsync(path);
+        Assert(result.Ok && urls.SequenceEqual(new[] { OfflineEnvironmentService.OfficialDatapackCatalogUrl,
+            OfflineEnvironmentService.OfficialDatapackCatalogFallbackUrl }), result.Message);
+        var cached = new OfflineEnvironmentService(root, new MockOriginRegistry(""), new MockProcessChecker(),
+            remoteCatalogFetcher: (_, _) => Task.FromResult("not-json"));
+        Assert(!(await cached.RefreshTrustedCatalogAsync()).Ok && cached.VerifyInstalledDatapackIntegrity().Ok, "Bad refresh must preserve cache");
+        var dev = new OfflineEnvironmentService(root, new MockOriginRegistry(""), new MockProcessChecker(), new DefaultTrustedDatapackCatalog(), true);
+        Assert(!dev.ImportDatapack(path).Ok && dev.StateDir != env.StateDir && !dev.VerifyInstalledDatapackIntegrity().Ok, "Dev does not bypass trust");
+        string generation = env.DatapackDir;
+        string launcher = Path.Combine(LauncherService.DiscoverRepoRoot(AppContext.BaseDirectory), "build", "fc_launcher.exe");
+        if (File.Exists(launcher))
+        {
+            string bin = Directory.CreateDirectory(Path.Combine(root, "bin")).FullName;
+            string cli = Path.Combine(bin, "fc_launcher.exe");
+            File.Copy(launcher, cli);
+            string assets = Path.Combine(root, "test assets");
+            foreach (string folder in new[] { "Core", "Data", "Patch" }) Directory.CreateDirectory(Path.Combine(assets, folder));
+            File.WriteAllText(Path.Combine(assets, "bf1.exe"), "vanilla");
+            string version = Path.Combine(assets, "version.json");
+            async Task Preflight(bool ok)
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo(cli) { UseShellExecute = false, RedirectStandardOutput = true,
+                    ArgumentList = { "preflight", "--datapack-dir", generation, "--game-assets-dir", assets, "--json" } };
+                using var proc = System.Diagnostics.Process.Start(psi)!;
+                string response = await proc.StandardOutput.ReadToEndAsync();
+                await proc.WaitForExitAsync();
+                Assert(proc.ExitCode == (ok ? 0 : 4), $"preflight exit {proc.ExitCode}: {response}");
+                using var doc = JsonDocument.Parse(response);
+                Assert(doc.RootElement.GetProperty("ok").GetBoolean() == ok, response);
+                Assert(env.InspectEnvironment(assets).CanLaunchOffline == ok, "WPF & native preflight mismatch");
             }
-        });
+            File.WriteAllText(version, """{"sku":"origin","build":"5161504"}""");
+            await Preflight(true);
+            File.WriteAllText(version, """{"build":"3779779"}""");
+            await Preflight(false);
+            File.WriteAllText(version, """{"build":"5161504","build":"5161504"}""");
+            await Preflight(false);
+            File.WriteAllText(version, """{"build":"5161504"}""");
+            byte[] original = File.ReadAllBytes(env.OfflineHostExePath);
+            File.WriteAllBytes(env.OfflineHostExePath, new byte[original.Length]);
+            await Preflight(false);
+            File.WriteAllBytes(env.OfflineHostExePath, original);
+            File.WriteAllText(Path.Combine(generation, "unexpected.dll"), "unexpected");
+            await Preflight(false);
+            File.Delete(Path.Combine(generation, "unexpected.dll"));
+            await Preflight(true);
+            Console.WriteLine("[PASS] Native and desktop Datapack v3 preflight parity");
+        }
+        else Console.WriteLine("[SKIP] Native preflight: run scripts/build.py first");
+        var args = LauncherService.BuildLaunchArguments(generation, "runtime.dll", "assets", "user", "--dev-mode", false, false);
+        Assert(args[1] == "--datapack-dir" && args[2] == generation && args[^2] == "--args" && args[^1] == "--dev-mode", "argument boundaries");
+        foreach (var entry in new[] { "../escape.exe", "CON.exe", "c:bad.exe", "a\\b.exe", "bad.exe.", "host.exe:ads", "core/host.exe" })
+        {
+            var file = Path.Combine(root, Guid.NewGuid() + ".zip");
+            var bad = MakePack(file, host: entry);
+            var isolated = new OfflineEnvironmentService(root, new MockOriginRegistry(""), new MockProcessChecker(), new DefaultTrustedDatapackCatalog([bad]));
+            Assert(!isolated.ImportDatapack(file).Ok, entry);
+        }
+        foreach (var kind in new[] { "build", "min", "extra", "duplicate", "corrupt", "manifest" })
+        {
+            var file = Path.Combine(root, kind + ".zip");
+            var bad = MakePack(file, build: kind == "build" ? "3779779" : "5161504", min: kind == "min" ? "0.4.0" : "0.3.0",
+                extra: kind == "extra" ? "other.dll" : kind == "duplicate" ? "fixture.exe" : "", corrupt: kind == "corrupt");
+            if (kind == "manifest") bad = bad with { ManifestSha256 = new string('f', 64) };
+            var isolated = new OfflineEnvironmentService(root, new MockOriginRegistry(""), new MockProcessChecker(), new DefaultTrustedDatapackCatalog([bad]));
+            Assert(!isolated.ImportDatapack(file).Ok && env.DatapackDir == generation && env.VerifyInstalledDatapackIntegrity().Ok, kind);
+        }
+        using (File.Open(Path.Combine(env.StateDir, "import.lock"), FileMode.Open, FileAccess.Read, FileShare.None))
+            Assert(!env.ImportDatapack(path).Ok && env.DatapackDir == generation, "Concurrent import");
+        File.WriteAllText(Path.Combine(generation, "extra.dll"), "test");
+        Assert(!env.VerifyInstalledDatapackIntegrity().Ok, "Undeclared payload");
+        Assert(!DefaultTrustedDatapackCatalog.TryParseReleasesJson("[" + json[1..^1] + "," + json[1..^1] + "]", out _), "Duplicate archive");
+    }
+    finally { Directory.Delete(root, true); }
+});
 
+await RunTestAsync("HomePage_AndDedicatedPage_LoadWithApplicationResources", () =>
+{
+    Exception? failure = null;
+    var sta = new Thread(() =>
+    {
+        var app = new FrostCompose.App.App();
         try
         {
-            Environment.SetEnvironmentVariable("FC_DATAPACK_CATALOG_URL", baseUrl);
-            var env = new OfflineEnvironmentService(appRoot, new MockOriginRegistry(""), new MockProcessChecker());
-            var imp = await env.ImportDatapackAsync(zipPath);
-            Assert(imp.Ok, $"Remote-fetched GitHub catalog import should succeed: {imp.Message}");
-            Assert(File.Exists(env.TrustedCatalogFilePath), "Fetched catalog must persist in state/official_datapack_releases.json");
-
-            var (expExe, expDb) = env.GetExpectedInstalledHashes();
-            Assert(expExe == exeSha && expDb == dbSha, "Expected hashes must come dynamically from fetched catalog");
-
-            // Invalid remote response must fail closed and NOT overwrite valid local cache
-            serveInvalid = true;
-            var badRefresh = await env.RefreshTrustedCatalogAsync();
-            Assert(!badRefresh.Ok, "Malformed remote JSON must fail closed");
-            Assert(env.VerifyInstalledDatapackIntegrity().Ok, "Cached valid catalog must remain intact");
+            app.InitializeComponent();
+            _ = new FrostCompose.App.Views.Pages.HomePage();
+            _ = new FrostCompose.App.Views.Pages.DedicatedPage();
         }
-        finally
-        {
-            cts.Cancel();
-            listener.Stop();
-            await Task.WhenAny(serverTask, Task.Delay(500));
-        }
-
-        // Offline fallback: unreachable remote URL still verifies against cached state/official_datapack_releases.json
-        Environment.SetEnvironmentVariable("FC_DATAPACK_CATALOG_URL", "http://127.0.0.1:1/unreachable.json");
-        var envOffline = new OfflineEnvironmentService(appRoot, new MockOriginRegistry(""), new MockProcessChecker());
-        Assert(envOffline.VerifyInstalledDatapackIntegrity().Ok, "Cached catalog must verify installed pack offline");
-    }
-    finally
-    {
-        Environment.SetEnvironmentVariable("FC_DATAPACK_CATALOG_URL", prevUrl);
-        if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
-    }
+        catch (Exception ex) { failure = ex; }
+        finally { app.Shutdown(); }
+    });
+    sta.SetApartmentState(ApartmentState.STA);
+    sta.Start();
+    sta.Join();
+    if (failure != null) throw new InvalidOperationException(failure.ToString(), failure);
+    return Task.CompletedTask;
 });
 
-await RunTestAsync("OfflineEnvironmentService_DevModeImportAndLaunchFlags", () =>
+await RunTestAsync("DedicatedInstance_ExitIntent", () =>
 {
-    string tmpDir = Path.Combine(Path.GetTempPath(), "fc_devmode_test_" + Guid.NewGuid().ToString("N")[..8]);
+    using var proc = System.Diagnostics.Process.GetCurrentProcess();
+    DateTime birth = proc.StartTime.ToUniversalTime();
+    string key = FrostCompose.App.ViewModels.DedicatedInstanceViewModel.ExitEventName(proc.Id, birth);
+    using var observed = new EventWaitHandle(false, EventResetMode.ManualReset, key);
+    Assert(!observed.WaitOne(0), "New process should start without stop intent");
+    using var signal = EventWaitHandle.OpenExisting($@"Local\FrostCompose_exit_{proc.Id}_{birth.ToFileTimeUtc()}");
+    signal.Set();
+    Assert(observed.WaitOne(0), "Runtime stop intent reaches the dedicated monitor");
+    Assert(key != FrostCompose.App.ViewModels.DedicatedInstanceViewModel.ExitEventName(proc.Id, birth.AddTicks(1)),
+        "A reused PID must not inherit the signal");
+    return Task.CompletedTask;
+});
+
+await RunTestAsync("DedicatedInstance_ArgsAndJsonParsing", () =>
+{
+    var args = LauncherService.BuildLaunchArguments(
+        @"C:\dp", @"C:\bin\fc_runtime.dll", @"C:\bf1", "HostBot", "-GameTime.MaxVariableFps 30",
+        forceLaunch: false, devMode: true, profile: "SERVER", instanceId: "dedicated_1",
+        pipeName: @"\\.\pipe\FrostCompose_dedicated_1", jsonOutput: true);
+    Assert(args.Contains("--profile") && args.Contains("server"), "Normalized server profile arg");
+    Assert(args.Contains("--instance-id") && args.Contains("dedicated_1"), "Instance id arg");
+    Assert(args.Contains("--pipe") && args.Contains(@"\\.\pipe\FrostCompose_dedicated_1"), "Pipe arg");
+    Assert(args.Contains("--json"), "JSON output arg");
+    Assert(args.Contains("--dev-mode"), "Dev mode arg");
+
+    string defEff = FrostCompose.App.ViewModels.DedicatedInstanceViewModel.BuildEffectiveDedicatedArgs("60", "");
+    Assert(defEff == "", "Default 60Hz emits empty override so launcher server defaults apply");
+
+    string customEff = FrostCompose.App.ViewModels.DedicatedInstanceViewModel.BuildEffectiveDedicatedArgs("30", "-PerfOverlay.Enable 1");
+    Assert(customEff.Contains("-GameTime.MaxVariableFps 30") &&
+           customEff.Contains("-GameTime.MaxInactiveVariableFps 30") &&
+           !customEff.Contains("-Window.Hidden") &&
+           customEff.Contains("-PerfOverlay.Enable 1"), "Dedicated FPS + extra args without window overrides");
+
+    string okOut = "{\"ok\":true,\"stage\":\"Stage0\",\"pid\":4321,\"instance_id\":\"dedicated_1\",\"pipe\":\"\\\\\\\\.\\\\pipe\\\\FrostCompose_dedicated_1\",\"profile\":\"server\",\"stage0_ms\":120}";
+    Assert(FrostCompose.App.ViewModels.DedicatedInstanceViewModel.TryParseLaunchResult(
+        okOut, out int pid, out string pipe, out string id, out long s0, out string err), "Parses launch JSON");
+    Assert(pid == 4321 && pipe == @"\\.\pipe\FrostCompose_dedicated_1" && id == "dedicated_1" && s0 == 120 && err == "", "Parsed launch JSON values");
+
+    string failOut = "{\"ok\":false,\"stage\":\"PreLaunch\",\"error\":\"Inactive installation\"}";
+    Assert(!FrostCompose.App.ViewModels.DedicatedInstanceViewModel.TryParseLaunchResult(
+        failOut, out _, out _, out _, out _, out string failErr) && failErr == "Inactive installation", "Parses error JSON");
+    return Task.CompletedTask;
+});
+
+await RunTestAsync("ModIpcTargetSession_RoutesDedicatedAndStandardInstances", async () =>
+{
+    bool stdUp = false;
+    bool dedUp = false;
+    string lastRoute = "";
+    var session = new FrostCompose.App.ViewModels.ModIpcTargetSession(
+        () =>
+        {
+            var list = new List<FrostCompose.App.ViewModels.ModRuntimeTarget>();
+            if (dedUp) list.Add(new("dedicated", "BF1 Dedicated", true, 1001, @"\\.\pipe\FrostCompose_dedicated_1"));
+            if (stdUp) list.Add(new("standard", "BF1 Standard", false, 1002, "FrostCompose"));
+            return list;
+        },
+        () => stdUp,
+        () => dedUp,
+        (m, _) => { lastRoute = "std:" + m; return Task.FromResult(new IpcCallResult(true, null, """{"ok":true}""", "")); },
+        (m, _) => { lastRoute = "ded:" + m; return Task.FromResult(new IpcCallResult(true, null, """{"ok":true}""", "")); });
+
+    // Neither connected -> disconnected
+    Assert(!session.IsConnected(), "Disconnected when neither instance is active");
+    var r0 = await session.SendAsync("mod:x.status", null);
+    Assert(!r0.Ok, "SendAsync fails cleanly when neither instance is active");
+
+    // Only Dedicated active -> auto-routes to Dedicated
+    dedUp = true;
+    Assert(session.IsConnected() && session.SelectedKey == "dedicated", "Auto-selects dedicated when only dedicated runs");
+    var r1 = await session.SendAsync("mod:x.host", null);
+    Assert(r1.Ok && lastRoute == "ded:mod:x.host", $"Expected dedicated route, got {lastRoute}");
+
+    // Both active -> respects explicit switch between Dedicated and Standard
+    stdUp = true;
+    session.SelectedKey = "standard";
+    var r2 = await session.SendAsync("mod:x.join", null);
+    Assert(r2.Ok && lastRoute == "std:mod:x.join", $"Expected standard route, got {lastRoute}");
+
+    session.SelectedKey = "dedicated";
+    var r3 = await session.SendAsync("mod:x.change_level", null);
+    Assert(r3.Ok && lastRoute == "ded:mod:x.change_level", $"Expected switched dedicated route, got {lastRoute}");
+
+    // Dedicated stops -> automatically falls back to Standard
+    dedUp = false;
+    Assert(session.SelectedKey == "standard", "Falls back to standard when dedicated stops");
+});
+
+await RunTestAsync("SafeCleanRuntimeWorkspace_DetachesJunctionsAndPreservesGameFiles", () =>
+{
+    string tmp = Path.Combine(Path.GetTempPath(), "fc_ws_clean_" + Guid.NewGuid().ToString("N")[..8]);
+    string appRoot = Path.Combine(tmp, "launcher");
+    string gameDir = Path.Combine(tmp, "bf1_game");
+    string gen = "3298d70f44924bf3a2a38354f8829373";
     try
     {
-        Assert(FrostCompose.App.App.HasDevModeFlag(["--dev-mode"]), "HasDevModeFlag recognizes --dev-mode");
-        Assert(!FrostCompose.App.App.HasDevModeFlag(["--force-launch"]), "HasDevModeFlag false without --dev-mode");
-
-        string appRoot = Path.Combine(tmpDir, "Portable");
-        Directory.CreateDirectory(appRoot);
-
-        // Minimal dev zip with NO datapack.json and unsigned/untrusted dummy binaries
-        string devZipPath = Path.Combine(tmpDir, "custom-dev-build.zip");
-        using (var z = ZipFile.Open(devZipPath, ZipArchiveMode.Create))
+        foreach (string sub in new[] { "Core", "Data", "Patch" })
         {
-            using (var s = z.CreateEntry("BF1OFFLINE.exe").Open()) s.Write("DEV_EXE_BYTES"u8);
-            using (var s = z.CreateEntry("dbdata.dll").Open()) s.Write("DEV_DB_BYTES"u8);
+            string gd = Path.Combine(gameDir, sub);
+            Directory.CreateDirectory(gd);
+            File.WriteAllText(Path.Combine(gd, "sentinel.txt"), "ORIGINAL_" + sub);
+        }
+        string stateDir = Path.Combine(appRoot, "state", "v3");
+        Directory.CreateDirectory(stateDir);
+        File.WriteAllText(Path.Combine(stateDir, "installed_datapack.json"),
+            $$"""{"archive_sha256":"{{new string('a', 64)}}","generation":"{{gen}}"}""");
+
+        string workDir = Path.Combine(stateDir, "runtime", gen);
+        Directory.CreateDirectory(workDir);
+        string stray = Path.Combine(workDir, "stray_readonly.tmp");
+        File.WriteAllText(stray, "junk");
+        File.SetAttributes(stray, FileAttributes.ReadOnly);
+        string nestedDir = Path.Combine(workDir, "extra_dir");
+        Directory.CreateDirectory(nestedDir);
+        File.WriteAllText(Path.Combine(nestedDir, "nested.dat"), "junk2");
+
+        // Create real NTFS directory junctions pointing to Core/Data/Patch in gameDir
+        foreach (string sub in new[] { "Core", "Data", "Patch" })
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{Path.Combine(workDir, sub)}\" \"{Path.Combine(gameDir, sub)}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using var p = System.Diagnostics.Process.Start(psi)!;
+            p.WaitForExit();
+            Assert(p.ExitCode == 0, $"mklink /J failed for {sub}");
         }
 
-        // Normal (strict) mode MUST reject untrusted dev zip
-        var strictEnv = new OfflineEnvironmentService(
-            appRoot,
-            new MockOriginRegistry(""),
-            new MockProcessChecker(),
-            new DefaultTrustedDatapackCatalog());
-        Assert(!strictEnv.ImportDatapack(devZipPath).Ok, "Strict mode must reject untrusted dev package");
+        Assert(OfflineEnvironmentService.IsWorkspaceMountFailure(4, "[ERROR] [Stage=PreLaunch] Workspace integrity check failed: Undeclared payload"), "Detects workspace failure");
+        Assert(!OfflineEnvironmentService.IsWorkspaceMountFailure(0, "ok"), "Does not flag exit 0");
 
-        // --dev-mode MUST allow importing and verifying without trusted catalog or manifest
-        var devEnv = new OfflineEnvironmentService(
-            appRoot,
-            new MockOriginRegistry(""),
-            new MockProcessChecker(),
-            devMode: true);
-        var devImp = devEnv.ImportDatapack(devZipPath);
-        Assert(devImp.Ok, $"--dev-mode import should succeed: {devImp.Message}");
-        Assert(devEnv.VerifyInstalledDatapackIntegrity().Ok, "--dev-mode must pass integrity check without trusted record");
-        Assert(File.Exists(devEnv.OfflineHostExePath) && File.Exists(devEnv.OfflineDbdataPath),
-            "Dev binaries must be installed into DatapackDir");
+        var env = new OfflineEnvironmentService(appRoot, new MockOriginRegistry(""), new MockProcessChecker(), new DefaultTrustedDatapackCatalog());
+        var cleanRes = env.SafeCleanRuntimeWorkspace(gameDir);
+        Assert(cleanRes.Ok, $"Expected safe clean ok, got: {cleanRes.Message}");
+        Assert(!Directory.Exists(workDir), "Workspace generation directory should be completely removed");
 
-        // Strict mode must still reject launching a dev-imported unverified package
-        Assert(!strictEnv.VerifyInstalledDatapackIntegrity().Ok, "Strict mode must reject unverified dev-imported package");
-
-        string devCmd = LauncherService.BuildLaunchArguments(
-            devEnv.OfflineHostExePath, "fc_runtime.dll", "", false, tmpDir, "DevPlayer", devMode: true);
-        Assert(devCmd.Contains("--dev-mode"), $"Expected --dev-mode in launcher CLI: {devCmd}");
-
-        string strictCmd = LauncherService.BuildLaunchArguments(
-            devEnv.OfflineHostExePath, "fc_runtime.dll", "", false, tmpDir, "Player", devMode: false,
-            expectExeSha256: "aaaa", expectDbdataSha256: "bbbb");
-        Assert(!strictCmd.Contains("--dev-mode") &&
-               strictCmd.Contains("--expect-exe-sha256 aaaa") &&
-               strictCmd.Contains("--expect-dbdata-sha256 bbbb"),
-            $"Expected strict hash flags in launcher CLI: {strictCmd}");
+        // CRITICAL: Every original game file MUST remain 100% untouched!
+        foreach (string sub in new[] { "Core", "Data", "Patch" })
+        {
+            string sentinel = Path.Combine(gameDir, sub, "sentinel.txt");
+            Assert(File.Exists(sentinel) && File.ReadAllText(sentinel) == "ORIGINAL_" + sub,
+                $"Game sentinel {sub} was modified or deleted!");
+        }
     }
     finally
     {
-        if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+    }
+    return Task.CompletedTask;
+});
+
+await RunTestAsync("ExternalAsset_MultiFileBundleImportVerifyAndTamper", () =>
+{
+    string tmp = Path.Combine(Path.GetTempPath(), $"fc_multifile_cs_{Guid.NewGuid():N}");
+    try
+    {
+        string srcDir = Path.Combine(tmp, "src");
+        Directory.CreateDirectory(srcDir);
+        string f1 = Path.Combine(srcDir, "backend.dll");
+        string f2 = Path.Combine(srcDir, "nav.pack");
+        File.WriteAllText(f1, "CS_MULTI_BUNDLE_BACKEND_V1");
+        File.WriteAllBytes(f2, Enumerable.Repeat((byte)0x5A, 32768).ToArray());
+
+        string arc = Path.Combine(tmp, "sample-bundle.fcasset");
+        var built = ExternalAssetService.CreateBundleArchive(
+            [("backend.dll", f1), ("nav.pack", f2)],
+            new ExternalAssetManifestDto
+            {
+                AssetId = "sample-bundle",
+                Version = "1.0.0",
+                TargetHostBuild = "5161504",
+                PayloadFile = "nav.pack"
+            },
+            arc);
+
+        Assert(built.Files is { Count: 2 }, "Expected 2 files in bundle manifest");
+        Assert(built.Size == (ulong)(new FileInfo(f1).Length + new FileInfo(f2).Length), "Bundle total size mismatch");
+        Assert(built.Sha256 == ExternalAssetService.ComputeBundleSha256(built.Files), "Bundle sha256 mismatch");
+
+        string store = Path.Combine(tmp, "shared_assets");
+        string cache = Path.Combine(tmp, "cache");
+        var imp = ExternalAssetService.ImportArchive(arc, store, verificationCacheRoot: cache);
+        Assert(imp.Ok, $"Bundle import failed: {imp.Error}");
+        Assert(File.Exists(Path.Combine(imp.InstalledDirectory, "backend.dll")), "Missing backend.dll after import");
+        Assert(File.Exists(Path.Combine(imp.InstalledDirectory, "nav.pack")), "Missing nav.pack after import");
+
+        var warm = ExternalAssetService.VerifyInstalledAsset(store, built.AssetId, built.Sha256,
+            built.Size, "5161504", forceRehash: false, verificationCacheRoot: cache);
+        Assert(warm.Status == ExternalAssetVerifyStatus.Ok, $"Warm verify failed: {warm.Error}");
+
+        // Tamper the secondary file (backend.dll) -> must trigger IntegrityFailed!
+        string installedDll = Path.Combine(imp.InstalledDirectory, "backend.dll");
+        byte[] bytes = File.ReadAllBytes(installedDll);
+        bytes[0] ^= 0xFF;
+        File.WriteAllBytes(installedDll, bytes);
+
+        var tampered = ExternalAssetService.VerifyInstalledAsset(store, built.AssetId, built.Sha256,
+            built.Size, "5161504", forceRehash: false, verificationCacheRoot: cache);
+        Assert(tampered.Status == ExternalAssetVerifyStatus.IntegrityFailed && tampered.Tampered,
+            $"Expected tamper detection, got {tampered.Status}");
+    }
+    finally
+    {
+        if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
     }
     return Task.CompletedTask;
 });

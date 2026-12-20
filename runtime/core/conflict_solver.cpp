@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <map>
 #include <set>
@@ -69,7 +70,7 @@ bool parse_string_array_param(std::string_view obj_json, std::string_view key, s
         std::string s;
         if (fc::json::detail::parse_string(e, pos, s)) {
             out.push_back(std::move(s));
-        }
+        } else return false;
     }
     return true;
 }
@@ -222,16 +223,24 @@ const char* network_tier_to_string(NetworkTier tier) noexcept {
 
 const char* lifecycle_state_to_string(LifecycleState state) noexcept {
     switch (state) {
-        case LifecycleState::Disabled:        return "disabled";
-        case LifecycleState::Active:          return "active";
-        case LifecycleState::Partial:         return "partial";
-        case LifecycleState::Yielded:         return "yielded";
-        case LifecycleState::ConflictBlocked: return "conflict_blocked";
-        case LifecycleState::Failed:          return "failed";
-        case LifecycleState::OutdatedMod:     return "outdated_mod";
-        case LifecycleState::AuditBlocked:    return "audit_blocked";
+        case LifecycleState::Disabled:         return "disabled";
+        case LifecycleState::Active:           return "active";
+        case LifecycleState::Partial:          return "partial";
+        case LifecycleState::Yielded:          return "yielded";
+        case LifecycleState::ConflictBlocked:  return "conflict_blocked";
+        case LifecycleState::Failed:           return "failed";
+        case LifecycleState::OutdatedMod:      return "outdated_mod";
+        case LifecycleState::AuditBlocked:     return "audit_blocked";
+        case LifecycleState::IncompatibleHost: return "incompatible_host";
+        case LifecycleState::ProfileSkipped:   return "profile_skipped";
+        case LifecycleState::AssetMissing:     return "asset_missing";
     }
     return "failed";
+}
+
+bool is_valid_runtime_profile(std::string_view profile) {
+    const std::string p = to_lower_ascii(trim_ascii(profile));
+    return p == "standard" || p == "server";
 }
 
 const char* severity_to_string(Severity sev) noexcept {
@@ -317,30 +326,70 @@ bool parse_mod_manifest_json(std::string_view json_text, ModManifest& out) {
     fc::json::detail::skip_ws(json_text, i);
     if (i >= json_text.size() || json_text[i] != '{') return false;
 
-    double num = 0.0;
-    if (fc::json::extract_double_param(json_text, "schema_version", num)) {
-        out.schema_version = static_cast<int>(num);
+    std::string raw_field;
+    if (fc::json::extract_raw_param(json_text, "schema_version", raw_field)) {
+        const auto token = trim_ascii(raw_field);
+        if (token.empty() || token.size() > 9 || token.find_first_not_of("0123456789") != std::string::npos) return false;
+        out.schema_version = std::stoi(token);
+    }
+    for (auto key : {"runtime_dll", "id", "version", "config_file", "load_stage", "target_host_build"}) {
+        std::string value;
+        if (fc::json::extract_raw_param(json_text, key, raw_field) &&
+            (!fc::json::extract_string_param(json_text, key, value) || value.find('\0') != std::string::npos)) return false;
+    }
+    for (auto key : {"rules", "assets", "external_assets", "startup_settings", "runtime_profiles", "target_host_profiles",
+                     "depends", "conflicts", "capabilities", "compatible_with", "load_after"}) {
+        std::vector<std::string> entries;
+        if (!fc::json::extract_raw_param(json_text, key, raw_field)) continue;
+        if (!parse_json_array_elements(raw_field, entries)) return false;
+        const std::string_view name(key);
+        const bool strings = name == "startup_settings" || name == "rules" || name == "load_after" || name == "runtime_profiles" || name == "target_host_profiles";
+        for (const auto& entry : entries) {
+            if (entry.empty() || entry.front() != (strings ? '"' : '{')) return false;
+            if (name == "depends" || name == "conflicts") {
+                std::string id;
+                if (!fc::json::extract_string_param(entry, "mod", id) || trim_ascii(id).empty()) return false;
+            }
+        }
     }
     fc::json::extract_string_param(json_text, "id", out.id);
     fc::json::extract_string_param(json_text, "name", out.name);
     fc::json::extract_string_param(json_text, "version", out.version);
     if (trim_ascii(out.version).empty()) out.version = "1.0.0";
+    fc::json::extract_string_param(json_text, "target_host_build", out.target_host_build);
+    parse_string_array_param(json_text, "target_host_profiles", out.target_host_profiles);
+    {
+        std::string rp_raw;
+        if (fc::json::extract_raw_param(json_text, "runtime_profiles", rp_raw)) {
+            out.runtime_profiles.clear();
+            parse_string_array_param(json_text, "runtime_profiles", out.runtime_profiles);
+            for (auto& rp : out.runtime_profiles) {
+                rp = to_lower_ascii(trim_ascii(rp));
+            }
+        } else {
+            out.runtime_profiles = {"standard"};
+        }
+    }
     fc::json::extract_string_param(json_text, "runtime_dll", out.runtime_dll);
     fc::json::extract_string_param(json_text, "config_file", out.config_file);
     fc::json::extract_string_param(json_text, "load_stage", out.load_stage);
     out.load_stage = to_lower_ascii(trim_ascii(out.load_stage));
     if (out.load_stage.empty()) out.load_stage = "runtime";
 
-    if (fc::json::extract_double_param(json_text, "priority", num)) {
-        out.priority = static_cast<int32_t>(num);
+    if (fc::json::extract_raw_param(json_text, "priority", raw_field)) {
+        const auto token = trim_ascii(raw_field);
+        const auto end = token.data() + token.size();
+        const auto parsed = std::from_chars(token.data(), end, out.priority);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
     }
     fc::json::extract_bool_param(json_text, "enabled_by_default", out.enabled_by_default);
     fc::json::extract_bool_param(json_text, "enabled", out.enabled);
 
+    parse_string_array_param(json_text, "startup_settings", out.startup_settings);
     parse_string_array_param(json_text, "rules", out.rules);
     parse_string_array_param(json_text, "load_after", out.load_after);
 
-    // network (v3 required metadata)
+    // network (v4 required metadata)
     std::string net_raw;
     if (fc::json::extract_raw_param(json_text, "network", net_raw)) {
         size_t np = 0;
@@ -349,7 +398,10 @@ bool parse_mod_manifest_json(std::string_view json_text, ModManifest& out) {
             out.network.present = true;
             fc::json::extract_string_param(net_raw, "side", out.network.side);
             fc::json::extract_string_param(net_raw, "scope", out.network.scope);
-            fc::json::extract_bool_param(net_raw, "sync_config", out.network.sync_config);
+            if (fc::json::extract_raw_param(net_raw, "sync_config", raw_field) &&
+                !fc::json::extract_bool_param(net_raw, "sync_config", out.network.sync_config)) return false;
+            if (fc::json::extract_raw_param(net_raw, "sync_fields", raw_field) &&
+                !parse_string_array_param(net_raw, "sync_fields", out.network.sync_fields)) return false;
         }
     }
 
@@ -383,6 +435,41 @@ bool parse_mod_manifest_json(std::string_view json_text, ModManifest& out) {
                 fc::json::extract_string_param(elem, "domain", a.domain);
                 fc::json::extract_string_param(elem, "target", a.target);
                 out.assets.push_back(std::move(a));
+            }
+        }
+    }
+
+    // external_assets (v4 independent .fcasset declarations with 64-bit size)
+    if (fc::json::extract_raw_param(json_text, "external_assets", arr_raw)) {
+        std::vector<std::string> elems;
+        if (parse_json_array_elements(arr_raw, elems)) {
+            for (const auto& elem : elems) {
+                fc::assets::ExternalAssetDeclaration ea{};
+                fc::json::extract_string_param(elem, "asset_id", ea.asset_id);
+                fc::json::extract_string_param(elem, "version", ea.version);
+                std::string sz_raw;
+                if (fc::json::extract_raw_param(elem, "size", sz_raw)) {
+                    const std::string t = trim_ascii(sz_raw);
+                    uint64_t val = 0;
+                    bool ok = !t.empty();
+                    for (char c : t) {
+                        if (c < '0' || c > '9') { ok = false; break; }
+                        const uint64_t d = static_cast<uint64_t>(c - '0');
+                        if (val > (UINT64_MAX - d) / 10u) { ok = false; break; }
+                        val = val * 10u + d;
+                    }
+                    if (ok) ea.size = val;
+                }
+                fc::json::extract_string_param(elem, "sha256", ea.sha256);
+                fc::json::extract_string_param(elem, "target_host_build", ea.target_host_build);
+                fc::json::extract_string_param(elem, "required_scope", ea.required_scope);
+                fc::json::extract_string_param(elem, "sync_policy", ea.sync_policy);
+                fc::json::extract_string_param(elem, "host_only_justification", ea.host_only_justification);
+                ea.asset_id = to_lower_ascii(trim_ascii(ea.asset_id));
+                ea.sha256 = to_lower_ascii(trim_ascii(ea.sha256));
+                ea.required_scope = to_lower_ascii(trim_ascii(ea.required_scope));
+                ea.sync_policy = to_lower_ascii(trim_ascii(ea.sync_policy));
+                out.external_assets.push_back(std::move(ea));
             }
         }
     }
@@ -511,8 +598,44 @@ bool extract_rule_claims_from_json(std::string_view rule_json, std::vector<Capab
 }
 
 ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, bool force_launch) {
+    SolveOptions opts{};
+    opts.force_launch = force_launch;
+    return solve_mod_graph(inputs, opts);
+}
+
+ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, const SolveOptions& options) {
     ResolutionResult res{};
+    const bool force_launch = options.force_launch;
+    const std::string active_host_build = trim_ascii(options.host_build).empty()
+        ? std::string(kDefaultHostBuild) : trim_ascii(options.host_build);
+    const std::string active_host_profile = to_lower_ascii(trim_ascii(options.host_profile).empty()
+        ? std::string(kDefaultHostProfile) : trim_ascii(options.host_profile));
+    const std::string active_runtime_profile = to_lower_ascii(trim_ascii(options.runtime_profile).empty()
+        ? std::string(kDefaultRuntimeProfile) : trim_ascii(options.runtime_profile));
+
     res.force_launched = force_launch;
+    res.runtime_profile = active_runtime_profile;
+
+    if (!is_valid_runtime_profile(active_runtime_profile)) {
+        res.diagnostics.push_back(Diagnostic{
+            Severity::Fatal,
+            "unsupported_runtime_profile",
+            "",
+            "",
+            "profile:" + active_runtime_profile,
+            "blocked",
+            "unsupported runtime profile: " + active_runtime_profile + " (allowed: standard, server)"
+        });
+        return res;
+    }
+
+    auto asset_required_for_profile = [&](const fc::assets::ExternalAssetDeclaration& ea) -> bool {
+        const std::string req = to_lower_ascii(trim_ascii(ea.required_scope));
+        if (req == "both") return true;
+        if (req == "server_only") return active_runtime_profile == "server";
+        if (req == "client_only") return active_runtime_profile == "standard";
+        return false; /* optional */
+    };
 
     std::vector<ModManifest> sorted_inputs;
     sorted_inputs.reserve(inputs.size());
@@ -534,7 +657,10 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, bool fo
     std::vector<ModManifest> unique_inputs;
     for (auto& m : sorted_inputs) {
         const std::string key = to_lower_ascii(m.id);
-        if (index_by_lower.count(key) > 0) continue;
+        if (index_by_lower.count(key) > 0) {
+            res.diagnostics.push_back({Severity::Fatal, "duplicate_mod_id", m.id, "", "", "blocked", "Duplicate mod ID: " + m.id});
+            return res;
+        }
         index_by_lower[key] = unique_inputs.size();
 
         ResolvedModState st{};
@@ -557,7 +683,7 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, bool fo
                     "outdated_mod",
                     m.id,
                     "",
-                    "schema:v3",
+                    "schema:v4",
                     "blocked",
                     m.id + ": " + audit_res.reason
                 });
@@ -574,11 +700,129 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, bool fo
                     m.id + ": " + audit_res.reason
                 });
             } else {
-                std::set<std::string> claim_set;
-                for (const auto& c : extract_claims(m)) {
-                    claim_set.insert(c.key);
+                /* Host build & profile compatibility check (Fatal; cannot be force-launched) */
+                bool host_ok = (trim_ascii(m.target_host_build) == active_host_build);
+                std::string host_err;
+                if (!host_ok) {
+                    host_err = "target_host_build=" + trim_ascii(m.target_host_build) +
+                               " does not match active host build " + active_host_build;
+                } else if (!trim_ascii(m.runtime_dll).empty() || !m.target_host_profiles.empty()) {
+                    bool prof_match = false;
+                    for (const auto& hp : m.target_host_profiles) {
+                        if (to_lower_ascii(trim_ascii(hp)) == active_host_profile) {
+                            prof_match = true;
+                            break;
+                        }
+                    }
+                    if (!prof_match) {
+                        host_ok = false;
+                        host_err = "target_host_profiles does not include active host profile " + active_host_profile;
+                    }
                 }
-                st.claimed_resources.assign(claim_set.begin(), claim_set.end());
+
+                if (!host_ok) {
+                    st.state = LifecycleState::IncompatibleHost;
+                    st.reason = host_err;
+                    res.diagnostics.push_back(Diagnostic{
+                        Severity::Fatal,
+                        "incompatible_host",
+                        m.id,
+                        "",
+                        "host:" + active_host_build + "/" + active_host_profile,
+                        "blocked",
+                        m.id + ": " + host_err
+                    });
+                } else {
+                    /* Filter runtime_profiles BEFORE resolving hard dependencies */
+                    bool supports_runtime_profile = false;
+                    for (const auto& rp : m.runtime_profiles) {
+                        if (to_lower_ascii(trim_ascii(rp)) == active_runtime_profile) {
+                            supports_runtime_profile = true;
+                            break;
+                        }
+                    }
+
+                    if (!supports_runtime_profile) {
+                        st.state = LifecycleState::ProfileSkipped;
+                        st.reason = "skipped under runtime profile \"" + active_runtime_profile + "\"";
+                        res.diagnostics.push_back(Diagnostic{
+                            Severity::Info,
+                            "profile_skipped",
+                            m.id,
+                            "",
+                            "profile:" + active_runtime_profile,
+                            "skipped_loading",
+                            m.id + " does not declare runtime_profiles containing \"" + active_runtime_profile + "\""
+                        });
+                    } else {
+                        /* Verify required external assets when enabled */
+                        bool asset_blocked = false;
+                        if (options.check_external_assets && !m.external_assets.empty()) {
+                            for (const auto& ea : m.external_assets) {
+                                if (!asset_required_for_profile(ea)) continue;
+                                if (trim_ascii(ea.target_host_build) != active_host_build) {
+                                    st.state = LifecycleState::IncompatibleHost;
+                                    st.reason = "external asset " + ea.asset_id + " targets host build " +
+                                                ea.target_host_build + " (active: " + active_host_build + ")";
+                                    res.diagnostics.push_back(Diagnostic{
+                                        Severity::Fatal,
+                                        "incompatible_host",
+                                        m.id,
+                                        "",
+                                        "asset:" + ea.asset_id,
+                                        "blocked",
+                                        m.id + ": " + st.reason
+                                    });
+                                    asset_blocked = true;
+                                    break;
+                                }
+                                const std::filesystem::path cache_root = !options.verification_cache_root.empty()
+                                    ? options.verification_cache_root
+                                    : (!options.moddata_root.empty()
+                                           ? (options.moddata_root / L"@fc" / L"asset-verification")
+                                           : std::filesystem::path{});
+                                fc::assets::VerifyAssetOptions verify{ea.size, active_host_build, false, cache_root};
+                                verify.lease = options.asset_lease;
+                                const auto vr = fc::assets::verify_installed_asset(
+                                    options.shared_assets_root, ea.asset_id, ea.sha256, verify);
+                                if (verify.lease && vr.status == fc::assets::AssetVerifyStatus::Ok) {
+                                    st.pinned_assets.emplace_back(ea.asset_id, vr.payload_path);
+                                }
+                                if (vr.status != fc::assets::AssetVerifyStatus::Ok) {
+                                    st.state = LifecycleState::AssetMissing;
+                                    st.reason = vr.error.empty() ? ("missing or invalid external asset: " + ea.asset_id) : vr.error;
+                                    res.diagnostics.push_back(Diagnostic{
+                                        Severity::Fatal,
+                                        vr.tampered ? "external_asset_tampered" : "external_asset_missing",
+                                        m.id,
+                                        "",
+                                        "asset:" + ea.asset_id,
+                                        "blocked",
+                                        m.id + ": " + st.reason
+                                    });
+                                    asset_blocked = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!asset_blocked && options.check_external_assets) {
+                            uint8_t digest[32]{};
+                            if (!fc::assets::compute_shared_assets_snapshot_hash(m.external_assets, st.has_shared_assets, digest, st.shared_assets_sha256)) {
+                                st.state = LifecycleState::AuditBlocked;
+                                st.reason = "Shared asset fingerprint failed";
+                                res.diagnostics.push_back({Severity::Fatal, "fingerprint_failed", m.id, "", "", "blocked", st.reason});
+                                asset_blocked = true;
+                            }
+                        }
+                        if (!asset_blocked) {
+                            std::set<std::string> claim_set;
+                            for (const auto& c : extract_claims(m)) {
+                                claim_set.insert(c.key);
+                            }
+                            st.claimed_resources.assign(claim_set.begin(), claim_set.end());
+                        }
+                    }
+                }
             }
         } else {
             if (audit_res.outdated || audit_res.audit_violation) {
@@ -710,6 +954,13 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, bool fo
                 }
 
                 const auto& dep_mod = unique_inputs[it->second];
+                if (mod.load_stage == "early" && dep_mod.load_stage != "early") {
+                    st.state = LifecycleState::ConflictBlocked;
+                    st.reason = "Early mod requires runtime provider: " + dep_id;
+                    res.diagnostics.push_back({Severity::Fatal, "dependency_stage_mismatch", mod.id, dep_id, "dep:" + dep_key, "blocked", st.reason});
+                    changed = true;
+                    break;
+                }
                 if (!matches_version_range(dep_mod.version, dep.version)) {
                     st.state = LifecycleState::ConflictBlocked;
                     st.reason = "dependency version mismatch: " + dep_mod.id + " " + dep_mod.version +
@@ -733,6 +984,25 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, bool fo
     std::vector<size_t> active_indices;
     for (size_t i = 0; i < unique_inputs.size(); ++i) {
         if (res.mods[i].state == LifecycleState::Active) active_indices.push_back(i);
+    }
+
+    // Process settings are physical requirements. Only resolved participants may claim them.
+    std::string slot_owner;
+    for (size_t idx : active_indices) {
+        const auto& mod = unique_inputs[idx];
+        if (mod.startup_settings.empty()) continue;
+        const auto& setting = mod.startup_settings.front(); // audited exact enum
+        const std::string slots = setting.substr(setting.find('=') + 1);
+        if (res.network_slots.empty()) {
+            res.network_slots = slots;
+            slot_owner = mod.id;
+        } else if (res.network_slots != slots) {
+            res.diagnostics.push_back(Diagnostic{
+                Severity::Fatal, "startup_setting_conflict", slot_owner, mod.id,
+                "startup:network_slots", "blocked",
+                slot_owner + " and " + mod.id + " require different network slot counts"
+            });
+        }
     }
 
     // Pass 3: Explicit conflicts
@@ -962,6 +1232,7 @@ ResolutionResult solve_mod_graph(const std::vector<ModManifest>& inputs, bool fo
 std::string format_diagnostics_json(const ResolutionResult& res, std::string_view stage_completed) {
     std::ostringstream oss;
     oss << "{\"stage_completed\":" << fc::json::quote(stage_completed)
+        << ",\"runtime_profile\":" << fc::json::quote(res.runtime_profile)
         << ",\"force_launched\":" << (res.force_launched ? "true" : "false")
         << ",\"has_fatal_errors\":" << (res.has_fatal_errors() ? "true" : "false")
         << ",\"has_semantic_conflicts\":" << (res.has_semantic_conflicts() ? "true" : "false")
@@ -979,6 +1250,8 @@ std::string format_diagnostics_json(const ResolutionResult& res, std::string_vie
             << ",\"package_sha256\":" << fc::json::quote(m.package_sha256)
             << ",\"has_gameplay_config\":" << (m.has_gameplay_config ? "true" : "false")
             << ",\"gameplay_config_sha256\":" << fc::json::quote(m.gameplay_config_sha256)
+            << ",\"has_shared_assets\":" << (m.has_shared_assets ? "true" : "false")
+            << ",\"shared_assets_sha256\":" << fc::json::quote(m.shared_assets_sha256)
             << ",\"yielded_to\":" << fc::json::quote(m.yielded_to)
             << ",\"reason\":" << fc::json::quote(m.reason)
             << ",\"claimed_resources\":[";

@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using FrostCompose.App.Services;
 using FrostCompose.ModUI.Contracts;
 
 namespace FrostCompose.App.Views;
@@ -18,7 +19,12 @@ public sealed class SchemaConfigProvider : IModConfigProvider
     private readonly Dictionary<string, Func<object?>> _getters = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Action<JsonElement?>> _setters = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, JsonElement?> _defaults = new(StringComparer.OrdinalIgnoreCase);
-    private string _configFilePath = "";
+    private ModConfigContext? _context;
+    private string _modDataRoot = ModStateService.DefaultModDataRoot;
+    private ulong _loadedRevision;
+    private string _loadedOverrideSha256 = "";
+    private Dictionary<string, JsonElement> _overrides = new();
+    private readonly Dictionary<string, object?> _initial = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly JsonSerializerOptions PrettyJson = new() { WriteIndented = true };
 
@@ -31,10 +37,23 @@ public sealed class SchemaConfigProvider : IModConfigProvider
 
     public FrameworkElement CreateView(ModConfigContext context)
     {
-        string rel = string.IsNullOrWhiteSpace(_manifest.ConfigFile) ? "config.json" : _manifest.ConfigFile;
-        _configFilePath = Path.Combine(context.ModDirectory, rel);
+        _context = context;
+        if (!string.IsNullOrWhiteSpace(context.ModDataDirectory))
+        {
+            string? parent = Path.GetDirectoryName(context.ModDataDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (!string.IsNullOrWhiteSpace(parent)) _modDataRoot = parent;
+        }
 
-        Dictionary<string, JsonElement> existing = LoadExistingValues(_configFilePath);
+        var loaded = ModStateService.LoadConfigState(context.ModDirectory, _modDataRoot, context.ModId, _manifest.ConfigFile);
+        if (!loaded.Ok)
+        {
+            _context = null;
+            return new TextBlock { Text = $"配置读取失败，已禁止覆盖：{loaded.Error}", TextWrapping = TextWrapping.Wrap };
+        }
+        _overrides = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(loaded.OverrideJson)!;
+        _loadedRevision = loaded.Revision;
+        _loadedOverrideSha256 = loaded.OverrideSha256;
+        Dictionary<string, JsonElement> existing = ParseObjectDict(loaded.EffectiveJson);
 
         var rootStack = new StackPanel { Margin = new Thickness(4, 2, 10, 8) };
         var sections = _manifest.ConfigSchema ?? [];
@@ -82,6 +101,7 @@ public sealed class SchemaConfigProvider : IModConfigProvider
 
                 JsonElement? current = existing.TryGetValue(field.Key, out var val) ? val : field.DefaultValue;
                 secPanel.Children.Add(BuildFieldRow(field, current));
+                if (_getters.TryGetValue(field.Key, out var get)) _initial[field.Key] = get();
             }
 
             card.Child = secPanel;
@@ -99,25 +119,57 @@ public sealed class SchemaConfigProvider : IModConfigProvider
 
     public async Task<ModConfigSaveResult> SaveAsync()
     {
+        if (_context is null)
+        {
+            return new ModConfigSaveResult(false, "配置上下文尚未初始化。");
+        }
+
         try
         {
-            var dict = new Dictionary<string, object?>(StringComparer.Ordinal);
-            foreach (var kv in _getters)
+            var dict = new Dictionary<string, JsonElement>(_overrides, StringComparer.Ordinal);
+            foreach (var (key, get) in _getters)
             {
-                dict[kv.Key] = kv.Value();
+                var value = get();
+                if (!Equals(value, _initial[key])) dict[key] = JsonSerializer.SerializeToElement(value);
+            }
+            string overrideJson = JsonSerializer.Serialize(dict, PrettyJson);
+            var outcome = await Task.Run(() => ModStateService.SaveConfigOverrideAtomic(
+                _modDataRoot, _context.ModId, overrideJson, _loadedRevision, _loadedOverrideSha256));
+
+            if (outcome.Status != ConfigSaveStatus.Ok)
+            {
+                return new ModConfigSaveResult(false, outcome.Error);
             }
 
-            string? dir = Path.GetDirectoryName(_configFilePath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            _loadedRevision = outcome.Revision;
+            _loadedOverrideSha256 = outcome.OverrideSha256;
 
-            string json = JsonSerializer.Serialize(dict, PrettyJson);
-            await File.WriteAllTextAsync(_configFilePath, json);
-            return new ModConfigSaveResult(true, $"已保存配置到 {Path.GetFileName(_configFilePath)}");
+            _overrides = dict;
+            foreach (var (key, get) in _getters) _initial[key] = get();
+            return new ModConfigSaveResult(true, $"已原子保存配置到外置状态目录 (版本 #{outcome.Revision})");
         }
         catch (Exception ex)
         {
             return new ModConfigSaveResult(false, $"保存失败: {ex.Message}");
         }
+    }
+
+    private static Dictionary<string, JsonElement> ParseObjectDict(string json)
+    {
+        var dict = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(json) ? "{}" : json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in doc.RootElement.EnumerateObject())
+                {
+                    dict[prop.Name] = prop.Value.Clone();
+                }
+            }
+        }
+        catch { }
+        return dict;
     }
 
     public void ResetDefaults()
@@ -265,25 +317,6 @@ public sealed class SchemaConfigProvider : IModConfigProvider
         {
             el.SetValue(prop, new SolidColorBrush(fallback));
         }
-    }
-
-    private static Dictionary<string, JsonElement> LoadExistingValues(string path)
-    {
-        var map = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
-        if (!File.Exists(path)) return map;
-        try
-        {
-            using var doc = JsonDocument.Parse(File.ReadAllText(path));
-            if (doc.RootElement.ValueKind == JsonValueKind.Object)
-            {
-                foreach (var prop in doc.RootElement.EnumerateObject())
-                {
-                    map[prop.Name] = prop.Value.Clone();
-                }
-            }
-        }
-        catch { /* fall back to defaults */ }
-        return map;
     }
 
     private static bool ReadBool(JsonElement? el, bool fallback)
