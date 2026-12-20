@@ -4,7 +4,7 @@ build/
 dist/
 dumps/
 logs/
-datapack/
+datapack/*
 datapacks-v3/
 datapacks-v3-dev/
 backups/
@@ -21,6 +21,7 @@ state/
 *.pdb
 *.fcmod
 *.fcdatapack
+!datapack/bf1-5161504-3.0.1.fcdatapack
 *.log
 *.tmp
 .vs/

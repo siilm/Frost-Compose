@@ -1163,6 +1163,27 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _isImportingMod, value);
     }
 
+    private string _modImportTitle = "正在安装模组";
+    public string ModImportTitle
+    {
+        get => _modImportTitle;
+        private set => SetProperty(ref _modImportTitle, value);
+    }
+
+    private double _modImportProgress;
+    public double ModImportProgress
+    {
+        get => _modImportProgress;
+        private set => SetProperty(ref _modImportProgress, value);
+    }
+
+    private bool _modImportIndeterminate = true;
+    public bool ModImportIndeterminate
+    {
+        get => _modImportIndeterminate;
+        private set => SetProperty(ref _modImportIndeterminate, value);
+    }
+
     private string _modImportStatus = "";
     public string ModImportStatus
     {
@@ -1179,6 +1200,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (prior.Status == EnabledSelectionStatus.Corrupt) { SetFeedback(prior.Error, "error"); return; }
 
         IsBusy = true;
+        ModImportTitle = "正在安装模组";
+        ModImportIndeterminate = true;
+        ModImportProgress = 0;
         IsImportingMod = true;
         int installedCount = 0;
         var newlyInstalledIds = new List<string>();
@@ -1239,33 +1263,86 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public async Task ImportExternalAssetFilesAsync(IEnumerable<string> paths)
     {
-        int imported = 0;
+        var list = paths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+        if (list.Count == 0 || IsBusy || IsImportingDatapack) return;
         if (!CanMaintainMods()) return;
+
+        IsBusy = true;
+        ModImportTitle = "正在导入外部资产";
+        ModImportIndeterminate = true;
+        ModImportProgress = 0;
+        IsImportingMod = true;
+        int imported = 0;
         string sharedRoot = ActiveSharedAssetsRoot;
-        foreach (string path in paths)
+        var dispatcher = Application.Current?.Dispatcher;
+        try
         {
-            var res = await Task.Run(() => ExternalAssetService.ImportArchive(path, sharedRoot,
-                verificationCacheRoot: VerificationCacheRoot, consumerModsDir: _modRegistry.ModsDirectory));
-            if (res.Ok && res.Manifest is not null)
+            for (int i = 0; i < list.Count; i++)
             {
-                imported++;
-                string note = res.AlreadyInstalled ? "（已存在可信版本，未原地覆盖）" : "";
-                AddLog("OK", $"已导入外部资产：{res.Manifest.AssetId} v{res.Manifest.Version} ({res.Manifest.Sha256[..12]}){note}");
+                string path = list[i];
+                string fileName = Path.GetFileName(path);
+                ModImportIndeterminate = true;
+                ModImportProgress = 0;
+                ModImportStatus = $"正在校验并导入资产（{i + 1}/{list.Count}）：{fileName}";
+                AddLog("INFO", ModImportStatus);
+
+                int idx = i;
+                int totalCount = list.Count;
+                var res = await Task.Run(() => ExternalAssetService.ImportArchive(
+                    path,
+                    sharedRoot,
+                    verificationCacheRoot: VerificationCacheRoot,
+                    consumerModsDir: _modRegistry.ModsDirectory,
+                    progressCallback: (readBytes, totalBytes) =>
+                    {
+                        if (totalBytes == 0) return;
+                        double pct = Math.Clamp(readBytes * 100.0 / totalBytes, 0.0, 100.0);
+                        string sizeText = totalBytes >= 1024UL * 1024UL * 1024UL
+                            ? $"{readBytes / (1024.0 * 1024.0 * 1024.0):0.00} / {totalBytes / (1024.0 * 1024.0 * 1024.0):0.00} GB"
+                            : $"{readBytes / (1024.0 * 1024.0):0.0} / {totalBytes / (1024.0 * 1024.0):0.0} MB";
+                        string status = $"正在导入资产（{idx + 1}/{totalCount}）：{fileName} · {pct:0}% ({sizeText})";
+                        void Apply()
+                        {
+                            ModImportIndeterminate = false;
+                            ModImportProgress = pct;
+                            ModImportStatus = status;
+                        }
+                        if (dispatcher is not null && !dispatcher.CheckAccess())
+                            dispatcher.BeginInvoke(Apply);
+                        else
+                            Apply();
+                    }));
+
+                if (res.Ok && res.Manifest is not null)
+                {
+                    imported++;
+                    string note = res.AlreadyInstalled ? "（已存在可信版本，未原地覆盖）" : "";
+                    AddLog("OK", $"已导入外部资产：{res.Manifest.AssetId} v{res.Manifest.Version} ({res.Manifest.Sha256[..12]}){note}");
+                }
+                else
+                {
+                    AddLog("ERR", $"导入外部资产失败 ({fileName}): {res.Error}");
+                }
+            }
+
+            if (imported > 0)
+            {
+                ModImportIndeterminate = true;
+                ModImportStatus = "正在刷新模组状态";
+                SetFeedback($"已导入 {imported} 个外部资产", "success");
+                await RefreshModCatalogInBackgroundAsync();
             }
             else
             {
-                AddLog("ERR", $"导入外部资产失败 ({Path.GetFileName(path)}): {res.Error}");
+                SetFeedback("外部资产导入失败，请查看日志详情", "error");
             }
         }
-
-        if (imported > 0)
+        finally
         {
-            SetFeedback($"已导入 {imported} 个独立外部资产", "success");
-            await RefreshModCatalogInBackgroundAsync();
-        }
-        else
-        {
-            SetFeedback("外部资产导入失败，请查看日志详情", "error");
+            IsImportingMod = false;
+            ModImportIndeterminate = true;
+            ModImportProgress = 0;
+            IsBusy = false;
         }
     }
 

@@ -31,22 +31,16 @@
                             <ContextMenu>
                                 <MenuItem Header="打开模组目录" Tag="open" Click="DataAction_Click"/>
                                 <MenuItem Header="备份模组数据" Tag="backup" Click="DataAction_Click"/>
+                                <Separator/>
+                                <MenuItem Header="校验 / 清理外部资产" Tag="verify_gc" Click="DataAction_Click"/>
                             </ContextMenu>
                         </Button.ContextMenu>
                     </Button>
-                    <Button Content="校验/清理资产"
-                            Style="{StaticResource SubtleButton}"
-                            Margin="0,0,6,0"
-                            Click="VerifyAndGcAssets_Click"/>
-                    <Button Content="导入资产"
-                            Style="{StaticResource SecondaryButton}"
-                            Margin="0,0,6,0"
-                            Click="ImportAsset_Click"/>
                     <Button Content="刷新"
                             Style="{StaticResource SecondaryButton}"
                             Margin="0,0,10,0"
                             Command="{Binding RefreshModsCommand}"/>
-                    <Button Content="安装模组"
+                    <Button Content="安装模组 / 资产"
                             Style="{StaticResource PrimaryButton}"
                             Click="InstallMod_Click"/>
                 </StackPanel>
@@ -124,7 +118,7 @@
                                Style="{StaticResource SectionTitleText}"
                                HorizontalAlignment="Center"
                                Margin="0,14,0,6"/>
-                    <TextBlock Text="点击右上角“安装模组”，或直接将 .fcmod 文件拖放到此处"
+                    <TextBlock Text="点击右上角“安装模组 / 资产”，或直接将 .fcmod / .fcasset 文件拖放到此处"
                                Style="{StaticResource SecondaryText}"
                                HorizontalAlignment="Center"/>
                 </StackPanel>
@@ -224,7 +218,7 @@
                            FontSize="34"
                            Foreground="{DynamicResource AccentBrush}"
                            HorizontalAlignment="Center"/>
-                <TextBlock Text="释放以安装 .fcmod 模组"
+                <TextBlock Text="释放以安装 .fcmod 模组或 .fcasset 资产包"
                            Style="{StaticResource HeroTitleText}"
                            FontSize="18"
                            HorizontalAlignment="Center"

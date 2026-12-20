@@ -255,6 +255,74 @@ bool extract_u64_param(std::string_view json, std::string_view key, uint64_t& ou
     return true;
 }
 
+bool parse_files_array_json(std::string_view raw_arr,
+                            std::vector<ExternalAssetFileEntry>& out_files,
+                            std::string& err) {
+    out_files.clear();
+    size_t i = 0;
+    fc::json::detail::skip_ws(raw_arr, i);
+    if (i >= raw_arr.size() || raw_arr[i++] != '[') {
+        err = "fcasset.json files must be a JSON array";
+        return false;
+    }
+    fc::json::detail::skip_ws(raw_arr, i);
+    while (i < raw_arr.size() && raw_arr[i] != ']') {
+        std::string obj_raw;
+        if (!fc::json::detail::skip_value(raw_arr, i, obj_raw) || obj_raw.empty() || obj_raw.front() != '{') {
+            err = "fcasset.json files entry must be a JSON object";
+            return false;
+        }
+        ExternalAssetFileEntry fe{};
+        if (!fc::json::extract_string_param(obj_raw, "file", fe.file) ||
+            !is_valid_asset_token(fe.file) ||
+            to_lower_ascii(fe.file) == "fcasset.json" ||
+            to_lower_ascii(fe.file) == "asset.json") {
+            err = "fcasset.json files entry has invalid file name";
+            return false;
+        }
+        if (!extract_u64_param(obj_raw, "size", fe.size) || fe.size == 0) {
+            err = "fcasset.json files entry requires positive size";
+            return false;
+        }
+        if (!fc::json::extract_string_param(obj_raw, "sha256", fe.sha256)) {
+            err = "fcasset.json files entry missing sha256";
+            return false;
+        }
+        fe.sha256 = to_lower_ascii(trim_ascii(fe.sha256));
+        if (!is_valid_sha256_hex(fe.sha256)) {
+            err = "fcasset.json files entry has invalid sha256";
+            return false;
+        }
+        out_files.push_back(std::move(fe));
+        if (out_files.size() > 15u) {
+            err = "fcasset.json files exceeds maximum 15 entries";
+            return false;
+        }
+        fc::json::detail::skip_ws(raw_arr, i);
+        if (i < raw_arr.size() && raw_arr[i] == ',') {
+            ++i;
+            fc::json::detail::skip_ws(raw_arr, i);
+        } else {
+            break;
+        }
+    }
+    if (i >= raw_arr.size() || raw_arr[i++] != ']') {
+        err = "unterminated fcasset.json files array";
+        return false;
+    }
+    fc::json::detail::skip_ws(raw_arr, i);
+    if (i != raw_arr.size()) {
+        err = "trailing tokens after fcasset.json files array";
+        return false;
+    }
+    return true;
+}
+
+std::vector<ExternalAssetFileEntry> effective_manifest_files(const ExternalAssetManifest& m) {
+    if (!m.files.empty()) return m.files;
+    return {ExternalAssetFileEntry{m.payload_file, m.size, m.sha256}};
+}
+
 bool parse_asset_manifest_json(std::string_view raw, ExternalAssetManifest& out, std::string& err) {
     out = ExternalAssetManifest{};
     double sv = 0.0;
@@ -303,6 +371,47 @@ bool parse_asset_manifest_json(std::string_view raw, ExternalAssetManifest& out,
         err = "fcasset.json requires 64-char lowercase hex sha256";
         return false;
     }
+
+    std::string files_raw;
+    if (fc::json::extract_raw_param(raw, "files", files_raw)) {
+        const std::string trimmed = trim_ascii(files_raw);
+        if (trimmed != "null") {
+            if (!parse_files_array_json(trimmed, out.files, err)) return false;
+            if (out.files.empty()) {
+                err = "fcasset.json files array must not be empty";
+                return false;
+            }
+            std::set<std::string> seen;
+            bool has_primary = false;
+            uint64_t total_sz = 0;
+            for (const auto& fe : out.files) {
+                const std::string low = to_lower_ascii(fe.file);
+                if (!seen.insert(low).second) {
+                    err = "fcasset.json files contains duplicate entry";
+                    return false;
+                }
+                if (fe.file == out.payload_file) has_primary = true;
+                if (fe.size > UINT64_MAX - total_sz) {
+                    err = "fcasset.json files total size overflow";
+                    return false;
+                }
+                total_sz += fe.size;
+            }
+            if (!has_primary) {
+                err = "fcasset.json payload_file must exist in files";
+                return false;
+            }
+            if (total_sz != out.size) {
+                err = "fcasset.json size must equal sum of files sizes";
+                return false;
+            }
+            const std::string expected_bundle_sha = compute_bundle_sha256(out.files);
+            if (expected_bundle_sha.empty() || expected_bundle_sha != out.sha256) {
+                err = "fcasset.json sha256 does not match canonical bundle digest";
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -314,7 +423,18 @@ std::string serialize_asset_manifest_json(const ExternalAssetManifest& m) {
        << ",\"target_host_build\":\"" << fc::json::escape(m.target_host_build) << "\""
        << ",\"payload_file\":\"" << fc::json::escape(m.payload_file) << "\""
        << ",\"size\":" << m.size
-       << ",\"sha256\":\"" << fc::json::escape(m.sha256) << "\"}\n";
+       << ",\"sha256\":\"" << fc::json::escape(m.sha256) << "\"";
+    if (!m.files.empty()) {
+        os << ",\"files\":[";
+        for (size_t i = 0; i < m.files.size(); ++i) {
+            if (i > 0) os << ",";
+            os << "{\"file\":\"" << fc::json::escape(m.files[i].file) << "\""
+               << ",\"size\":" << m.files[i].size
+               << ",\"sha256\":\"" << fc::json::escape(m.files[i].sha256) << "\"}";
+        }
+        os << "]";
+    }
+    os << "}\n";
     return os.str();
 }
 
@@ -383,13 +503,8 @@ FileIdentitySnapshot capture_file_identity(const fs::path& file_path) {
     return snap;
 }
 
-struct TrustRecord {
-    int         schema_version = 2;
-    std::string store_key;
-    std::string asset_id;
-    std::string version;
-    std::string target_host_build;
-    std::string payload_file;
+struct TrustFileRecord {
+    std::string file;
     uint64_t    size = 0;
     std::string sha256;
     uint64_t    volume_serial = 0;
@@ -397,17 +512,50 @@ struct TrustRecord {
     uint64_t    last_write_ft = 0;
     bool        usn_available = false;
     int64_t     usn = 0;
-    std::string record_sha256;
+};
+
+struct TrustRecord {
+    int                          schema_version = 2;
+    std::string                  store_key;
+    std::string                  asset_id;
+    std::string                  version;
+    std::string                  target_host_build;
+    std::string                  payload_file;
+    uint64_t                     size = 0;
+    std::string                  sha256;
+    uint64_t                     volume_serial = 0;
+    std::string                  file_id_hex;
+    uint64_t                     last_write_ft = 0;
+    bool                         usn_available = false;
+    int64_t                      usn = 0;
+    std::vector<TrustFileRecord> files; /* schema_version == 3 multi-file bundle trust */
+    std::string                  record_sha256;
 };
 
 std::string compute_trust_record_digest(const TrustRecord& r) {
     std::ostringstream os;
-    os << "fcasset-trust-v2|"
-       << r.store_key << '|'
-       << r.asset_id << '|' << r.version << '|' << r.target_host_build << '|'
-       << r.payload_file << '|' << r.size << '|' << r.sha256 << '|'
-       << r.volume_serial << '|' << r.file_id_hex << '|' << r.last_write_ft << '|'
-       << (r.usn_available ? 1 : 0) << '|' << r.usn;
+    if (r.schema_version == 3) {
+        os << "fcasset-trust-v3|"
+           << r.store_key << '|'
+           << r.asset_id << '|' << r.version << '|' << r.target_host_build << '|'
+           << r.payload_file << '|' << r.size << '|' << r.sha256;
+        std::vector<TrustFileRecord> sorted = r.files;
+        std::sort(sorted.begin(), sorted.end(), [](const TrustFileRecord& a, const TrustFileRecord& b) {
+            return a.file < b.file;
+        });
+        for (const auto& f : sorted) {
+            os << '|' << f.file << '|' << f.size << '|' << f.sha256 << '|'
+               << f.volume_serial << '|' << f.file_id_hex << '|' << f.last_write_ft << '|'
+               << (f.usn_available ? 1 : 0) << '|' << f.usn;
+        }
+    } else {
+        os << "fcasset-trust-v2|"
+           << r.store_key << '|'
+           << r.asset_id << '|' << r.version << '|' << r.target_host_build << '|'
+           << r.payload_file << '|' << r.size << '|' << r.sha256 << '|'
+           << r.volume_serial << '|' << r.file_id_hex << '|' << r.last_write_ft << '|'
+           << (r.usn_available ? 1 : 0) << '|' << r.usn;
+    }
     const std::string payload = os.str();
     uint8_t digest[32]{};
     std::string hex;
@@ -417,20 +565,37 @@ std::string compute_trust_record_digest(const TrustRecord& r) {
 
 std::string serialize_trust_record(const TrustRecord& r) {
     std::ostringstream os;
-    os << "{\"schema_version\":2"
+    os << "{\"schema_version\":" << r.schema_version
        << ",\"store_key\":\"" << fc::json::escape(r.store_key) << "\""
        << ",\"asset_id\":\"" << fc::json::escape(r.asset_id) << "\""
        << ",\"version\":\"" << fc::json::escape(r.version) << "\""
        << ",\"target_host_build\":\"" << fc::json::escape(r.target_host_build) << "\""
        << ",\"payload_file\":\"" << fc::json::escape(r.payload_file) << "\""
        << ",\"size\":" << r.size
-       << ",\"sha256\":\"" << fc::json::escape(r.sha256) << "\""
-       << ",\"volume_serial\":\"" << r.volume_serial << "\""
-       << ",\"file_id_hex\":\"" << fc::json::escape(r.file_id_hex) << "\""
-       << ",\"last_write_ft\":\"" << r.last_write_ft << "\""
-       << ",\"usn_available\":" << (r.usn_available ? "true" : "false")
-       << ",\"usn\":\"" << r.usn << "\""
-       << ",\"record_sha256\":\"" << fc::json::escape(r.record_sha256) << "\"}\n";
+       << ",\"sha256\":\"" << fc::json::escape(r.sha256) << "\"";
+    if (r.schema_version == 3) {
+        os << ",\"files\":[";
+        for (size_t i = 0; i < r.files.size(); ++i) {
+            if (i > 0) os << ",";
+            const auto& f = r.files[i];
+            os << "{\"file\":\"" << fc::json::escape(f.file) << "\""
+               << ",\"size\":" << f.size
+               << ",\"sha256\":\"" << fc::json::escape(f.sha256) << "\""
+               << ",\"volume_serial\":\"" << f.volume_serial << "\""
+               << ",\"file_id_hex\":\"" << fc::json::escape(f.file_id_hex) << "\""
+               << ",\"last_write_ft\":\"" << f.last_write_ft << "\""
+               << ",\"usn_available\":" << (f.usn_available ? "true" : "false")
+               << ",\"usn\":\"" << f.usn << "\"}";
+        }
+        os << "]";
+    } else {
+        os << ",\"volume_serial\":\"" << r.volume_serial << "\""
+           << ",\"file_id_hex\":\"" << fc::json::escape(r.file_id_hex) << "\""
+           << ",\"last_write_ft\":\"" << r.last_write_ft << "\""
+           << ",\"usn_available\":" << (r.usn_available ? "true" : "false")
+           << ",\"usn\":\"" << r.usn << "\"";
+    }
+    os << ",\"record_sha256\":\"" << fc::json::escape(r.record_sha256) << "\"}\n";
     return os.str();
 }
 
@@ -459,6 +624,7 @@ bool parse_i64_str(std::string_view s, int64_t& out) {
 }
 
 bool read_trust_record(const fs::path& trust_path, TrustRecord& out) {
+    out = TrustRecord{};
     if (trust_path.empty() || has_reparse_point(trust_path)) return false;
     std::ifstream ifs(trust_path, std::ios::binary);
     if (!ifs.is_open()) return false;
@@ -468,8 +634,10 @@ bool read_trust_record(const fs::path& trust_path, TrustRecord& out) {
     if (raw.empty() || raw.size() > 64u * 1024u) return false;
 
     double sv = 0.0;
-    if (!fc::json::extract_double_param(raw, "schema_version", sv) || static_cast<int>(sv) != 2) return false;
-    out.schema_version = 2;
+    if (!fc::json::extract_double_param(raw, "schema_version", sv)) return false;
+    const int schema = static_cast<int>(sv);
+    if (schema != 2 && schema != 3) return false;
+    out.schema_version = schema;
     if (!fc::json::extract_string_param(raw, "store_key", out.store_key) || out.store_key.empty()) return false;
     if (!fc::json::extract_string_param(raw, "asset_id", out.asset_id)) return false;
     if (!fc::json::extract_string_param(raw, "version", out.version)) return false;
@@ -477,18 +645,54 @@ bool read_trust_record(const fs::path& trust_path, TrustRecord& out) {
     if (!fc::json::extract_string_param(raw, "payload_file", out.payload_file)) return false;
     if (!extract_u64_param(raw, "size", out.size)) return false;
     if (!fc::json::extract_string_param(raw, "sha256", out.sha256)) return false;
-
-    std::string vs_s, lw_s, usn_s;
-    if (!fc::json::extract_string_param(raw, "volume_serial", vs_s) || !parse_u64_str(vs_s, out.volume_serial)) return false;
-    if (!fc::json::extract_string_param(raw, "file_id_hex", out.file_id_hex)) return false;
-    if (!fc::json::extract_string_param(raw, "last_write_ft", lw_s) || !parse_u64_str(lw_s, out.last_write_ft)) return false;
-    if (!fc::json::extract_bool_param(raw, "usn_available", out.usn_available)) return false;
-    if (!fc::json::extract_string_param(raw, "usn", usn_s) || !parse_i64_str(usn_s, out.usn)) return false;
     if (!fc::json::extract_string_param(raw, "record_sha256", out.record_sha256)) return false;
+
+    if (schema == 2) {
+        std::string vs_s, lw_s, usn_s;
+        if (!fc::json::extract_string_param(raw, "volume_serial", vs_s) || !parse_u64_str(vs_s, out.volume_serial)) return false;
+        if (!fc::json::extract_string_param(raw, "file_id_hex", out.file_id_hex)) return false;
+        if (!fc::json::extract_string_param(raw, "last_write_ft", lw_s) || !parse_u64_str(lw_s, out.last_write_ft)) return false;
+        if (!fc::json::extract_bool_param(raw, "usn_available", out.usn_available)) return false;
+        if (!fc::json::extract_string_param(raw, "usn", usn_s) || !parse_i64_str(usn_s, out.usn)) return false;
+    } else {
+        std::string arr_raw;
+        if (!fc::json::extract_raw_param(raw, "files", arr_raw)) return false;
+        size_t i = 0;
+        fc::json::detail::skip_ws(arr_raw, i);
+        if (i >= arr_raw.size() || arr_raw[i++] != '[') return false;
+        fc::json::detail::skip_ws(arr_raw, i);
+        while (i < arr_raw.size() && arr_raw[i] != ']') {
+            std::string obj;
+            if (!fc::json::detail::skip_value(arr_raw, i, obj) || obj.empty() || obj.front() != '{') return false;
+            TrustFileRecord tf{};
+            std::string vs_s, lw_s, usn_s;
+            if (!fc::json::extract_string_param(obj, "file", tf.file) || tf.file.empty()) return false;
+            if (!extract_u64_param(obj, "size", tf.size) || tf.size == 0) return false;
+            if (!fc::json::extract_string_param(obj, "sha256", tf.sha256)) return false;
+            if (!fc::json::extract_string_param(obj, "volume_serial", vs_s) || !parse_u64_str(vs_s, tf.volume_serial)) return false;
+            if (!fc::json::extract_string_param(obj, "file_id_hex", tf.file_id_hex)) return false;
+            if (!fc::json::extract_string_param(obj, "last_write_ft", lw_s) || !parse_u64_str(lw_s, tf.last_write_ft)) return false;
+            if (!fc::json::extract_bool_param(obj, "usn_available", tf.usn_available)) return false;
+            if (!fc::json::extract_string_param(obj, "usn", usn_s) || !parse_i64_str(usn_s, tf.usn)) return false;
+            tf.sha256 = to_lower_ascii(tf.sha256);
+            tf.file_id_hex = to_lower_ascii(tf.file_id_hex);
+            out.files.push_back(std::move(tf));
+            if (out.files.size() > 15u) return false;
+            fc::json::detail::skip_ws(arr_raw, i);
+            if (i < arr_raw.size() && arr_raw[i] == ',') {
+                ++i;
+                fc::json::detail::skip_ws(arr_raw, i);
+            } else {
+                break;
+            }
+        }
+        if (i >= arr_raw.size() || arr_raw[i++] != ']' || out.files.empty()) return false;
+    }
 
     out.store_key = to_lower_ascii(out.store_key);
     out.asset_id = to_lower_ascii(out.asset_id);
     out.sha256 = to_lower_ascii(out.sha256);
+    out.file_id_hex = to_lower_ascii(out.file_id_hex);
     out.record_sha256 = to_lower_ascii(out.record_sha256);
     return out.record_sha256 == compute_trust_record_digest(out);
 }
@@ -557,10 +761,6 @@ bool write_trust_record_out_of_tree(const fs::path&              cache_root,
                                     const fs::path&              ver_dir,
                                     const ExternalAssetManifest& manifest) {
     if (fc::paths_overlap(cache_root, shared_assets_root)) return false;
-    const fs::path payload_path = ver_dir / utf8_to_wide(manifest.payload_file);
-    const FileIdentitySnapshot id = capture_file_identity(payload_path);
-    if (!id.ok || id.file_size != manifest.size) return false;
-
     const std::string store_key = compute_store_identity_key(shared_assets_root);
     fs::path cache_parent;
     if (!ensure_cache_parent_no_reparse(cache_root, store_key, manifest.asset_id, cache_parent)) {
@@ -568,7 +768,6 @@ bool write_trust_record_out_of_tree(const fs::path&              cache_root,
     }
 
     TrustRecord tr{};
-    tr.schema_version = 2;
     tr.store_key = store_key;
     tr.asset_id = manifest.asset_id;
     tr.version = manifest.version;
@@ -576,11 +775,36 @@ bool write_trust_record_out_of_tree(const fs::path&              cache_root,
     tr.payload_file = manifest.payload_file;
     tr.size = manifest.size;
     tr.sha256 = manifest.sha256;
-    tr.volume_serial = id.volume_serial;
-    tr.file_id_hex = id.file_id_hex;
-    tr.last_write_ft = id.last_write_ft;
-    tr.usn_available = id.usn_available;
-    tr.usn = id.usn;
+
+    if (manifest.files.empty()) {
+        const fs::path payload_path = ver_dir / utf8_to_wide(manifest.payload_file);
+        const FileIdentitySnapshot id = capture_file_identity(payload_path);
+        if (!id.ok || id.file_size != manifest.size) return false;
+        tr.schema_version = 2;
+        tr.volume_serial = id.volume_serial;
+        tr.file_id_hex = id.file_id_hex;
+        tr.last_write_ft = id.last_write_ft;
+        tr.usn_available = id.usn_available;
+        tr.usn = id.usn;
+    } else {
+        tr.schema_version = 3;
+        tr.files.reserve(manifest.files.size());
+        for (const auto& fe : manifest.files) {
+            const fs::path fp = ver_dir / utf8_to_wide(fe.file);
+            const FileIdentitySnapshot id = capture_file_identity(fp);
+            if (!id.ok || id.file_size != fe.size) return false;
+            TrustFileRecord tf{};
+            tf.file = fe.file;
+            tf.size = fe.size;
+            tf.sha256 = fe.sha256;
+            tf.volume_serial = id.volume_serial;
+            tf.file_id_hex = id.file_id_hex;
+            tf.last_write_ft = id.last_write_ft;
+            tf.usn_available = id.usn_available;
+            tf.usn = id.usn;
+            tr.files.push_back(std::move(tf));
+        }
+    }
     tr.record_sha256 = compute_trust_record_digest(tr);
     return write_small_file_atomic(cache_parent / utf8_to_wide(manifest.sha256 + ".json"),
                                    serialize_trust_record(tr));
@@ -1016,6 +1240,30 @@ bool is_valid_sync_policy(std::string_view policy) {
     return p == "shared" || p == "host_only" || p == "local_only";
 }
 
+std::string compute_bundle_sha256(const std::vector<ExternalAssetFileEntry>& files) {
+    if (files.empty()) return {};
+    std::vector<ExternalAssetFileEntry> sorted = files;
+    for (auto& f : sorted) {
+        f.sha256 = to_lower_ascii(trim_ascii(f.sha256));
+        if (!is_valid_asset_token(f.file) || f.size == 0 || !is_valid_sha256_hex(f.sha256)) return {};
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const ExternalAssetFileEntry& a, const ExternalAssetFileEntry& b) {
+        return a.file < b.file;
+    });
+    std::ostringstream os;
+    os << "fcasset-bundle-v1\n";
+    for (const auto& f : sorted) {
+        os << f.file << '|' << f.size << '|' << f.sha256 << '\n';
+    }
+    const std::string payload = os.str();
+    uint8_t digest[32]{};
+    std::string hex;
+    if (!fc::audit::sha256_buffer(reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), digest, hex)) {
+        return {};
+    }
+    return hex;
+}
+
 AssetStoreReadLease::~AssetStoreReadLease() {
     release();
 }
@@ -1108,11 +1356,24 @@ bool AssetStoreReadLease::acquire(const fs::path& shared_assets_root, std::strin
 bool AssetStoreReadLease::pin_asset_files(const fs::path& installed_dir,
                                           const fs::path& payload_path,
                                           std::string&    out_error) {
+    return pin_asset_files(installed_dir, std::vector<fs::path>{payload_path}, out_error);
+}
+
+bool AssetStoreReadLease::pin_asset_files(const fs::path&              installed_dir,
+                                          const std::vector<fs::path>& payload_paths,
+                                          std::string&                 out_error) {
     out_error.clear();
     if (!active_) {
         out_error = "Asset store read lease is not active";
         return false;
     }
+    const size_t initial_pinned = pinned_handles_.size();
+    auto rollback = [&]() {
+        while (pinned_handles_.size() > initial_pinned) {
+            CloseHandle(static_cast<HANDLE>(pinned_handles_.back()));
+            pinned_handles_.pop_back();
+        }
+    };
     auto pin_one = [&](const fs::path& p) -> bool {
         if (p.empty() || has_reparse_point(p)) {
             out_error = "Cannot pin missing or linked external asset file";
@@ -1128,11 +1389,15 @@ bool AssetStoreReadLease::pin_asset_files(const fs::path& installed_dir,
         pinned_handles_.push_back(h);
         return true;
     };
-    if (!pin_one(installed_dir / L"asset.json")) return false;
-    if (!pin_one(payload_path)) {
-        CloseHandle(pinned_handles_.back());
-        pinned_handles_.pop_back();
+    if (!pin_one(installed_dir / L"asset.json")) {
+        rollback();
         return false;
+    }
+    for (const auto& pp : payload_paths) {
+        if (!pin_one(pp)) {
+            rollback();
+            return false;
+        }
     }
     return true;
 }
@@ -1234,16 +1499,19 @@ ImportAssetResult import_fcasset_archive(const fs::path&           archive_path,
     if (!parse_zip64_store_entries(hArc.get(), static_cast<uint64_t>(arc_sz.QuadPart), entries, res.error)) {
         return res;
     }
-    if (entries.size() != 2u) {
-        res.error = ".fcasset archive must contain exactly fcasset.json and one declared payload file";
+    if (entries.size() < 2u || entries.size() > 16u) {
+        res.error = ".fcasset archive must contain fcasset.json and 1..15 declared payload files";
         return res;
     }
 
     const ZipEntryInfo* manifest_entry = nullptr;
     for (const auto& e : entries) {
         if (to_lower_ascii(e.name) == "fcasset.json") {
+            if (manifest_entry) {
+                res.error = "duplicate fcasset.json in archive";
+                return res;
+            }
             manifest_entry = &e;
-            break;
         }
     }
     if (!manifest_entry || manifest_entry->uncompressed_size == 0 ||
@@ -1284,20 +1552,31 @@ ImportAssetResult import_fcasset_archive(const fs::path&           archive_path,
         return res;
     }
 
-    const ZipEntryInfo* payload_entry = nullptr;
-    for (const auto& e : entries) {
-        if (&e == manifest_entry) continue;
-        if (e.name == manifest.payload_file) {
-            payload_entry = &e;
+    const auto declared_files = effective_manifest_files(manifest);
+    if (entries.size() != 1u + declared_files.size()) {
+        res.error = ".fcasset archive entry count does not match declared files";
+        return res;
+    }
+    std::vector<const ZipEntryInfo*> payload_entries;
+    payload_entries.reserve(declared_files.size());
+    for (const auto& df : declared_files) {
+        const ZipEntryInfo* matched = nullptr;
+        for (const auto& e : entries) {
+            if (&e == manifest_entry) continue;
+            if (e.name == df.file) {
+                matched = &e;
+                break;
+            }
         }
-    }
-    if (!payload_entry) {
-        res.error = "declared payload_file not found in .fcasset archive";
-        return res;
-    }
-    if (payload_entry->uncompressed_size != manifest.size) {
-        res.error = "archive payload size disagrees with fcasset.json size";
-        return res;
+        if (!matched) {
+            res.error = "declared payload file not found in .fcasset archive: " + df.file;
+            return res;
+        }
+        if (matched->uncompressed_size != df.size) {
+            res.error = "archive payload size disagrees with fcasset.json size for " + df.file;
+            return res;
+        }
+        payload_entries.push_back(matched);
     }
 
     std::error_code ec;
@@ -1361,68 +1640,72 @@ ImportAssetResult import_fcasset_archive(const fs::path&           archive_path,
         fs::remove_all(stage_dir, cec);
     };
 
-    const fs::path staged_payload = stage_dir / utf8_to_wide(manifest.payload_file);
-    WinHandle hOut(CreateFileW(staged_payload.c_str(), GENERIC_WRITE, 0, nullptr,
-                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
-    if (!hOut.valid()) {
-        cleanup_stage();
-        res.error = "failed creating staged payload file";
-        return res;
-    }
-
-    StreamSha256 hasher;
-    if (!hasher.init() || !seek_abs(hArc.get(), payload_entry->data_offset)) {
-        hOut.reset();
-        cleanup_stage();
-        res.error = "failed initializing streaming payload verifier";
-        return res;
-    }
-
     std::vector<uint8_t> buf(kStreamChunkBytes);
-    uint64_t remaining = manifest.size;
-    while (remaining > 0) {
-        const DWORD chunk = static_cast<DWORD>((std::min)(remaining, static_cast<uint64_t>(buf.size())));
-        if (!read_exact_win(hArc.get(), buf.data(), chunk)) {
-            hOut.reset();
+    for (size_t fi = 0; fi < declared_files.size(); ++fi) {
+        const auto& df = declared_files[fi];
+        const ZipEntryInfo* pe = payload_entries[fi];
+        const fs::path staged_payload = stage_dir / utf8_to_wide(df.file);
+        WinHandle hOut(CreateFileW(staged_payload.c_str(), GENERIC_WRITE, 0, nullptr,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!hOut.valid()) {
             cleanup_stage();
-            res.error = "streaming read failed during .fcasset import";
+            res.error = "failed creating staged payload file: " + df.file;
             return res;
         }
-        res.payload_bytes_read += chunk;
-        if (opts.abort_after_bytes > 0 && res.payload_bytes_read >= opts.abort_after_bytes) {
-            /* Simulated slow-disk / power-loss interruption: leave staging dir behind for recovery test */
-            hOut.reset();
-            res.error = "import interrupted before completion";
-            return res;
-        }
-        if (!hasher.update(buf.data(), chunk) || !write_exact_win(hOut.get(), buf.data(), chunk)) {
-            hOut.reset();
-            cleanup_stage();
-            res.error = "streaming write/hash failed during .fcasset import";
-            return res;
-        }
-        remaining -= chunk;
-    }
 
-    if (!FlushFileBuffers(hOut.get())) {
+        StreamSha256 hasher;
+        if (!hasher.init() || !seek_abs(hArc.get(), pe->data_offset)) {
+            hOut.reset();
+            cleanup_stage();
+            res.error = "failed initializing streaming payload verifier";
+            return res;
+        }
+
+        uint64_t remaining = df.size;
+        while (remaining > 0) {
+            const DWORD chunk = static_cast<DWORD>((std::min)(remaining, static_cast<uint64_t>(buf.size())));
+            if (!read_exact_win(hArc.get(), buf.data(), chunk)) {
+                hOut.reset();
+                cleanup_stage();
+                res.error = "streaming read failed during .fcasset import";
+                return res;
+            }
+            res.payload_bytes_read += chunk;
+            if (opts.abort_after_bytes > 0 && res.payload_bytes_read >= opts.abort_after_bytes) {
+                /* Simulated slow-disk / power-loss interruption: leave staging dir behind for recovery test */
+                hOut.reset();
+                res.error = "import interrupted before completion";
+                return res;
+            }
+            if (!hasher.update(buf.data(), chunk) || !write_exact_win(hOut.get(), buf.data(), chunk)) {
+                hOut.reset();
+                cleanup_stage();
+                res.error = "streaming write/hash failed during .fcasset import";
+                return res;
+            }
+            remaining -= chunk;
+        }
+
+        if (!FlushFileBuffers(hOut.get())) {
+            hOut.reset();
+            cleanup_stage();
+            res.error = "failed flushing staged payload";
+            return res;
+        }
         hOut.reset();
-        cleanup_stage();
-        res.error = "failed flushing staged payload";
-        return res;
-    }
-    hOut.reset();
 
-    uint8_t digest[32]{};
-    std::string actual_hex;
-    if (!hasher.finish(digest, actual_hex)) {
-        cleanup_stage();
-        res.error = "SHA-256 finalization failed";
-        return res;
-    }
-    if (actual_hex != manifest.sha256) {
-        cleanup_stage();
-        res.error = "payload SHA-256 mismatch (expected " + manifest.sha256 + ", actual " + actual_hex + ")";
-        return res;
+        uint8_t digest[32]{};
+        std::string actual_hex;
+        if (!hasher.finish(digest, actual_hex)) {
+            cleanup_stage();
+            res.error = "SHA-256 finalization failed";
+            return res;
+        }
+        if (actual_hex != df.sha256) {
+            cleanup_stage();
+            res.error = "payload SHA-256 mismatch for " + df.file + " (expected " + df.sha256 + ", actual " + actual_hex + ")";
+            return res;
+        }
     }
 
     if (!write_small_file_atomic(stage_dir / L"asset.json", serialize_asset_manifest_json(manifest))) {
@@ -1532,16 +1815,23 @@ VerifyAssetResult verify_installed_asset(const fs::path&           shared_assets
         return res;
     }
 
-    const fs::path payload_path = ver_dir / utf8_to_wide(manifest.payload_file);
-    if (has_reparse_point(payload_path) || !fs::is_regular_file(payload_path, ec)) {
-        res.status = AssetVerifyStatus::Missing;
-        res.error = "payload file missing inside installed external asset";
-        return res;
+    const auto declared_files = effective_manifest_files(manifest);
+    std::vector<fs::path> file_paths;
+    file_paths.reserve(declared_files.size());
+    for (const auto& df : declared_files) {
+        const fs::path fp = ver_dir / utf8_to_wide(df.file);
+        if (has_reparse_point(fp) || !fs::is_regular_file(fp, ec)) {
+            res.status = AssetVerifyStatus::Missing;
+            res.error = "payload file missing inside installed external asset: " + df.file;
+            return res;
+        }
+        file_paths.push_back(fp);
     }
+    const fs::path payload_path = ver_dir / utf8_to_wide(manifest.payload_file);
 
-    // Pin before trusting identity or streaming bytes. Verify the metadata still describes the pinned pair.
+    // Pin before trusting identity or streaming bytes. Verify the metadata still describes the pinned set.
     if (opts.lease) {
-        if (!opts.lease->pin_asset_files(ver_dir, payload_path, res.error)) {
+        if (!opts.lease->pin_asset_files(ver_dir, file_paths, res.error)) {
             res.status = AssetVerifyStatus::IoError;
             return res;
         }
@@ -1563,47 +1853,81 @@ VerifyAssetResult verify_installed_asset(const fs::path&           shared_assets
     /* Fast path: reuse verified out-of-tree trust record ONLY when store_key + FileId + Size + LastWriteTime + NTFS USN all match. */
     if (!opts.force_rehash && !opts.disable_usn_fast_path && !trust_path.empty()) {
         TrustRecord tr{};
-        const FileIdentitySnapshot cur = capture_file_identity(payload_path);
-        if (cur.ok && cur.usn_available &&
-            read_trust_record(trust_path, tr) &&
+        if (read_trust_record(trust_path, tr) &&
             tr.store_key == store_key &&
             tr.asset_id == manifest.asset_id &&
             tr.version == manifest.version &&
             tr.target_host_build == manifest.target_host_build &&
             tr.payload_file == manifest.payload_file &&
             tr.size == manifest.size &&
-            tr.sha256 == manifest.sha256 &&
-            tr.usn_available &&
-            tr.volume_serial == cur.volume_serial &&
-            tr.file_id_hex == cur.file_id_hex &&
-            tr.size == cur.file_size &&
-            tr.last_write_ft == cur.last_write_ft &&
-            tr.usn == cur.usn) {
-            res.status = AssetVerifyStatus::Ok;
-            res.reused_trust_record = true;
-            res.payload_bytes_read = 0;
-            return res;
+            tr.sha256 == manifest.sha256) {
+            if (manifest.files.empty() && tr.schema_version == 2) {
+                const FileIdentitySnapshot cur = capture_file_identity(payload_path);
+                if (cur.ok && cur.usn_available && tr.usn_available &&
+                    tr.volume_serial == cur.volume_serial &&
+                    tr.file_id_hex == cur.file_id_hex &&
+                    tr.size == cur.file_size &&
+                    tr.last_write_ft == cur.last_write_ft &&
+                    tr.usn == cur.usn) {
+                    res.status = AssetVerifyStatus::Ok;
+                    res.reused_trust_record = true;
+                    res.payload_bytes_read = 0;
+                    return res;
+                }
+            } else if (!manifest.files.empty() && tr.schema_version == 3 && tr.files.size() == manifest.files.size()) {
+                bool all_match = true;
+                for (size_t i = 0; i < manifest.files.size(); ++i) {
+                    const auto& df = manifest.files[i];
+                    const TrustFileRecord* match = nullptr;
+                    for (const auto& tf : tr.files) {
+                        if (tf.file == df.file) { match = &tf; break; }
+                    }
+                    const FileIdentitySnapshot cur = capture_file_identity(file_paths[i]);
+                    if (!match || !cur.ok || !cur.usn_available || !match->usn_available ||
+                        match->size != df.size || match->sha256 != df.sha256 ||
+                        match->volume_serial != cur.volume_serial ||
+                        match->file_id_hex != cur.file_id_hex ||
+                        match->size != cur.file_size ||
+                        match->last_write_ft != cur.last_write_ft ||
+                        match->usn != cur.usn) {
+                        all_match = false;
+                        break;
+                    }
+                }
+                if (all_match) {
+                    res.status = AssetVerifyStatus::Ok;
+                    res.reused_trust_record = true;
+                    res.payload_bytes_read = 0;
+                    return res;
+                }
+            }
         }
     }
 
     /* Trust record missing, untrusted, non-USN volume, moved store, or file identity/USN changed -> full streaming rehash. */
-    uint64_t actual_size = 0;
-    std::string actual_sha;
-    uint64_t bytes_read = 0;
-    if (!hash_file_streaming(payload_path, actual_size, actual_sha, bytes_read)) {
-        res.status = AssetVerifyStatus::IoError;
-        res.error = "failed streaming re-verification of external asset payload";
-        return res;
+    uint64_t total_bytes_read = 0;
+    for (size_t i = 0; i < declared_files.size(); ++i) {
+        const auto& df = declared_files[i];
+        uint64_t actual_size = 0;
+        std::string actual_sha;
+        uint64_t bytes_read = 0;
+        if (!hash_file_streaming(file_paths[i], actual_size, actual_sha, bytes_read)) {
+            res.status = AssetVerifyStatus::IoError;
+            res.error = "failed streaming re-verification of external asset payload: " + df.file;
+            return res;
+        }
+        total_bytes_read += bytes_read;
+        if (actual_size != df.size || actual_sha != df.sha256) {
+            res.rehashed = true;
+            res.payload_bytes_read = total_bytes_read;
+            res.status = AssetVerifyStatus::IntegrityFailed;
+            res.tampered = true;
+            res.error = "external asset payload tampered or corrupted (sha256 mismatch): " + df.file;
+            return res;
+        }
     }
     res.rehashed = true;
-    res.payload_bytes_read = bytes_read;
-
-    if (actual_size != manifest.size || actual_sha != manifest.sha256) {
-        res.status = AssetVerifyStatus::IntegrityFailed;
-        res.tampered = true;
-        res.error = "external asset payload tampered or corrupted (sha256 mismatch)";
-        return res;
-    }
+    res.payload_bytes_read = total_bytes_read;
 
     /* Rehash succeeded; refresh out-of-tree trust record if cache is writable. Never fails verification if unwritable. */
     if (!opts.disable_usn_fast_path) {
@@ -2121,6 +2445,228 @@ bool create_fcasset_archive(const fs::path&              payload_source_path,
         out_error = "failed writing EOCD";
         return false;
     }
+    return true;
+}
+
+bool create_fcasset_bundle_archive(const std::vector<std::pair<std::string, fs::path>>& sources,
+                                   const ExternalAssetManifest&                         manifest_in,
+                                   const fs::path&                                      out_archive_path,
+                                   ExternalAssetManifest*                               out_manifest,
+                                   std::string&                                         out_error) {
+    if (sources.empty() || sources.size() > 15u) {
+        out_error = "bundle requires 1..15 source files";
+        return false;
+    }
+    ExternalAssetManifest manifest = manifest_in;
+    manifest.schema_version = 1;
+    manifest.format = "fcasset";
+    manifest.asset_id = to_lower_ascii(trim_ascii(manifest.asset_id));
+    manifest.files.clear();
+
+    struct PrepFile {
+        std::string name;
+        fs::path    path;
+        uint64_t    size = 0;
+        uint32_t    crc = 0;
+        std::string sha256;
+    };
+    std::vector<PrepFile> prep;
+    prep.reserve(sources.size());
+    std::vector<uint8_t> buf(kStreamChunkBytes);
+    uint64_t total_size = 0;
+    std::set<std::string> seen;
+
+    for (const auto& [name, src_path] : sources) {
+        if (!is_valid_asset_token(name) || to_lower_ascii(name) == "fcasset.json" ||
+            to_lower_ascii(name) == "asset.json" || !seen.insert(to_lower_ascii(name)).second) {
+            out_error = "invalid or duplicate bundle entry name: " + name;
+            return false;
+        }
+        WinHandle hIn(CreateFileW(src_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+        if (!hIn.valid()) {
+            out_error = "failed to open bundle source: " + name;
+            return false;
+        }
+        LARGE_INTEGER fsz{};
+        if (!GetFileSizeEx(hIn.get(), &fsz) || fsz.QuadPart <= 0) {
+            out_error = "invalid bundle source size: " + name;
+            return false;
+        }
+        const uint64_t fsize = static_cast<uint64_t>(fsz.QuadPart);
+        StreamSha256 hasher;
+        if (!hasher.init()) { out_error = "failed to init SHA256"; return false; }
+        uint32_t crc = 0;
+        uint64_t rem = fsize;
+        while (rem > 0) {
+            const DWORD chunk = static_cast<DWORD>((std::min)(rem, static_cast<uint64_t>(buf.size())));
+            if (!read_exact_win(hIn.get(), buf.data(), chunk) || !hasher.update(buf.data(), chunk)) {
+                out_error = "failed reading/hashing bundle source: " + name;
+                return false;
+            }
+            crc = crc32_update(crc, buf.data(), chunk);
+            rem -= chunk;
+        }
+        uint8_t dig[32]{};
+        std::string hex;
+        if (!hasher.finish(dig, hex)) { out_error = "failed finalizing SHA256"; return false; }
+        total_size += fsize;
+        manifest.files.push_back(ExternalAssetFileEntry{name, fsize, hex});
+        prep.push_back(PrepFile{name, src_path, fsize, crc, hex});
+    }
+
+    if (manifest.payload_file.empty()) manifest.payload_file = prep[0].name;
+    manifest.size = total_size;
+    manifest.sha256 = compute_bundle_sha256(manifest.files);
+    if (manifest.sha256.empty()) {
+        out_error = "failed computing canonical bundle SHA-256";
+        return false;
+    }
+
+    const std::string manifest_json = serialize_asset_manifest_json(manifest);
+    const uint32_t manifest_crc = crc32_update(0, reinterpret_cast<const uint8_t*>(manifest_json.data()),
+                                               manifest_json.size());
+
+    std::error_code ec;
+    if (out_archive_path.has_parent_path()) fs::create_directories(out_archive_path.parent_path(), ec);
+    WinHandle hOut(CreateFileW(out_archive_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!hOut.valid()) {
+        out_error = "failed creating output bundle .fcasset archive";
+        return false;
+    }
+
+    uint64_t cur_offset = 0;
+    struct WrittenEntry {
+        std::string name;
+        uint32_t    crc = 0;
+        uint64_t    size = 0;
+        uint64_t    lh_offset = 0;
+    };
+    std::vector<WrittenEntry> written;
+
+    auto write_lh = [&](const std::string& name, uint32_t crc, uint64_t size, WrittenEntry& we) -> bool {
+        we = WrittenEntry{name, crc, size, cur_offset};
+        const bool z64 = (size >= 0xFFFFFFFFULL || cur_offset >= 0xFFFFFFFFULL);
+        std::vector<uint8_t> extra;
+        if (z64) {
+            write_le16(extra, 0x0001u);
+            write_le16(extra, 16u);
+            write_le64(extra, size);
+            write_le64(extra, size);
+        }
+        std::vector<uint8_t> lfh;
+        write_le32(lfh, 0x04034B50u);
+        write_le16(lfh, z64 ? 45u : 20u);
+        write_le16(lfh, 0u);
+        write_le16(lfh, 0u);
+        write_le16(lfh, 0u);
+        write_le16(lfh, 0u);
+        write_le32(lfh, crc);
+        write_le32(lfh, z64 ? 0xFFFFFFFFu : static_cast<uint32_t>(size));
+        write_le32(lfh, z64 ? 0xFFFFFFFFu : static_cast<uint32_t>(size));
+        write_le16(lfh, static_cast<uint16_t>(name.size()));
+        write_le16(lfh, static_cast<uint16_t>(extra.size()));
+        lfh.insert(lfh.end(), name.begin(), name.end());
+        lfh.insert(lfh.end(), extra.begin(), extra.end());
+        if (!write_exact_win(hOut.get(), lfh.data(), lfh.size())) return false;
+        cur_offset += lfh.size();
+        return true;
+    };
+
+    {
+        WrittenEntry we{};
+        if (!write_lh("fcasset.json", manifest_crc, manifest_json.size(), we) ||
+            !write_exact_win(hOut.get(), manifest_json.data(), manifest_json.size())) {
+            out_error = "failed writing fcasset.json entry";
+            return false;
+        }
+        cur_offset += manifest_json.size();
+        written.push_back(std::move(we));
+    }
+
+    for (const auto& pf : prep) {
+        WrittenEntry we{};
+        if (!write_lh(pf.name, pf.crc, pf.size, we)) {
+            out_error = "failed writing bundle local header: " + pf.name;
+            return false;
+        }
+        WinHandle hIn(CreateFileW(pf.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+        if (!hIn.valid()) { out_error = "failed re-opening bundle source: " + pf.name; return false; }
+        uint64_t left = pf.size;
+        while (left > 0) {
+            const DWORD chunk = static_cast<DWORD>((std::min)(left, static_cast<uint64_t>(buf.size())));
+            if (!read_exact_win(hIn.get(), buf.data(), chunk) || !write_exact_win(hOut.get(), buf.data(), chunk)) {
+                out_error = "failed streaming bundle payload: " + pf.name;
+                return false;
+            }
+            left -= chunk;
+            cur_offset += chunk;
+        }
+        written.push_back(std::move(we));
+    }
+
+    const uint64_t cd_offset = cur_offset;
+    std::vector<uint8_t> cd;
+    bool need_z64_eocd = (cd_offset >= 0xFFFFFFFFULL);
+    for (const auto& we : written) {
+        const bool need_sz = we.size >= 0xFFFFFFFFULL;
+        const bool need_off = we.lh_offset >= 0xFFFFFFFFULL;
+        if (need_sz || need_off) need_z64_eocd = true;
+        std::vector<uint8_t> extra;
+        if (need_sz || need_off) {
+            std::vector<uint8_t> zb;
+            if (need_sz) { write_le64(zb, we.size); write_le64(zb, we.size); }
+            if (need_off) { write_le64(zb, we.lh_offset); }
+            write_le16(extra, 0x0001u);
+            write_le16(extra, static_cast<uint16_t>(zb.size()));
+            extra.insert(extra.end(), zb.begin(), zb.end());
+        }
+        write_le32(cd, 0x02014B50u);
+        write_le16(cd, (need_sz || need_off) ? 45u : 20u);
+        write_le16(cd, (need_sz || need_off) ? 45u : 20u);
+        write_le16(cd, 0u); write_le16(cd, 0u); write_le16(cd, 0u); write_le16(cd, 0u);
+        write_le32(cd, we.crc);
+        write_le32(cd, need_sz ? 0xFFFFFFFFu : static_cast<uint32_t>(we.size));
+        write_le32(cd, need_sz ? 0xFFFFFFFFu : static_cast<uint32_t>(we.size));
+        write_le16(cd, static_cast<uint16_t>(we.name.size()));
+        write_le16(cd, static_cast<uint16_t>(extra.size()));
+        write_le16(cd, 0u); write_le16(cd, 0u); write_le16(cd, 0u); write_le32(cd, 0u);
+        write_le32(cd, need_off ? 0xFFFFFFFFu : static_cast<uint32_t>(we.lh_offset));
+        cd.insert(cd.end(), we.name.begin(), we.name.end());
+        cd.insert(cd.end(), extra.begin(), extra.end());
+    }
+    if (!write_exact_win(hOut.get(), cd.data(), cd.size())) { out_error = "failed writing central directory"; return false; }
+    const uint64_t cd_size = cd.size();
+    cur_offset += cd_size;
+
+    if (need_z64_eocd) {
+        const uint64_t z64_off = cur_offset;
+        std::vector<uint8_t> z64;
+        write_le32(z64, 0x06064B50u); write_le64(z64, 44u);
+        write_le16(z64, 45u); write_le16(z64, 45u);
+        write_le32(z64, 0u); write_le32(z64, 0u);
+        write_le64(z64, written.size()); write_le64(z64, written.size());
+        write_le64(z64, cd_size); write_le64(z64, cd_offset);
+        write_le32(z64, 0x07064B50u); write_le32(z64, 0u); write_le64(z64, z64_off); write_le32(z64, 1u);
+        if (!write_exact_win(hOut.get(), z64.data(), z64.size())) { out_error = "failed writing ZIP64 EOCD"; return false; }
+        cur_offset += z64.size();
+    }
+
+    std::vector<uint8_t> eocd;
+    write_le32(eocd, 0x06054B50u);
+    write_le16(eocd, 0u); write_le16(eocd, 0u);
+    write_le16(eocd, static_cast<uint16_t>(written.size()));
+    write_le16(eocd, static_cast<uint16_t>(written.size()));
+    write_le32(eocd, cd_size >= 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<uint32_t>(cd_size));
+    write_le32(eocd, cd_offset >= 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<uint32_t>(cd_offset));
+    write_le16(eocd, 0u);
+    if (!write_exact_win(hOut.get(), eocd.data(), eocd.size()) || !FlushFileBuffers(hOut.get())) {
+        out_error = "failed writing EOCD";
+        return false;
+    }
+    if (out_manifest) *out_manifest = manifest;
     return true;
 }
 

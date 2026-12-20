@@ -1,12 +1,6 @@
 [
   {
-    "archive_sha256": "f74544d661ed84c79911b5404958b638c9330958e78aa93b6c37f4b6c8a039b6",
-    "id": "bf1-offline-base-3779779",
-    "version": "2.0.0",
-    "host_build": "3779779",
-    "min_framework_version": "0.2.0",
-    "max_framework_version": "0.9.99",
-    "offline_exe_sha256": "60d78c35b790751205597f717c1a42d6358ee564a859e28ee920f253e63b4383",
-    "offline_dbdata_sha256": "80366388cacaa3ae59bcfae36ea47bed8e74dd0c814fb016136d7ceab5bd7fac"
+    "archive_sha256": "802d92b95a818f04e203a61c5b5661b34da4dd66fd0bbf453f56b58cecc919d6",
+    "manifest_sha256": "860194e420427872c0f9d51c214cf1d5f1c756775340af571ed1b9c7f7d764a1"
   }
 ]

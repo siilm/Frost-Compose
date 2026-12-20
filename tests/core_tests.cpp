@@ -2259,6 +2259,74 @@ void test_server_restart_tracker_and_rotating_logger() {
     fs::remove_all(log_dir, ec);
 }
 
+void test_external_asset_multifile_bundle_import_usn_and_tamper() {
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() / L"fc_multifile_fcasset_test";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base / L"src", ec);
+
+    const fs::path f1 = base / L"src" / L"backend.dll";
+    const fs::path f2 = base / L"src" / L"nav.pack";
+    {
+        std::ofstream o1(f1, std::ios::binary);
+        o1 << "MULTI_BUNDLE_BACKEND_PAYLOAD_V1";
+        std::ofstream o2(f2, std::ios::binary);
+        for (int i = 0; i < 4096; ++i) o2 << "NAVDATA_01234567";
+    }
+
+    fc::assets::ExternalAssetManifest mf{};
+    mf.asset_id = "sample-bundle";
+    mf.version = "1.0.0";
+    mf.target_host_build = "5161504";
+    mf.payload_file = "nav.pack";
+
+    const fs::path arc = base / L"sample-bundle.fcasset";
+    fc::assets::ExternalAssetManifest built{};
+    std::string err;
+    EXPECT_TRUE(fc::assets::create_fcasset_bundle_archive(
+        {{"backend.dll", f1}, {"nav.pack", f2}}, mf, arc, &built, err));
+    EXPECT_TRUE(built.files.size() == 2u);
+    EXPECT_TRUE(built.size == fs::file_size(f1) + fs::file_size(f2));
+    EXPECT_TRUE(built.sha256 == fc::assets::compute_bundle_sha256(built.files));
+
+    const fs::path store = base / L"shared_assets";
+    const fs::path cache = base / L"cache";
+    fc::assets::ImportAssetOptions iopts{};
+    iopts.verification_cache_root = cache;
+    const auto imp = fc::assets::import_fcasset_archive(arc, store, iopts);
+    EXPECT_TRUE(imp.ok);
+    EXPECT_TRUE(fs::is_regular_file(imp.installed_dir / L"backend.dll"));
+    EXPECT_TRUE(fs::is_regular_file(imp.installed_dir / L"nav.pack"));
+    EXPECT_TRUE(imp.payload_path == imp.installed_dir / L"nav.pack");
+
+    // Warm verify should reuse v3 trust record (0 bytes read on NTFS USN)
+    fc::assets::VerifyAssetOptions vopts{};
+    vopts.expected_size = built.size;
+    vopts.expected_host_build = "5161504";
+    vopts.verification_cache_root = cache;
+    fc::assets::AssetStoreReadLease lease;
+    EXPECT_TRUE(lease.acquire(store, err));
+    vopts.lease = &lease;
+    const auto warm = fc::assets::verify_installed_asset(store, built.asset_id, built.sha256, vopts);
+    EXPECT_TRUE(warm.status == fc::assets::AssetVerifyStatus::Ok);
+    EXPECT_TRUE(warm.reused_trust_record || warm.rehashed);
+    lease.release();
+
+    // Tamper the NON-primary file (backend.dll) -> MUST be detected as IntegrityFailed!
+    {
+        std::ofstream t(imp.installed_dir / L"backend.dll", std::ios::binary | std::ios::in | std::ios::out);
+        t.seekp(0);
+        t.put('X');
+    }
+    vopts.lease = nullptr;
+    const auto tampered = fc::assets::verify_installed_asset(store, built.asset_id, built.sha256, vopts);
+    EXPECT_TRUE(tampered.status == fc::assets::AssetVerifyStatus::IntegrityFailed);
+    EXPECT_TRUE(tampered.tampered);
+
+    fs::remove_all(base, ec);
+}
+
 } // namespace
 
 int main() {
@@ -2284,6 +2352,7 @@ int main() {
         {"portable_state", test_portable_state},
         {"mod_state_concurrency_and_readonly_failure", test_mod_state_concurrency_and_readonly_failure},
         {"external_asset_pipeline_large_tamper_recovery_and_gc", test_external_asset_pipeline_large_tamper_recovery_and_gc},
+        {"external_asset_multifile_bundle_import_usn_and_tamper", test_external_asset_multifile_bundle_import_usn_and_tamper},
         {"mod_ipc_routing", test_mod_ipc_routing},
         {"lsx_crypto_m1_vectors", test_lsx_crypto_m1_vectors},
         {"native_lsx_server_loopback_and_dual_instance", test_native_lsx_server_loopback_and_dual_instance},

@@ -8,11 +8,33 @@ import subprocess
 import tempfile
 import zipfile
 
-from release_notes import version_number
+try:
+    from scripts.release_notes import version_number
+except ImportError:
+    from release_notes import version_number
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / 'dist'
 NATIVE = ('fc_launcher.exe', 'fc_runtime.dll', 'fc_server.exe')
+DEFAULT_DATAPACK = ROOT / 'datapack' / 'bf1-5161504-3.0.1.fcdatapack'
+RELEASE_README_NAME = '使用说明.txt'
+RELEASE_README_TEXT = '请在全英文目录下解压启动器，并根据指引导入datapack即可使用\r\n'
+
+
+def wrap_release_bundle(inner_zip: Path, inner_name: str, datapack: Path, output: Path):
+    """Wrap Frost-Compose-Launcher.zip + datapack + 使用说明.txt into a single release ZIP."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        path = Path(tmp) / output.name
+        with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_STORED, allowZip64=True) as z:
+            z.write(inner_zip, inner_name)
+            z.write(datapack, datapack.name)
+            z.writestr(RELEASE_README_NAME, RELEASE_README_TEXT.encode('utf-8'))
+        with zipfile.ZipFile(path) as z:
+            if z.testzip() is not None:
+                raise SystemExit(f'Release bundle verification failed: {output}')
+        path.replace(output)
+    print(f'{output.name}: {output.stat().st_size:,} bytes (bundled with {datapack.name})', flush=True)
 
 
 def archive(source, output, *, sdk=False):
@@ -70,16 +92,27 @@ def assemble(kind, folder, config, version, mods):
         shutil.copytree(tmp, folder, dirs_exist_ok=True, ignore=shutil.ignore_patterns('*.pdb'))
 
 
-def release(folder, version, config):
+def release(folder, version, config, datapack: Path | None = None):
     if folder.exists() and any(folder.iterdir()):
         raise SystemExit(f'Choose an empty --out-dir for the release: {folder}')
     folder.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
         stage = Path(tmp) / 'release'
-        for kind, suffix in [('desktop', ''), ('full', '-full'), ('server', '-server')]:
+        stage.mkdir()
+        for kind, suffix, inner_name in [
+            ('desktop', '', 'Frost-Compose-Launcher.zip'),
+            ('full', '-full', 'Frost-Compose-Launcher.zip'),
+            ('server', '-server', 'Frost-Compose-Server.zip'),
+        ]:
             src = Path(tmp) / kind
             assemble(kind, src, config, version, [])
-            archive(src, stage / f'Frost Compose_{version}{suffix}.zip')
+            out_zip = stage / f'Frost Compose_{version}{suffix}.zip'
+            if datapack is not None:
+                inner_zip = Path(tmp) / f'{kind}-{inner_name}'
+                archive(src, inner_zip)
+                wrap_release_bundle(inner_zip, inner_name, datapack, out_zip)
+            else:
+                archive(src, out_zip)
         archive(ROOT / 'docs/dev', stage / f'FrostCompose-ModSDK-{version}.zip', sdk=True)
         with (stage / 'SHA256SUMS.txt').open('w', encoding='utf-8', newline='\n') as sums:
             for path in sorted(stage.glob('*.zip')):
@@ -96,6 +129,10 @@ def main():
     parser.add_argument('--config', choices=['Debug', 'Release'], default='Release')
     parser.add_argument('--version', type=version_number, default='0.3.0')
     parser.add_argument('--bundle-mod', action='append', type=Path, default=[])
+    parser.add_argument('--datapack', type=Path, default=None,
+                        help='Optional .fcdatapack to bundle into release ZIPs (defaults to tracked datapack if present)')
+    parser.add_argument('--no-datapack', action='store_true',
+                        help='Do not wrap release ZIPs with the tracked datapack')
     parser.add_argument('--out-dir', type=Path, help='Fresh unpacked directory, or release destination')
     parser.add_argument('--out-zip', type=Path)
     args = parser.parse_args()
@@ -103,7 +140,14 @@ def main():
     if args.kind == 'release':
         if args.bundle_mod or args.out_zip:
             parser.error('release generates framework-only packages; use --out-dir')
-        release((args.out_dir or DIST / 'release').absolute(), args.version, args.config)
+        dp = None
+        if not args.no_datapack:
+            cand = args.datapack or (DEFAULT_DATAPACK if DEFAULT_DATAPACK.is_file() else None)
+            if cand is not None:
+                if not cand.is_file():
+                    raise SystemExit(f'Datapack not found: {cand}')
+                dp = cand
+        release((args.out_dir or DIST / 'release').absolute(), args.version, args.config, datapack=dp)
         return
     name = {'desktop': 'Portable', 'full': 'Full', 'server': 'Server'}[args.kind]
     output = args.out_zip or DIST / f'FrostCompose-{name}.zip'

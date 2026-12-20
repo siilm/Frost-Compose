@@ -358,21 +358,23 @@
             </Border>
         </Border>
 
-        <!-- ==================== Mod Install Overlay ==================== -->
+        <!-- ==================== Mod / Asset Install Overlay ==================== -->
         <Border Grid.RowSpan="2" Grid.ColumnSpan="2" Panel.ZIndex="1000"
                 Visibility="{Binding IsImportingMod, Converter={StaticResource BoolToVis}}"
                 Background="#80000000" Cursor="Wait">
             <Border HorizontalAlignment="Center" VerticalAlignment="Center" Padding="28,24"
                     Background="{DynamicResource SurfaceWindowBrush}" CornerRadius="12">
-                <StackPanel Width="340">
-                    <TextBlock Text="正在安装模组" FontSize="18" FontWeight="SemiBold"/>
+                <StackPanel Width="380">
+                    <TextBlock Text="{Binding ModImportTitle}" FontSize="18" FontWeight="SemiBold"/>
                     <TextBlock Margin="0,10,0,6" TextTrimming="CharacterEllipsis" Text="{Binding ModImportStatus}"
                                AutomationProperties.Name="{Binding ModImportStatus}"
                                AutomationProperties.LiveSetting="Polite"/>
                     <TextBlock Margin="0,0,0,16" TextWrapping="Wrap"
-                               Text="大型模组需要解压并计算校验值，耗时取决于磁盘速度，请勿关闭启动器。"/>
-                    <ProgressBar Height="5" IsIndeterminate="{Binding IsImportingMod}"
-                                 AutomationProperties.Name="正在安装模组"/>
+                               Text="大型模组或资产包需要解包并计算校验值，耗时取决于磁盘速度，请勿关闭启动器。"/>
+                    <ProgressBar Height="5" Minimum="0" Maximum="100"
+                                 Value="{Binding ModImportProgress, Mode=OneWay}"
+                                 IsIndeterminate="{Binding ModImportIndeterminate, Mode=OneWay}"
+                                 AutomationProperties.Name="{Binding ModImportTitle}"/>
                 </StackPanel>
             </Border>
         </Border>

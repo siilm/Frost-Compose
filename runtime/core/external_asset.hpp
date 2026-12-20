@@ -10,15 +10,25 @@
 
 namespace fc::assets {
 
-struct ExternalAssetManifest {
-    int         schema_version = 0;
-    std::string format;
-    std::string asset_id;
-    std::string version;
-    std::string target_host_build;
-    std::string payload_file;
+struct ExternalAssetFileEntry {
+    std::string file;
     uint64_t    size = 0;
     std::string sha256;
+};
+
+struct ExternalAssetManifest {
+    int                                   schema_version = 0;
+    std::string                           format;
+    std::string                           asset_id;
+    std::string                           version;
+    std::string                           target_host_build;
+    std::string                           payload_file;
+    uint64_t                              size = 0;
+    std::string                           sha256;
+    /* Optional multi-file bundle entries (empty for single-file .fcasset).
+       When non-empty, payload_file is the primary entry, size == sum(files[i].size),
+       and sha256 == compute_bundle_sha256(files). */
+    std::vector<ExternalAssetFileEntry>   files;
 };
 
 struct ExternalAssetDeclaration {
@@ -122,9 +132,12 @@ public:
     AssetStoreReadLease& operator=(AssetStoreReadLease&& other) noexcept;
 
     bool acquire(const std::filesystem::path& shared_assets_root, std::string& out_error);
-    bool pin_asset_files(const std::filesystem::path& installed_dir,
-                         const std::filesystem::path& payload_path,
-                         std::string&                 out_error);
+    bool pin_asset_files(const std::filesystem::path&              installed_dir,
+                         const std::filesystem::path&              payload_path,
+                         std::string&                              out_error);
+    bool pin_asset_files(const std::filesystem::path&              installed_dir,
+                         const std::vector<std::filesystem::path>& payload_paths,
+                         std::string&                              out_error);
     void release() noexcept;
     bool active() const noexcept { return active_; }
 
@@ -139,6 +152,10 @@ bool is_valid_sha256_hex(std::string_view hex);
 bool is_valid_semver(std::string_view ver);
 bool is_valid_required_scope(std::string_view scope);
 bool is_valid_sync_policy(std::string_view policy);
+
+/* Deterministic bundle SHA-256 over sorted multi-file entries:
+   SHA256("fcasset-bundle-v1\n" + for each sorted f: f.file + "|" + f.size + "|" + f.sha256 + "\n"). */
+std::string compute_bundle_sha256(const std::vector<ExternalAssetFileEntry>& files);
 
 /* Default portable external asset store: <launcher>/shared_assets */
 bool default_shared_assets_root(std::filesystem::path& out_root, std::string& out_error);
@@ -232,5 +249,15 @@ bool create_fcasset_archive(const std::filesystem::path& payload_source_path,
                             const ExternalAssetManifest& manifest,
                             const std::filesystem::path& out_archive_path,
                             std::string&                 out_error);
+
+/*
+ * Create a multi-file ZIP/ZIP64 Store .fcasset bundle archive from a list of (filename, source_path) pairs.
+ * Computes per-file SHA-256, total size, and canonical bundle SHA-256 automatically if omitted.
+ */
+bool create_fcasset_bundle_archive(const std::vector<std::pair<std::string, std::filesystem::path>>& sources,
+                                   const ExternalAssetManifest&                                       manifest_in,
+                                   const std::filesystem::path&                                       out_archive_path,
+                                   ExternalAssetManifest*                                             out_manifest,
+                                   std::string&                                                       out_error);
 
 } // namespace fc::assets

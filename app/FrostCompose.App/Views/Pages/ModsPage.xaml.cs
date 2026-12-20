@@ -30,6 +30,7 @@ public partial class ModsPage : UserControl
     {
         if (Vm is null || sender is not MenuItem { Tag: string action }) return;
         if (action == "open") Vm.OpenModsFolderCommand.Execute(null);
+        else if (action == "verify_gc") await Vm.VerifyAndGcExternalAssetsAsync();
         else await Vm.ManageStateAsync(action);
     }
 
@@ -44,35 +45,23 @@ public partial class ModsPage : UserControl
         if (Vm is null) return;
         var dlg = new OpenFileDialog
         {
-            Title = "安装模组",
-            Filter = "Frost Compose 模组 (*.fcmod)|*.fcmod|所有文件 (*.*)|*.*",
+            Title = "安装模组或导入外部资产",
+            Filter = "Frost Compose 模组与资产 (*.fcmod;*.fcasset)|*.fcmod;*.fcasset|模组 (*.fcmod)|*.fcmod|外部资产 (*.fcasset)|*.fcasset|所有文件 (*.*)|*.*",
             Multiselect = true
         };
         if (dlg.ShowDialog() == true && dlg.FileNames.Length > 0)
         {
-            await Vm.InstallFcmodFilesAsync(dlg.FileNames);
+            var fcmods = dlg.FileNames.Where(f => string.Equals(Path.GetExtension(f), ".fcmod", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (fcmods.Count > 0)
+            {
+                await Vm.InstallFcmodFilesAsync(fcmods);
+            }
+            var fcassets = dlg.FileNames.Where(f => string.Equals(Path.GetExtension(f), ".fcasset", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (fcassets.Count > 0)
+            {
+                await Vm.ImportExternalAssetFilesAsync(fcassets);
+            }
         }
-    }
-
-    private async void ImportAsset_Click(object sender, RoutedEventArgs e)
-    {
-        if (Vm is null) return;
-        var dlg = new OpenFileDialog
-        {
-            Title = "导入独立外部资产 (.fcasset)",
-            Filter = "Frost Compose 外部资产 (*.fcasset)|*.fcasset|所有文件 (*.*)|*.*",
-            Multiselect = true
-        };
-        if (dlg.ShowDialog() == true && dlg.FileNames.Length > 0)
-        {
-            await Vm.ImportExternalAssetFilesAsync(dlg.FileNames);
-        }
-    }
-
-    private async void VerifyAndGcAssets_Click(object sender, RoutedEventArgs e)
-    {
-        if (Vm is null) return;
-        await Vm.VerifyAndGcExternalAssetsAsync();
     }
 
     private async void ModToggle_Click(object sender, RoutedEventArgs e)

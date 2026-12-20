@@ -1460,6 +1460,63 @@ await RunTestAsync("SafeCleanRuntimeWorkspace_DetachesJunctionsAndPreservesGameF
     return Task.CompletedTask;
 });
 
+await RunTestAsync("ExternalAsset_MultiFileBundleImportVerifyAndTamper", () =>
+{
+    string tmp = Path.Combine(Path.GetTempPath(), $"fc_multifile_cs_{Guid.NewGuid():N}");
+    try
+    {
+        string srcDir = Path.Combine(tmp, "src");
+        Directory.CreateDirectory(srcDir);
+        string f1 = Path.Combine(srcDir, "backend.dll");
+        string f2 = Path.Combine(srcDir, "nav.pack");
+        File.WriteAllText(f1, "CS_MULTI_BUNDLE_BACKEND_V1");
+        File.WriteAllBytes(f2, Enumerable.Repeat((byte)0x5A, 32768).ToArray());
+
+        string arc = Path.Combine(tmp, "sample-bundle.fcasset");
+        var built = ExternalAssetService.CreateBundleArchive(
+            [("backend.dll", f1), ("nav.pack", f2)],
+            new ExternalAssetManifestDto
+            {
+                AssetId = "sample-bundle",
+                Version = "1.0.0",
+                TargetHostBuild = "5161504",
+                PayloadFile = "nav.pack"
+            },
+            arc);
+
+        Assert(built.Files is { Count: 2 }, "Expected 2 files in bundle manifest");
+        Assert(built.Size == (ulong)(new FileInfo(f1).Length + new FileInfo(f2).Length), "Bundle total size mismatch");
+        Assert(built.Sha256 == ExternalAssetService.ComputeBundleSha256(built.Files), "Bundle sha256 mismatch");
+
+        string store = Path.Combine(tmp, "shared_assets");
+        string cache = Path.Combine(tmp, "cache");
+        var imp = ExternalAssetService.ImportArchive(arc, store, verificationCacheRoot: cache);
+        Assert(imp.Ok, $"Bundle import failed: {imp.Error}");
+        Assert(File.Exists(Path.Combine(imp.InstalledDirectory, "backend.dll")), "Missing backend.dll after import");
+        Assert(File.Exists(Path.Combine(imp.InstalledDirectory, "nav.pack")), "Missing nav.pack after import");
+
+        var warm = ExternalAssetService.VerifyInstalledAsset(store, built.AssetId, built.Sha256,
+            built.Size, "5161504", forceRehash: false, verificationCacheRoot: cache);
+        Assert(warm.Status == ExternalAssetVerifyStatus.Ok, $"Warm verify failed: {warm.Error}");
+
+        // Tamper the secondary file (backend.dll) -> must trigger IntegrityFailed!
+        string installedDll = Path.Combine(imp.InstalledDirectory, "backend.dll");
+        byte[] bytes = File.ReadAllBytes(installedDll);
+        bytes[0] ^= 0xFF;
+        File.WriteAllBytes(installedDll, bytes);
+
+        var tampered = ExternalAssetService.VerifyInstalledAsset(store, built.AssetId, built.Sha256,
+            built.Size, "5161504", forceRehash: false, verificationCacheRoot: cache);
+        Assert(tampered.Status == ExternalAssetVerifyStatus.IntegrityFailed && tampered.Tampered,
+            $"Expected tamper detection, got {tampered.Status}");
+    }
+    finally
+    {
+        if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+    }
+    return Task.CompletedTask;
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
 
