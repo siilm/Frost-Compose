@@ -456,6 +456,45 @@ public sealed class DedicatedInstanceViewModel : ObservableObject, IDisposable
                 _devMode, modsDir: _modRegistry.ModsDirectory, sharedAssetsDir: store);
 
             bool parsed = TryParseLaunchResult(res.Output, out int pid, out string actualPipe, out string actualId, out long stage0Ms, out string parsedErr);
+            if ((!res.Ok || !parsed) && OfflineEnvironmentService.IsWorkspaceMountFailure(res.ExitCode, res.Output))
+            {
+                string detailPreview = !string.IsNullOrWhiteSpace(parsedErr) ? parsedErr : (res.Output ?? $"退出码 {res.ExitCode}");
+                var owner = Application.Current?.MainWindow;
+                var choice = MessageBox.Show(
+                    owner,
+                    $"Dedicated 运行工作区（state\\...\\runtime）挂载或校验失败：\n{detailPreview}\n\n" +
+                    "是否安全清理该隔离运行目录并自动重新挂载启动？\n（仅解除目录挂载点并清理缓存文件，绝不会删除游戏本体文件）",
+                    "运行工作区挂载失败",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.Yes);
+                if (choice == MessageBoxResult.Yes)
+                {
+                    var clean = await Task.Run(() => _envService.SafeCleanRuntimeWorkspace(gameDir));
+                    RecordEvent(clean.Ok ? "OK" : "ERR", clean.Message);
+                    if (clean.Ok)
+                    {
+                        RecordEvent("INFO", "正在重新挂载并启动 BF1 Dedicated…");
+                        res = await _launcher.LaunchDedicatedAsync(
+                            _envService.DatapackDir,
+                            gameDir,
+                            env.ConfiguredPlayerName,
+                            effectiveArgs,
+                            instanceId,
+                            pipeName,
+                            forceLaunch,
+                            _devMode, modsDir: _modRegistry.ModsDirectory, sharedAssetsDir: store);
+                        parsed = TryParseLaunchResult(res.Output, out pid, out actualPipe, out actualId, out stage0Ms, out parsedErr);
+                    }
+                    else
+                    {
+                        SetAlert(clean.Message, "error");
+                        StatusBadgeText = "启动失败";
+                        StatusTone = "error";
+                        return;
+                    }
+                }
+            }
             if (!res.Ok || !parsed)
             {
                 string detail = !string.IsNullOrWhiteSpace(parsedErr)

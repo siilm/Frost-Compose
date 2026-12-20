@@ -170,44 +170,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     "重置模组数据", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
                 await service.ResetModUserState(modId);
             }
-            else if (operation is "legacy" or "portable")
-            {
-                bool legacy = operation == "legacy";
-                var path = legacy ? ExternalAssetService.LegacyLocalAppDataSharedAssetsRoot
-                                  : ExternalAssetService.DefaultSharedAssetsRootFor(_launcher.RepoRoot);
-                if (legacy && !Directory.Exists(path)) throw new IOException("找不到旧资产仓");
-                StateMigrationService.ValidateRoots(_modRegistry, path, GameDirectory, _envService.DatapackDir);
-                if (MessageBox.Show(owner, $"切换到以下资产仓？文件将保留在原处。\n{path}",
-                    "切换资产仓", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
-                var settings = _envService.LoadSettings();
-                settings.SharedAssetsDirectory = legacy ? path : "";
-                _envService.SaveSettings(settings);
-                OnPropertyChanged(nameof(ActiveSharedAssetsRoot));
-            }
-            else if (operation == "migrate")
-            {
-                var check = await service.InspectLegacyState();
-                int conflicts = check.GetProperty("conflict_count").GetInt32();
-                int ready = check.GetProperty("ready_count").GetInt32();
-                int assets = check.GetProperty("legacy_assets_count").GetInt32();
-                string summary = $"旧配置   {check.GetProperty("source_config_dir")}\n启用清单   {check.GetProperty("source_enabled_file")}\n" +
-                    $"目标   {ActiveModDataRoot}\n待导入 {ready} 项，已相同 {check.GetProperty("identical_count")} 项，冲突 {conflicts} 项\n" +
-                    $"旧资产仓   {check.GetProperty("legacy_assets_dir")}（{assets} 项）\n当前资产仓   {store}";
-                if (conflicts != 0 || (ready == 0 && assets == 0))
-                {
-                    var paths = check.GetProperty("conflicts").EnumerateArray().Select(p => p.GetString()).ToList();
-                    foreach (var path in paths) AddLog("WARN", $"迁移冲突 {path}");
-                    MessageBox.Show(owner, summary + "\n" + string.Join("\n", paths.Take(6)), "旧数据检查");
-                    return;
-                }
-                if (MessageBox.Show(owner, summary + "\n\n导入旧数据并保留原件？大资产将单独确认。",
-                    "旧数据检查", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
-                bool importAssets = assets > 0 && MessageBox.Show(owner,
-                    $"同时校验并导入旧资产？总大小 {check.GetProperty("legacy_assets_total_bytes").GetUInt64() / 1048576.0:N1} MiB。\n选择“否”只导入用户数据。",
-                    "导入大资产", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
-                if (ready == 0 && !importAssets) return;
-                await service.MigrateLegacyState(importAssets);
-            }
             else return;
             await RefreshModCatalogInBackgroundAsync();
             SetFeedback("模组数据已更新", "success");
@@ -1610,6 +1572,37 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             var res = await _launcher.LaunchAndInjectAsync(_envService.DatapackDir, GameDirectory,
                 EnvironmentSnapshot.ConfiguredPlayerName, LaunchArgs, forceLaunch, IsDevMode,
                 modsDir: _modRegistry.ModsDirectory, sharedAssetsDir: ActiveSharedAssetsRoot);
+
+            if (!res.Ok && OfflineEnvironmentService.IsWorkspaceMountFailure(res.ExitCode, res.Output))
+            {
+                string detailPreview = string.IsNullOrWhiteSpace(res.Output) ? $"退出码 {res.ExitCode}" : res.Output;
+                var owner = Application.Current?.MainWindow;
+                var choice = MessageBox.Show(
+                    owner,
+                    $"离线运行工作区（state\\...\\runtime）挂载或校验失败：\n{detailPreview}\n\n" +
+                    "是否安全清理该隔离运行目录并自动重新挂载启动？\n（仅解除目录挂载点并清理缓存文件，绝不会删除游戏本体文件）",
+                    "运行工作区挂载失败",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.Yes);
+                if (choice == MessageBoxResult.Yes)
+                {
+                    var clean = await Task.Run(() => _envService.SafeCleanRuntimeWorkspace(GameDirectory));
+                    AddLog(clean.Ok ? "OK" : "ERR", clean.Message);
+                    if (clean.Ok)
+                    {
+                        AddLog("INFO", "正在重新挂载并启动离线版…");
+                        res = await _launcher.LaunchAndInjectAsync(_envService.DatapackDir, GameDirectory,
+                            EnvironmentSnapshot.ConfiguredPlayerName, LaunchArgs, forceLaunch, IsDevMode,
+                            modsDir: _modRegistry.ModsDirectory, sharedAssetsDir: ActiveSharedAssetsRoot);
+                    }
+                    else
+                    {
+                        SetFeedback(clean.Message, "error");
+                        return;
+                    }
+                }
+            }
 
             if (res.Ok)
             {

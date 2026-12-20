@@ -1394,6 +1394,72 @@ await RunTestAsync("ModIpcTargetSession_RoutesDedicatedAndStandardInstances", as
     Assert(session.SelectedKey == "standard", "Falls back to standard when dedicated stops");
 });
 
+await RunTestAsync("SafeCleanRuntimeWorkspace_DetachesJunctionsAndPreservesGameFiles", () =>
+{
+    string tmp = Path.Combine(Path.GetTempPath(), "fc_ws_clean_" + Guid.NewGuid().ToString("N")[..8]);
+    string appRoot = Path.Combine(tmp, "launcher");
+    string gameDir = Path.Combine(tmp, "bf1_game");
+    string gen = "3298d70f44924bf3a2a38354f8829373";
+    try
+    {
+        foreach (string sub in new[] { "Core", "Data", "Patch" })
+        {
+            string gd = Path.Combine(gameDir, sub);
+            Directory.CreateDirectory(gd);
+            File.WriteAllText(Path.Combine(gd, "sentinel.txt"), "ORIGINAL_" + sub);
+        }
+        string stateDir = Path.Combine(appRoot, "state", "v3");
+        Directory.CreateDirectory(stateDir);
+        File.WriteAllText(Path.Combine(stateDir, "installed_datapack.json"),
+            $$"""{"archive_sha256":"{{new string('a', 64)}}","generation":"{{gen}}"}""");
+
+        string workDir = Path.Combine(stateDir, "runtime", gen);
+        Directory.CreateDirectory(workDir);
+        string stray = Path.Combine(workDir, "stray_readonly.tmp");
+        File.WriteAllText(stray, "junk");
+        File.SetAttributes(stray, FileAttributes.ReadOnly);
+        string nestedDir = Path.Combine(workDir, "extra_dir");
+        Directory.CreateDirectory(nestedDir);
+        File.WriteAllText(Path.Combine(nestedDir, "nested.dat"), "junk2");
+
+        // Create real NTFS directory junctions pointing to Core/Data/Patch in gameDir
+        foreach (string sub in new[] { "Core", "Data", "Patch" })
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{Path.Combine(workDir, sub)}\" \"{Path.Combine(gameDir, sub)}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using var p = System.Diagnostics.Process.Start(psi)!;
+            p.WaitForExit();
+            Assert(p.ExitCode == 0, $"mklink /J failed for {sub}");
+        }
+
+        Assert(OfflineEnvironmentService.IsWorkspaceMountFailure(4, "[ERROR] [Stage=PreLaunch] Workspace integrity check failed: Undeclared payload"), "Detects workspace failure");
+        Assert(!OfflineEnvironmentService.IsWorkspaceMountFailure(0, "ok"), "Does not flag exit 0");
+
+        var env = new OfflineEnvironmentService(appRoot, new MockOriginRegistry(""), new MockProcessChecker(), new DefaultTrustedDatapackCatalog());
+        var cleanRes = env.SafeCleanRuntimeWorkspace(gameDir);
+        Assert(cleanRes.Ok, $"Expected safe clean ok, got: {cleanRes.Message}");
+        Assert(!Directory.Exists(workDir), "Workspace generation directory should be completely removed");
+
+        // CRITICAL: Every original game file MUST remain 100% untouched!
+        foreach (string sub in new[] { "Core", "Data", "Patch" })
+        {
+            string sentinel = Path.Combine(gameDir, sub, "sentinel.txt");
+            Assert(File.Exists(sentinel) && File.ReadAllText(sentinel) == "ORIGINAL_" + sub,
+                $"Game sentinel {sub} was modified or deleted!");
+        }
+    }
+    finally
+    {
+        if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+    }
+    return Task.CompletedTask;
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
 

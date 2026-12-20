@@ -31,10 +31,6 @@
                             <ContextMenu>
                                 <MenuItem Header="打开模组目录" Tag="open" Click="DataAction_Click"/>
                                 <MenuItem Header="备份模组数据" Tag="backup" Click="DataAction_Click"/>
-                                <MenuItem Header="检查并导入旧数据…" Tag="migrate" Click="DataAction_Click"/>
-                                <Separator/>
-                                <MenuItem Header="沿用旧资产仓…" Tag="legacy" Click="DataAction_Click"/>
-                                <MenuItem Header="使用便携资产仓…" Tag="portable" Click="DataAction_Click"/>
                             </ContextMenu>
                         </Button.ContextMenu>
                     </Button>

@@ -274,8 +274,8 @@ public sealed partial class OfflineEnvironmentService
     public const int RequiredDatapackSchemaVersion = 3;
     public const string RequiredDatapackFormat = "fc-bf1-offline-datapack";
     public const string OfficialDatapackReleasePageUrl = "https://github.com/siilm/Frost-Compose";
-    public const string OfficialDatapackCatalogUrl = "https://raw.githubusercontent.com/siilm/Frost-Compose/main/official_datapack_releases_v3.json";
-    public const string OfficialDatapackCatalogFallbackUrl = "https://gitee.com/siilm/frost-compose-release/raw/master/official_datapack_releases_v3.json";
+    public const string OfficialDatapackCatalogUrl = "https://raw.githubusercontent.com/siilm/Frost-Compose/main/official_datapack_releases.json";
+    public const string OfficialDatapackCatalogFallbackUrl = "https://gitee.com/siilm/frost-compose-release/raw/master/official_datapack_releases.json";
 
     public const string ManifestName = "datapack.json";
 
@@ -681,6 +681,136 @@ public sealed partial class OfflineEnvironmentService
         }
 
         return new(false, $"游戏目录只读，请自行确认以下残留文件：{string.Join(", ", foreign)}");
+    }
+
+    public static bool IsWorkspaceMountFailure(int exitCode, string? output)
+    {
+        if (exitCode != 4) return false;
+        if (string.IsNullOrWhiteSpace(output)) return true;
+        return output.Contains("workspace", StringComparison.OrdinalIgnoreCase) ||
+               output.Contains("asset mount", StringComparison.OrdinalIgnoreCase) ||
+               output.Contains("Undeclared payload", StringComparison.OrdinalIgnoreCase) ||
+               output.Contains("reparse point", StringComparison.OrdinalIgnoreCase) ||
+               output.Contains("Missing or redirected path", StringComparison.OrdinalIgnoreCase) ||
+               output.Contains("junction", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Safely cleans ONLY Frost Compose's staged runtime workspace (<c>state/v3[-dev]/runtime/&lt;generation&gt;</c>)
+    /// so the next launch can remount cleanly.
+    /// Strictly detaches directory/file reparse points (junctions to Core/Data/Patch) without EVER descending into them,
+    /// guaranteeing original Battlefield 1 game files are never modified or deleted.
+    /// </summary>
+    public EnvOperationResult SafeCleanRuntimeWorkspace(string? gameDir = null)
+    {
+        if (_processChecker.IsAnyBf1ProcessRunning(out string running))
+        {
+            return new EnvOperationResult(false, $"检测到游戏正在运行 ({running})，请先停止所有 BF1 / Dedicated 实例后再清理运行目录。");
+        }
+
+        var rec = LoadInstalledDatapackRecord();
+        if (rec is null)
+        {
+            return new EnvOperationResult(false, "未找到已安装的 v3 数据包记录，无法定位运行工作区。");
+        }
+
+        string runtimeRoot = Path.GetFullPath(Path.Combine(StateDir, "runtime"));
+        if (!Directory.Exists(runtimeRoot))
+        {
+            return new EnvOperationResult(true, "运行工作区目录不存在，无需清理。");
+        }
+        if ((File.GetAttributes(runtimeRoot) & FileAttributes.ReparsePoint) != 0)
+        {
+            return new EnvOperationResult(false, "安全拦截：runtime 目录本身为符号链接/重解析点，拒绝清理。");
+        }
+
+        string workDir = Path.GetFullPath(Path.Combine(runtimeRoot, rec.Generation));
+        string runtimePrefix = runtimeRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        if (!workDir.StartsWith(runtimePrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return new EnvOperationResult(false, "安全拦截：工作区路径越界，拒绝清理。");
+        }
+        if (!string.IsNullOrWhiteSpace(gameDir))
+        {
+            string fullGame = Path.GetFullPath(gameDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string fullWork = workDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (fullWork.Equals(fullGame, StringComparison.OrdinalIgnoreCase) ||
+                fullWork.StartsWith(fullGame + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                fullGame.StartsWith(fullWork + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                return new EnvOperationResult(false, "安全拦截：工作区与游戏本体目录重叠，拒绝清理。");
+            }
+        }
+
+        if (!Directory.Exists(workDir))
+        {
+            return new EnvOperationResult(true, "当前版本的运行工作区已为空，可直接重试启动。");
+        }
+        if ((File.GetAttributes(workDir) & FileAttributes.ReparsePoint) != 0)
+        {
+            return new EnvOperationResult(false, "安全拦截：工作区根目录为重解析点，拒绝清理。");
+        }
+
+        try
+        {
+            int detachedLinks = 0;
+            int deletedFiles = 0;
+            int deletedDirs = 0;
+            var toVisit = new Queue<string>();
+            var dirsToDelete = new Stack<string>();
+            toVisit.Enqueue(workDir);
+            dirsToDelete.Push(workDir);
+
+            while (toVisit.Count > 0)
+            {
+                string current = toVisit.Dequeue();
+                foreach (string entry in Directory.EnumerateFileSystemEntries(current))
+                {
+                    FileAttributes attrs = File.GetAttributes(entry);
+                    bool isDir = (attrs & FileAttributes.Directory) != 0;
+                    bool isReparse = (attrs & FileAttributes.ReparsePoint) != 0;
+                    if (isReparse)
+                    {
+                        // Detach ONLY the junction/symlink itself (non-recursive). NEVER descend into target!
+                        if (isDir) Directory.Delete(entry, recursive: false);
+                        else File.Delete(entry);
+                        detachedLinks++;
+                        continue;
+                    }
+                    if (isDir)
+                    {
+                        if ((attrs & FileAttributes.ReadOnly) != 0)
+                            File.SetAttributes(entry, attrs & ~FileAttributes.ReadOnly);
+                        toVisit.Enqueue(entry);
+                        dirsToDelete.Push(entry);
+                    }
+                    else
+                    {
+                        if ((attrs & FileAttributes.ReadOnly) != 0)
+                            File.SetAttributes(entry, attrs & ~FileAttributes.ReadOnly);
+                        File.Delete(entry);
+                        deletedFiles++;
+                    }
+                }
+            }
+
+            while (dirsToDelete.Count > 0)
+            {
+                string dir = dirsToDelete.Pop();
+                if (Directory.Exists(dir))
+                {
+                    Directory.Delete(dir, recursive: false);
+                    deletedDirs++;
+                }
+            }
+
+            return new EnvOperationResult(true,
+                $"已安全清理运行工作区（解除挂载点 {detachedLinks} 个、清理缓存文件 {deletedFiles} 个、移除子目录 {deletedDirs} 个；游戏本体未受影响）。");
+        }
+        catch (Exception ex)
+        {
+            return new EnvOperationResult(false, $"清理运行工作区失败：{ex.Message}");
+        }
     }
 
     public static string ComputeSha256(string filePath)

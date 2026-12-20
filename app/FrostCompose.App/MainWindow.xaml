@@ -351,7 +351,7 @@
                 <StackPanel Width="340">
                     <TextBlock Text="{Binding StartupStatus}" FontSize="18" FontWeight="SemiBold"
                                AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap"/>
-                    <TextBlock Margin="0,10,0,16" TextWrapping="Wrap" Text="请稍候，无需重复操作。"/>
+                    <TextBlock Margin="0,10,0,16" TextWrapping="Wrap" Text="正在处理，请稍候。"/>
                     <ProgressBar Height="5" IsIndeterminate="{Binding IsStarting}"
                                  AutomationProperties.Name="{Binding StartupStatus}"/>
                 </StackPanel>
